@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>local.btconsole</string>
+	<key>CFBundleName</key>
+	<string>btconsole</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>btconsole opens an RFCOMM channel to a Bluetooth serial console.</string>
+</dict>
+</plist>

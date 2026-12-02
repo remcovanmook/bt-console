@@ -1,0 +1,18 @@
+[Unit]
+Description=Bluetooth serial console (btconsole)
+Documentation=https://github.com/remcovanmook/bt-console
+After=bluetooth.service
+Wants=bluetooth.service
+# restart with bluetoothd: its SDP record and the connectable setting don't survive a bluetoothd restart
+PartOf=bluetooth.service
+
+[Service]
+# BTCONSOLE_OPTS, e.g. "--channel 22 --adapter hci0"; see btconsole --help
+Environment=BTCONSOLE_OPTS=
+EnvironmentFile=-/etc/default/btconsole
+ExecStart=@PREFIX@/bin/btconsole serve $BTCONSOLE_OPTS
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=bluetooth.target
