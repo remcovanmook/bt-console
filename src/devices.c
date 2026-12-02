@@ -1,0 +1,364 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Paired devices, by name instead of by address (bluetoothd over D-Bus).
+ *
+ * Server side:
+ *   btconsole devices                      list paired devices: who has console access, who's trusted
+ *   btconsole devices untrust WHO|--all    take away trust (other profiles without asking)
+ *   btconsole devices remove WHO           delete the bond: no more console access
+ * WHO is a number from the list, a name or a unique part of one, or an address.
+ *
+ * Client side: dbus_find_paired() resolves a name to an address from this machine's paired devices.
+ */
+#define _GNU_SOURCE
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <unistd.h>
+
+#include <systemd/sd-bus.h>
+
+#include "devices.h"
+
+#define MAX_DEVICES 64
+
+struct bt_device {
+	char path[128];
+	char adapter[64];
+	char address[18];
+	char name[128];
+	int paired, bonded, trusted, connected;	/* -1: unknown */
+};
+
+static int read_props(sd_bus_message *m, struct bt_device *d)
+{
+	const char *key, *s;
+	int b, r;
+
+	r = sd_bus_message_enter_container(m, 'a', "{sv}");
+	if (r < 0)
+		return r;
+	while ((r = sd_bus_message_enter_container(m, 'e', "sv")) > 0) {
+		if ((r = sd_bus_message_read(m, "s", &key)) < 0)
+			return r;
+		if (!strcmp(key, "Address") && sd_bus_message_read(m, "v", "s", &s) >= 0)
+			snprintf(d->address, sizeof(d->address), "%s", s);
+		else if (!strcmp(key, "Alias") && sd_bus_message_read(m, "v", "s", &s) >= 0)
+			snprintf(d->name, sizeof(d->name), "%s", s);
+		else if (!strcmp(key, "Adapter") && sd_bus_message_read(m, "v", "o", &s) >= 0)
+			snprintf(d->adapter, sizeof(d->adapter), "%s", s);
+		else if (!strcmp(key, "Paired") && sd_bus_message_read(m, "v", "b", &b) >= 0)
+			d->paired = b;
+		else if (!strcmp(key, "Bonded") && sd_bus_message_read(m, "v", "b", &b) >= 0)
+			d->bonded = b;
+		else if (!strcmp(key, "Trusted") && sd_bus_message_read(m, "v", "b", &b) >= 0)
+			d->trusted = b;
+		else if (!strcmp(key, "Connected") && sd_bus_message_read(m, "v", "b", &b) >= 0)
+			d->connected = b;
+		else if ((r = sd_bus_message_skip(m, "v")) < 0)
+			return r;
+		sd_bus_message_exit_container(m);
+	}
+	return sd_bus_message_exit_container(m);
+}
+
+static int by_name(const void *a, const void *b)
+{
+	const struct bt_device *x = a, *y = b;
+	int c = strcasecmp(x->name, y->name);
+
+	return c ? c : strcmp(x->address, y->address);
+}
+
+/* Paired devices known to bluetoothd, sorted by name, optionally on one adapter only. */
+static int list_paired(sd_bus *bus, const char *adapter, struct bt_device *devs, int max)
+{
+	sd_bus_error e = SD_BUS_ERROR_NULL;
+	sd_bus_message *m = NULL;
+	const char *path, *iface;
+	int n = 0, r;
+
+	r = sd_bus_call_method(bus, "org.bluez", "/", "org.freedesktop.DBus.ObjectManager",
+			       "GetManagedObjects", &e, &m, "");
+	if (r < 0) {
+		fprintf(stderr, "btconsole: can't reach bluetoothd: %s\n", e.message ? e.message : strerror(-r));
+		sd_bus_error_free(&e);
+		return -1;
+	}
+	r = sd_bus_message_enter_container(m, 'a', "{oa{sa{sv}}}");
+	while (r >= 0 && sd_bus_message_enter_container(m, 'e', "oa{sa{sv}}") > 0) {
+		struct bt_device d = { .paired = -1, .bonded = -1, .trusted = -1, .connected = -1 };
+		int is_dev = 0;
+
+		sd_bus_message_read(m, "o", &path);
+		snprintf(d.path, sizeof(d.path), "%s", path);
+		sd_bus_message_enter_container(m, 'a', "{sa{sv}}");
+		while (sd_bus_message_enter_container(m, 'e', "sa{sv}") > 0) {
+			sd_bus_message_read(m, "s", &iface);
+			if (!strcmp(iface, "org.bluez.Device1")) {
+				is_dev = 1;
+				r = read_props(m, &d);
+			} else {
+				r = sd_bus_message_skip(m, "a{sv}");
+			}
+			sd_bus_message_exit_container(m);
+		}
+		sd_bus_message_exit_container(m);
+		sd_bus_message_exit_container(m);
+		if (is_dev && d.paired == 1 && n < max && (!adapter || !strcmp(d.adapter, adapter)))
+			devs[n++] = d;
+	}
+	sd_bus_message_unref(m);
+	if (r < 0) {
+		fprintf(stderr, "btconsole: reading bluetoothd's devices: %s\n", strerror(-r));
+		return -1;
+	}
+	qsort(devs, n, sizeof(*devs), by_name);
+	return n;
+}
+
+static int is_address(const char *s)
+{
+	int i;
+
+	if (strlen(s) != 17)
+		return 0;
+	for (i = 0; i < 17; i++)
+		if (i % 3 == 2 ? (s[i] != ':' && s[i] != '-') : !isxdigit((unsigned char)s[i]))
+			return 0;
+	return 1;
+}
+
+static int same_address(const char *a, const char *b)
+{
+	int i;
+
+	for (i = 0; i < 17; i++)
+		if (i % 3 != 2 && toupper((unsigned char)a[i]) != toupper((unsigned char)b[i]))
+			return 0;
+	return 1;
+}
+
+/*
+ * Pick a device: list number, address, exact name (case-insensitive), or a unique part of a name.
+ * Returns the index, -1 if nothing matches, -2 if ambiguous (and says which ones).
+ */
+static int select_device(const struct bt_device *devs, int n, const char *who, int quiet)
+{
+	char *end;
+	long num = strtol(who, &end, 10);
+	int i, found = -1, count = 0;
+
+	if (*who && !*end)
+		return (num >= 1 && num <= n) ? (int)num - 1 : -1;
+	for (i = 0; i < n; i++)
+		if ((is_address(who) && same_address(who, devs[i].address)) || !strcasecmp(who, devs[i].name))
+			return i;
+	if (strlen(who) < 3)
+		return -1;	/* too short to pick a device by part of its name */
+	for (i = 0; i < n; i++)
+		if (strcasestr(devs[i].name, who)) {
+			found = i;
+			count++;
+		}
+	if (count > 1) {
+		if (!quiet) {
+			fprintf(stderr, "btconsole: \"%s\" matches several devices:\n", who);
+			for (i = 0; i < n; i++)
+				if (strcasestr(devs[i].name, who))
+					fprintf(stderr, "  %d  %s\n", i + 1, devs[i].name);
+		}
+		return -2;
+	}
+	return found;
+}
+
+static const char *yesno(int v)
+{
+	return v < 0 ? "?" : v ? "yes" : "no";
+}
+
+/* Characters, not bytes: names are UTF-8 ("Remco’s MacBook"). */
+static int utf8_len(const char *s)
+{
+	int n = 0;
+
+	for (; *s; s++)
+		n += ((unsigned char)*s & 0xC0) != 0x80;
+	return n;
+}
+
+static void print_devices(const struct bt_device *devs, int n)
+{
+	int i, w = 4;
+
+	for (i = 0; i < n; i++)
+		if (utf8_len(devs[i].name) > w)
+			w = utf8_len(devs[i].name);
+	printf(" #  %-*s  %-17s  console  trusted  connected\n", w, "name", "address");
+	for (i = 0; i < n; i++)
+		printf("%2d  %s%*s  %-17s  %-7s  %-7s  %s\n", i + 1, devs[i].name,
+		       w - utf8_len(devs[i].name), "", devs[i].address,
+		       yesno(devs[i].bonded), yesno(devs[i].trusted), yesno(devs[i].connected));
+}
+
+static void devices_usage(FILE *f)
+{
+	fprintf(f,
+		"usage: btconsole devices [--adapter hciN]            list paired devices\n"
+		"       btconsole devices untrust WHO... | --all       take away trust\n"
+		"       btconsole devices remove [--yes] WHO...        delete the bond: no more console access\n"
+		"\n"
+		"WHO is a number from the list, an address, a name, or a unique part of a name\n"
+		"(3 characters or more). remove asks first when run at a terminal.\n"
+		"console: has a stored key, so \"btconsole serve\" lets it in.\n"
+		"trusted: may use this machine's other Bluetooth profiles (audio, input, ...) without\n"
+		"         asking; btconsole doesn't need it.\n");
+}
+
+int devices_main(int argc, char **argv)
+{
+	struct bt_device devs[MAX_DEVICES];
+	char adapter[64] = "";
+	sd_bus *bus = NULL;
+	int n, i, r, rc = 0, all = 0, yes = 0, argi = 1;
+	const char *cmd = "list";
+
+	if (argi + 1 < argc && (!strcmp(argv[argi], "--adapter") || !strcmp(argv[argi], "-i"))) {
+		snprintf(adapter, sizeof(adapter), "/org/bluez/%s", argv[argi + 1]);
+		argi += 2;
+	}
+	if (argi < argc)
+		cmd = argv[argi++];
+	if (!strcmp(cmd, "-h") || !strcmp(cmd, "--help")) {
+		devices_usage(stdout);
+		return 0;
+	}
+	if (strcmp(cmd, "list") && strcmp(cmd, "untrust") && strcmp(cmd, "remove")) {
+		devices_usage(stderr);
+		return 2;
+	}
+	if (argi < argc && (!strcmp(argv[argi], "--yes") || !strcmp(argv[argi], "-y"))) {
+		yes = 1;
+		argi++;
+	}
+	if (argi < argc && !strcmp(argv[argi], "--all") && !strcmp(cmd, "untrust"))
+		all = 1;
+	if (strcmp(cmd, "list") && !all && argi >= argc) {
+		devices_usage(stderr);
+		return 2;
+	}
+
+	r = sd_bus_open_system(&bus);
+	if (r < 0) {
+		fprintf(stderr, "btconsole: system bus: %s\n", strerror(-r));
+		return 1;
+	}
+	n = list_paired(bus, adapter[0] ? adapter : NULL, devs, MAX_DEVICES);
+	if (n < 0) {
+		sd_bus_unref(bus);
+		return 1;
+	}
+
+	if (!strcmp(cmd, "list")) {
+		if (n)
+			print_devices(devs, n);
+		else
+			printf("no paired devices\n");
+		sd_bus_unref(bus);
+		return 0;
+	}
+
+	for (i = all ? 0 : argi; all ? i < n : i < argc; i++) {
+		sd_bus_error e = SD_BUS_ERROR_NULL;
+		int k = all ? i : select_device(devs, n, argv[i], 0);
+
+		if (k == -1) {
+			fprintf(stderr, "btconsole: no paired device \"%s\" (see btconsole devices)\n", argv[i]);
+			rc = 1;
+			continue;
+		}
+		if (k < 0) {
+			rc = 1;
+			continue;
+		}
+		if (!strcmp(cmd, "untrust")) {
+			if (devs[k].trusted == 0) {
+				if (!all)
+					printf("%s: not trusted\n", devs[k].name);
+				continue;
+			}
+			r = sd_bus_set_property(bus, "org.bluez", devs[k].path, "org.bluez.Device1",
+						"Trusted", &e, "b", 0);
+		} else {
+			if (!yes && !isatty(STDIN_FILENO)) {
+				fprintf(stderr, "btconsole: not removing %s without --yes (no terminal to ask)\n",
+					devs[k].name);
+				rc = 1;
+				continue;
+			}
+			if (!yes) {
+				char answer[16] = "";
+
+				printf("remove %s (%s)? It loses console access until it pairs again. [y/N] ",
+				       devs[k].name, devs[k].address);
+				fflush(stdout);
+				if (!fgets(answer, sizeof(answer), stdin) || (answer[0] != 'y' && answer[0] != 'Y'))
+					continue;
+			}
+			r = sd_bus_call_method(bus, "org.bluez", devs[k].adapter, "org.bluez.Adapter1",
+					       "RemoveDevice", &e, NULL, "o", devs[k].path);
+		}
+		if (r < 0) {
+			fprintf(stderr, "btconsole: %s %s: %s\n", cmd, devs[k].name,
+				e.message ? e.message : strerror(-r));
+			rc = 1;
+		} else {
+			printf("%s (%s): %s\n", devs[k].name, devs[k].address,
+			       !strcmp(cmd, "untrust") ? "no longer trusted" : "removed, no console access");
+		}
+		sd_bus_error_free(&e);
+	}
+	sd_bus_unref(bus);
+	return rc;
+}
+
+/* Client side: find a paired device by name. 0 found, -1 not found or no bluetoothd, -2 ambiguous. */
+int dbus_find_paired(const char *who, char address[18], char *name, size_t namelen)
+{
+	struct bt_device devs[MAX_DEVICES];
+	sd_bus *bus = NULL;
+	int n, k;
+
+	if (sd_bus_open_system(&bus) < 0)
+		return -1;
+	n = list_paired(bus, NULL, devs, MAX_DEVICES);
+	sd_bus_unref(bus);
+	if (n <= 0)
+		return -1;
+	k = select_device(devs, n, who, 0);
+	if (k < 0)
+		return k;
+	snprintf(address, 18, "%s", devs[k].address);
+	snprintf(name, namelen, "%s", devs[k].name);
+	return 0;
+}
+
+int dbus_print_paired(void)
+{
+	struct bt_device devs[MAX_DEVICES];
+	sd_bus *bus = NULL;
+	int n, i;
+
+	if (sd_bus_open_system(&bus) < 0)
+		return -1;
+	n = list_paired(bus, NULL, devs, MAX_DEVICES);
+	sd_bus_unref(bus);
+	if (n < 0)
+		return -1;
+	for (i = 0; i < n; i++)
+		printf("  %-24s %s\n", devs[i].name, devs[i].address);
+	return n;
+}

@@ -6,19 +6,19 @@ VERSION   ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo 0.
 CFLAGS    ?= -O2 -g
 CFLAGS    += -Wall -Wextra -Wno-unused-parameter -DVERSION='"$(VERSION)"'
 LDLIBS    += -lbluetooth
-# "btconsole pairing" talks to bluetoothd over D-Bus with sd-bus (libsystemd-dev / systemd-devel).
-# PAIRING=0 builds without it, e.g. for a client-only build.
-PAIRING   ?= 1
+# D-Bus features (pairing mode, btconsole devices, connecting by a paired device's name) use
+# sd-bus (libsystemd-dev / systemd-devel). DBUS=0 builds without them.
+DBUS      ?= 1
 SRCS      := src/btconsole.c
-ifeq ($(PAIRING),1)
-SRCS      += src/pairing.c
-CFLAGS    += -DHAVE_PAIRING $(shell pkg-config --cflags libsystemd 2>/dev/null)
+ifeq ($(DBUS),1)
+SRCS      += src/pairing.c src/devices.c
+CFLAGS    += -DHAVE_SDBUS $(shell pkg-config --cflags libsystemd 2>/dev/null)
 LDLIBS    += $(shell pkg-config --libs libsystemd 2>/dev/null || echo -lsystemd)
 endif
 
 all: btconsole
 
-btconsole: $(SRCS)
+btconsole: $(SRCS) src/devices.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $(SRCS) $(LDLIBS)
 
 install: btconsole

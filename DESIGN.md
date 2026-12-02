@@ -69,3 +69,18 @@ A headless box has no display or keyboard, so it can't do passkey or numeric-com
 - **No `--compat`:** register the SDP record through `bluetoothd`'s D-Bus `ProfileManager1` instead. `bluetoothd` would then also own the RFCOMM listener and hand over connected sockets.
 - **Window size:** pass the client's window size, which needs an in-band escape. RFCOMM has no such signal.
 - **Respawn:** optionally restart the getty after logout instead of disconnecting.
+
+## Names instead of addresses
+
+**`btconsole devices`** (server side) reads paired devices from `bluetoothd`'s `ObjectManager` over D-Bus. "console" is the `Bonded` property, the same as the stored link key that `serve` checks.
+- **`untrust`** sets `Trusted` to false.
+- **`remove`** calls `Adapter1.RemoveDevice`, which deletes the bond and with it console access.
+- **Partial names:** a selection by part of a name needs at least 3 characters and must be unique.
+- **Confirmation:** `remove` asks first at a terminal, and without one it refuses unless given `--yes`.
+
+**The client** resolves a name in this order:
+1. an address
+2. `~/.btconsole/hosts`, a directory of mode 0700 with lines of `name address [channel]`
+3. the machine's paired devices: `bluetoothd` over D-Bus on Linux, `IOBluetoothDevice.pairedDevices()` on macOS
+
+A name found among the paired devices is appended to the hosts file under the name that was typed, so the hosts file fills itself. Both clients use the same file format.

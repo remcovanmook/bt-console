@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // btconsole for macOS: connect to a btconsole server (or any RFCOMM serial port) and use it as a terminal.
 //
-//   btconsole <address> [channel]            interactive; "~." at the start of a line quits
-//   btconsole --probe <address> [channel]    send one CR, print what comes back for 8 s, exit
+//   btconsole NAME|ADDRESS [channel]          interactive; "~." at the start of a line quits
+//   btconsole --probe NAME|ADDRESS [channel]  send one CR, print what comes back for 8 s, exit
+//   btconsole --list                          ~/.btconsole/hosts and the Mac's paired devices
 //
 // The default channel is 22, as for "btconsole serve". The address is the server's Bluetooth address
 // (Linux: bluetoothctl show), with : or - separators. Pair the two first (System Settings > Bluetooth).
@@ -70,18 +71,105 @@ var savedTermios = termios()
 var termiosSaved = false
 func restoreTerminal() { if termiosSaved { tcsetattr(STDIN_FILENO, TCSANOW, &savedTermios) } }
 
+func fail(_ msg: String, _ code: Int32 = 2) -> Never {
+    FileHandle.standardError.write((msg + "\n").data(using: .utf8)!)
+    exit(code)
+}
+
+// ~/.btconsole/hosts: "name address [channel]" lines, shared with the Linux client.
+let btconsoleDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".btconsole")
+let hostsFile = btconsoleDir.appendingPathComponent("hosts")
+
+func isAddress(_ s: String) -> Bool {
+    s.range(of: "^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$", options: .regularExpression) != nil
+}
+
+func readHosts() -> [(name: String, address: String, channel: Int?)] {
+    guard let text = try? String(contentsOf: hostsFile, encoding: .utf8) else { return [] }
+    return text.split(separator: "\n").compactMap { line in
+        let f = line.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)[0]
+            .split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+        guard f.count >= 2, isAddress(f[1]) else { return nil }
+        return (f[0], f[1], f.count > 2 ? Int(f[2]) : nil)
+    }
+}
+
+func saveHost(_ name: String, _ address: String, _ channel: Int, comment: String) {
+    let clean = String(name.map { $0.isWhitespace ? "-" : $0 })
+    try? FileManager.default.createDirectory(at: btconsoleDir, withIntermediateDirectories: true,
+                                             attributes: [.posixPermissions: 0o700])
+    var text = (try? String(contentsOf: hostsFile, encoding: .utf8)) ?? """
+        # btconsole hosts: name  address  [channel]
+        # "btconsole NAME" connects to ADDRESS. A name found among the paired devices is added here.
+
+        """
+    text += "\(clean.padding(toLength: max(16, clean.count), withPad: " ", startingAt: 0)) \(address) \(channel)    # \(comment)\n"
+    try? text.write(to: hostsFile, atomically: true, encoding: .utf8)
+    FileHandle.standardError.write("[btconsole] saved as \"\(clean)\" in \(hostsFile.path)\n".data(using: .utf8)!)
+}
+
+func pairedDevices() -> [IOBluetoothDevice] {
+    ((IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice]) ?? [])
+        .sorted { ($0.name ?? "").lowercased() < ($1.name ?? "").lowercased() }
+}
+
+// Address as Linux writes it: AA:BB:CC:DD:EE:FF
+func linuxAddress(_ s: String) -> String { s.replacingOccurrences(of: "-", with: ":").uppercased() }
+
 var args = Array(CommandLine.arguments.dropFirst())
+if args.first == "--list" || args.first == "-l" {
+    print("\(hostsFile.path):")
+    let hosts = readHosts()
+    if hosts.isEmpty { print("  (none)") }
+    for h in hosts {
+        print("  \(h.name.padding(toLength: max(24, h.name.count), withPad: " ", startingAt: 0)) \(h.address)  channel \(h.channel ?? 22)")
+    }
+    print("paired with this Mac (connect by name, or a unique part of it):")
+    let paired = pairedDevices()
+    if paired.isEmpty { print("  (none)") }
+    for d in paired {
+        let name = d.name ?? "?"
+        print("  \(name.padding(toLength: max(24, name.count), withPad: " ", startingAt: 0)) \(linuxAddress(d.addressString ?? "?"))")
+    }
+    exit(0)
+}
 let probe = args.first == "--probe"
 if probe { args.removeFirst() }
-guard let address = args.first else {
-    FileHandle.standardError.write("usage: btconsole [--probe] <address> [channel]\n".data(using: .utf8)!)
-    exit(2)
+guard let who = args.first else {
+    fail("usage: btconsole [--probe] NAME|ADDRESS [channel]\n       btconsole --list")
 }
-let channelID = BluetoothRFCOMMChannelID(args.count > 1 ? UInt8(args[1]) ?? 22 : 22)
+let channelArg = args.count > 1 ? Int(args[1]) : nil
+var channel = channelArg ?? 22
+var address = who
 
-guard let device = IOBluetoothDevice(addressString: address) else {
-    FileHandle.standardError.write("btconsole: bad address \(address)\n".data(using: .utf8)!)
-    exit(2)
+// Resolve WHO: an address, a name from ~/.btconsole/hosts, or a paired device's name
+// (exact, or a unique part of 3+ characters), which is then saved to the hosts file.
+if !isAddress(who) {
+    if let h = readHosts().first(where: { $0.name.lowercased() == who.lowercased() }) {
+        address = h.address
+        if let c = h.channel { channel = channelArg ?? c }
+    } else {
+        let paired = pairedDevices()
+        var matches = paired.filter { ($0.name ?? "").lowercased() == who.lowercased() }
+        if matches.isEmpty && who.count >= 3 {
+            matches = paired.filter { ($0.name ?? "").lowercased().contains(who.lowercased()) }
+        }
+        if matches.count > 1 {
+            fail("btconsole: \"\(who)\" matches several paired devices: " + matches.map { $0.name ?? "?" }.joined(separator: ", "))
+        }
+        guard let d = matches.first, let a = d.addressString else {
+            fail("btconsole: don't know \"\(who)\": not an address, not in ~/.btconsole/hosts, not a paired device\n  (btconsole --list shows what is known)")
+        }
+        address = linuxAddress(a)
+        FileHandle.standardError.write("[btconsole] \(who): \(d.name ?? "?") (\(address))\n".data(using: .utf8)!)
+        saveHost(who, address, channel, comment: d.name ?? "")
+    }
+}
+guard (1...30).contains(channel) else { fail("btconsole: channel must be 1-30") }
+let channelID = BluetoothRFCOMMChannelID(UInt8(channel))
+
+guard let device = IOBluetoothDevice(addressString: address.replacingOccurrences(of: ":", with: "-")) else {
+    fail("btconsole: bad address \(address)")
 }
 let console = Console(probe: probe)
 let verbose = ProcessInfo.processInfo.environment["BTCONSOLE_DEBUG"] != nil

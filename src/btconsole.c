@@ -4,7 +4,8 @@
  *
  *   btconsole serve [options] [-- command ...]   run the console server (as root)
  *   btconsole pairing [options]                   pairing mode, e.g. on a button press (pairing.c)
- *   btconsole <address> [channel]                 connect to a console ("~." quits)
+ *   btconsole devices [untrust|remove WHO]        paired devices, by name (devices.c)
+ *   btconsole NAME|ADDRESS [channel]              connect to a console ("~." quits)
  *
  * The server accepts RFCOMM connections itself and runs a getty on a pseudo-terminal for each
  * one, instead of BlueZ's rfcomm(1) approach of a getty on the kernel's /dev/rfcommN tty:
@@ -18,10 +19,13 @@
  * Socket and SDP code follow BlueZ's tools/rfcomm.c and tools/sdptool.c (GPL-2.0-or-later).
  */
 #define _GNU_SOURCE
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
 #include <limits.h>
+#include <pwd.h>
+#include <sys/stat.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -42,8 +46,8 @@
 #include <bluetooth/sdp.h>
 #include <bluetooth/sdp_lib.h>
 
-#ifdef HAVE_PAIRING
-int pairing_main(int argc, char **argv);
+#ifdef HAVE_SDBUS
+#include "devices.h"
 #endif
 
 #ifndef VERSION
@@ -431,9 +435,14 @@ static void usage(FILE *f)
 	fprintf(f,
 		"btconsole " VERSION ": a login console over Bluetooth RFCOMM\n"
 		"\n"
-		"usage: btconsole serve [options] [-- command ...]\n"
-		"       btconsole pairing [options]     (see btconsole pairing --help)\n"
-		"       btconsole <address> [channel]\n"
+		"usage: btconsole NAME|ADDRESS [channel]       connect to a console\n"
+		"       btconsole --list                       known hosts and paired devices\n"
+		"       btconsole serve [options] [-- command ...]   run the server (below)\n"
+		"       btconsole pairing [options]            pairing mode (btconsole pairing --help)\n"
+		"       btconsole devices [untrust|remove ...] paired devices (btconsole devices --help)\n"
+		"\n"
+		"NAME is a name from ~/.btconsole/hosts (\"name address [channel]\" lines) or of a\n"
+		"device paired with this machine; one found that way is added to the hosts file.\n"
 		"\n"
 		"serve options:\n"
 		"  -i, --adapter hciN    adapter to keep connectable (default hci0)\n"
@@ -648,12 +657,180 @@ static void restore_tty(void)
 		tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved_tio);
 }
 
-static int client(const char *address, int channel)
+/* ---- ~/.btconsole/hosts: "name address [channel]" ---- */
+
+static void btconsole_dir(char *buf, size_t len)
+{
+	const char *home = getenv("HOME");
+	struct passwd *pw;
+
+	if (!home || !*home) {
+		pw = getpwuid(getuid());
+		home = pw ? pw->pw_dir : "/";
+	}
+	snprintf(buf, len, "%s/.btconsole", home);
+}
+
+static int is_address(const char *s)
+{
+	int i;
+
+	if (strlen(s) != 17)
+		return 0;
+	for (i = 0; i < 17; i++)
+		if (i % 3 == 2 ? (s[i] != ':' && s[i] != '-') : !isxdigit((unsigned char)s[i]))
+			return 0;
+	return 1;
+}
+
+/* Calls fn for each entry; stops when it returns nonzero, and returns that. */
+static int hosts_each(int (*fn)(const char *name, const char *addr, int channel, void *ud), void *ud)
+{
+	char path[PATH_MAX], line[512], name[128], addr[32];
+	int channel, n, r = 0;
+	FILE *f;
+
+	btconsole_dir(path, sizeof(path) - 8);
+	strcat(path, "/hosts");
+	f = fopen(path, "re");
+	if (!f)
+		return 0;
+	while (!r && fgets(line, sizeof(line), f)) {
+		char *hash = strchr(line, '#');
+
+		if (hash)
+			*hash = 0;
+		channel = -1;
+		n = sscanf(line, "%127s %31s %d", name, addr, &channel);
+		if (n >= 2 && is_address(addr))
+			r = fn(name, addr, n == 3 ? channel : -1, ud);
+	}
+	fclose(f);
+	return r;
+}
+
+struct lookup {
+	const char *name;
+	char *addr;
+	int *channel;
+};
+
+static int lookup_fn(const char *name, const char *addr, int channel, void *ud)
+{
+	struct lookup *l = ud;
+
+	if (strcasecmp(name, l->name))
+		return 0;
+	snprintf(l->addr, 18, "%s", addr);
+	if (channel > 0)
+		*l->channel = channel;
+	return 1;
+}
+
+static int print_fn(const char *name, const char *addr, int channel, void *ud)
+{
+	printf("  %-24s %s  channel %d\n", name, addr, channel > 0 ? channel : DEFAULT_CHANNEL);
+	(*(int *)ud)++;
+	return 0;
+}
+
+static void __attribute__((unused)) hosts_add(const char *name, const char *addr, int channel, const char *comment)
+{
+	char dir[PATH_MAX], path[PATH_MAX + 8], clean[128];
+	struct stat st;
+	FILE *f;
+	int i, fresh;
+
+	for (i = 0; name[i] && i < 127; i++)
+		clean[i] = isspace((unsigned char)name[i]) ? '-' : name[i];
+	clean[i] = 0;
+	btconsole_dir(dir, sizeof(dir));
+	mkdir(dir, 0700);
+	snprintf(path, sizeof(path), "%s/hosts", dir);
+	fresh = stat(path, &st) < 0;
+	f = fopen(path, "ae");
+	if (!f)
+		return;
+	if (fresh)
+		fputs("# btconsole hosts: name  address  [channel]\n"
+		      "# \"btconsole NAME\" connects to ADDRESS. A name found among the paired devices is added here.\n",
+		      f);
+	fprintf(f, "%-16s %s %d    # %s\n", clean, addr, channel, comment);
+	fclose(f);
+	fprintf(stderr, "[btconsole] saved as \"%s\" in %s\r\n", clean, path);
+}
+
+static int list_hosts(void)
+{
+	char dir[PATH_MAX];
+	int n = 0;
+
+	btconsole_dir(dir, sizeof(dir));
+	printf("%s/hosts:\n", dir);
+	hosts_each(print_fn, &n);
+	if (!n)
+		printf("  (none)\n");
+#ifdef HAVE_SDBUS
+	printf("paired with this machine (connect by name, or a unique part of it):\n");
+	if (dbus_print_paired() == 0)
+		printf("  (none)\n");
+#endif
+	return 0;
+}
+
+/* WHO: an address, a name from ~/.btconsole/hosts, or (with D-Bus) a paired device's name. */
+static int resolve(const char *who, char address[18], int *channel)
+{
+	struct lookup l = { who, address, channel };
+
+	if (is_address(who)) {
+		int i;
+
+		for (i = 0; i < 17; i++)
+			address[i] = who[i] == '-' ? ':' : who[i];
+		address[17] = 0;
+		return 0;
+	}
+	if (hosts_each(lookup_fn, &l))
+		return 0;
+#ifdef HAVE_SDBUS
+	{
+		char name[128];
+		int r = dbus_find_paired(who, address, name, sizeof(name));
+
+		if (r == 0) {
+			fprintf(stderr, "[btconsole] %s: %s (%s)\r\n", who, name, address);
+			hosts_add(who, address, *channel, name);
+			return 0;
+		}
+		if (r == -2)
+			return -1;
+	}
+#endif
+	fprintf(stderr, "btconsole: don't know \"%s\": not an address, not in ~/.btconsole/hosts%s\n", who,
+#ifdef HAVE_SDBUS
+		", not a paired device"
+#else
+		""
+#endif
+		);
+	fprintf(stderr, "  (btconsole --list shows what is known)\n");
+	return -1;
+}
+
+static int client(const char *who, int channel_arg)
 {
 	struct sockaddr_rc addr;
 	struct bt_security sec;
-	int sk, at_line_start = 1, tilde = 0, received = 0;
-	char buf[4096];
+	int sk, at_line_start = 1, tilde = 0, received = 0, channel = DEFAULT_CHANNEL;
+	char buf[4096], address[18];
+
+	if (channel_arg > 0)
+		channel = channel_arg;
+	if (resolve(who, address, &channel) < 0)
+		return 2;
+	if (channel_arg > 0)
+		channel = channel_arg;
 
 	memset(&addr, 0, sizeof(addr));
 	addr.rc_family = AF_BLUETOOTH;
@@ -769,13 +946,15 @@ int main(int argc, char **argv)
 	}
 	if (!strcmp(argv[1], "serve"))
 		return serve(argc - 1, argv + 1);
-	if (!strcmp(argv[1], "pairing")) {
-#ifdef HAVE_PAIRING
-		return pairing_main(argc - 1, argv + 1);
+	if (!strcmp(argv[1], "--list") || !strcmp(argv[1], "-l"))
+		return list_hosts();
+	if (!strcmp(argv[1], "pairing") || !strcmp(argv[1], "devices")) {
+#ifdef HAVE_SDBUS
+		return (argv[1][0] == 'p' ? pairing_main : devices_main)(argc - 1, argv + 1);
 #else
-		fputs("btconsole: built without pairing support (PAIRING=0)\n", stderr);
+		fprintf(stderr, "btconsole: built without D-Bus support (DBUS=0): no \"%s\"\n", argv[1]);
 		return 2;
 #endif
 	}
-	return client(argv[1], argc > 2 ? atoi(argv[2]) : DEFAULT_CHANNEL);
+	return client(argv[1], argc > 2 ? atoi(argv[2]) : -1);
 }

@@ -3,7 +3,7 @@
 A login console over Bluetooth for small Linux boxes: single-board computers, routers and other headless ARM devices that have Bluetooth but no easy serial console. Pair your laptop once, for example by holding a button on the box; after that you get a `login:` prompt over Bluetooth, even when the network is down.
 
 ```
-laptop$ btconsole AA:BB:CC:DD:EE:FF
+laptop$ btconsole nanopi
 [btconsole] connected to AA:BB:CC:DD:EE:FF channel 22; ~. to quit
 
 nanopi login:
@@ -12,7 +12,8 @@ nanopi login:
 **What's here:**
 - **`btconsole serve`** (Linux, C): the server. It accepts RFCOMM connections from paired devices and runs a getty on a pseudo-terminal for each one.
 - **`btconsole pairing`:** pairing mode for headless boxes, opened by holding a button on the box, or from a shell.
-- **`btconsole <address>`** (Linux): a client.
+- **`btconsole devices`:** who has access to the box, by name; take away trust or access.
+- **`btconsole NAME`** (Linux): a client. It finds the box by its paired name or in `~/.btconsole/hosts`.
 - **`macos/`:** the same client for macOS, in Swift.
 
 **Read [Security](#security) before you use this.** A Bluetooth console is convenient, not strongly protected.
@@ -41,7 +42,7 @@ It also:
 - **To build:**
   - BlueZ (`bluetoothd`)
   - libbluetooth (`libbluetooth-dev` on Debian/Ubuntu, `bluez-libs-devel` on Fedora)
-  - for `btconsole pairing`: libsystemd (`libsystemd-dev`, `systemd-devel`). `make PAIRING=0` builds without it.
+  - for `btconsole pairing`: libsystemd (`libsystemd-dev`, `systemd-devel`). It's also used by `btconsole devices` and for connecting by a paired device's name. `make DBUS=0` builds without it.
 - **systemd** for the units; `btconsole serve` itself doesn't need it.
 - **`agetty`** (util-linux) for the default session command.
 
@@ -121,34 +122,63 @@ This opens pairing mode once and exits when a device has paired or the window ha
 
 While pairing mode is open:
 - **macOS:** System Settings → Bluetooth → the box's name under Nearby Devices → Connect.
-- **Linux:** run `bluetoothctl`, then `scan on` and `pair <address>`.
+- **Linux:** run `bluetoothctl`, then `scan on`, and `pair` with the address `scan` shows next to the box's name. That's the only time you need the address.
 
-The box's log names every device that pairs: `journalctl -u btconsole-pairing`, or the output of `--now`. The box's address is in `bluetoothctl show`.
+The box's log names every device that pairs: `journalctl -u btconsole-pairing`, or the output of `--now`.
 
-**Revoking access:** `bluetoothctl remove <address>` on the box deletes the bond, and that device no longer gets in. `bluetoothctl devices Paired` lists who has access.
+### Who has access
+
+On the box:
+
+```
+# btconsole devices
+ #  name                 address            console  trusted  connected
+ 1  workstation          AA:BB:CC:00:00:01  yes      no       no
+ 2  Laptop               AA:BB:CC:00:00:02  yes      yes      yes
+```
+
+**The columns:**
+- **console:** the device has a stored key, so `btconsole serve` lets it in.
+- **trusted:** the device may use the box's other Bluetooth profiles without asking (see [Security](#security)). `btconsole` doesn't need trust.
+
+**Commands:**
+- **`btconsole devices untrust 2`:** takes trust away. `untrust --all` does it for every device.
+- **`btconsole devices remove work`:** deletes the bond, so that device no longer gets a console until it pairs again. It asks first; `--yes` skips the question.
+
+**Choosing a device:** use a number from the list, the name, a unique part of the name (at least 3 characters), or the address.
 
 ## Clients
 
-**Linux:** build it with `make`, or `make PAIRING=0` for a client only.
+Connect by name; you shouldn't have to type an address:
 
 ```bash
-btconsole AA:BB:CC:DD:EE:FF        # channel 22 by default; "~." at the start of a line quits
+btconsole nanopi           # "~." at the start of a line quits
+btconsole --list           # known names: ~/.btconsole/hosts, and the devices paired with this machine
 ```
 
-It runs as a normal user.
+**How a name is found:**
+1. **The hosts file:** `~/.btconsole/hosts`, with lines of `name address [channel]`. The default channel is 22.
+2. **The paired devices:** otherwise, among this machine's paired Bluetooth devices, by name or a unique part of it (3 characters or more). A match is saved to the hosts file under the name you typed, so `btconsole nanopi` keeps working even if the box is renamed.
+
+An address works too: `btconsole AA:BB:CC:DD:EE:FF`. A channel after the name overrides the hosts file's.
+
+**Linux:** build it with `make`, or `make DBUS=0` for a client without the paired-device lookup. It runs as a normal user.
 - **No output before the connection closes:** the server refused you, usually because this device isn't paired with it. The server's log says why.
-- **Alternative:** `rfcomm connect hci0 AA:BB:CC:DD:EE:FF 22` with `screen /dev/rfcomm0` works too.
+- **Alternative:** `rfcomm connect hci0 <address> 22` with `screen /dev/rfcomm0` works too.
 
 **macOS:** `/dev/cu.<name>` doesn't work on macOS 26: the port opens but no channel is ever set up. Use the native client:
 
 ```bash
 cd macos && make
-./btconsole AA:BB:CC:DD:EE:FF          # or AA-BB-CC-DD-EE-FF
-./btconsole --probe AA:BB:CC:DD:EE:FF  # print the prompt and exit
+./btconsole nanopi            # the same names and ~/.btconsole/hosts as on Linux
+./btconsole --probe nanopi    # print the prompt and exit
+./btconsole --list
 ```
 
 macOS asks once per terminal app for Bluetooth access. `BTCONSOLE_DEBUG=1` traces the SDP query and channel open.
-- **First attempt times out** ("no RFCOMM connection within 30 s"): seen on the first connection after the box rebooted or restarted `bluetoothd`. The next attempt worked each time. The header of [`macos/btconsole.swift`](macos/btconsole.swift) lists what macOS 26 needs for an RFCOMM open to work.
+- **First attempt times out** ("no RFCOMM connection within 30 s"): seen on the first connection after the box rebooted or restarted `bluetoothd`. The next attempt worked each time.
+
+The header of [`macos/btconsole.swift`](macos/btconsole.swift) lists what macOS 26 needs for an RFCOMM open to work.
 
 **Others:** anything that speaks the Serial Port Profile should work: Android serial-terminal apps, or a Windows Bluetooth COM port. These are untested.
 
@@ -158,7 +188,7 @@ macOS asks once per terminal app for Bluetooth access. `BTCONSOLE_DEBUG=1` trace
 
 A Bluetooth console is a convenience for getting at a box when its network is down. **Don't rely on it as your only safeguard, and don't use it where you wouldn't put a login prompt on a serial port someone else could plug into.** What protects it:
 
-1. **Bonding:** only devices with a stored link key get a session. You can revoke one with `bluetoothctl remove`.
+1. **Bonding:** only devices with a stored link key get a session. `btconsole devices` lists them; `btconsole devices remove` revokes one.
 2. **Link encryption,** with keys from that pairing.
 3. **The login password.**
 
@@ -167,14 +197,14 @@ Here is what that does and doesn't protect against.
 - **Pairing is unauthenticated ("just works").** The box can't show or confirm a passkey, so the pairing has no protection against an attacker in the middle.
   - **During pairing mode, anyone in range can pair:** first come, first served.
   - **An attacker present during the pairing** can intercept it and learn the link key. With the key, they can impersonate your laptop or decrypt the session later.
-  - **So:** pair in a quiet place, keep the window short, and check the log or `bluetoothctl devices Paired` afterwards for who actually paired.
+  - **So:** pair in a quiet place, keep the window short, and check the log or `btconsole devices` afterwards for who actually paired.
 - **Encryption strength depends on both controllers.** If both support Secure Connections (Bluetooth 4.1+ and enabled on both sides), the link uses P-256 and AES-CCM. Otherwise it falls back to P-192 and E0, which is weaker.
 - **Known BR/EDR attacks:** KNOB (CVE-2019-9506, encryption key size forced down), BIAS (CVE-2020-10135, impersonating a paired device), BLURtooth (CVE-2020-15802) and BLUFFS (CVE-2023-24023, session-key reuse up to Bluetooth 5.4). Firmware fixes exist for some of them but not all; cheap USB dongles often never get firmware updates. **Keep the kernel and the controller firmware current.**
 - **Range is further than you think.** A class 2 radio reaches about 10 m to a phone, but an attacker with a directional antenna can be much further away.
 - **The password is the last line of defence.** A paired device, legitimate or not, gets a `login:` prompt. Login attempts are slow: PAM's default delay is about 3 s after a failure, across up to `--max-sessions` sessions. They aren't rate-limited beyond that.
   - **Use strong passwords.**
   - **Consider keeping `root` out:** for example `pam_access` in `/etc/pam.d/login`. That also covers a real serial console; ssh uses its own PAM service.
-- **Don't mark devices trusted.** `btconsole` doesn't need it, and `btconsole pairing` doesn't do it. A trusted device may use the box's other Bluetooth profiles without asking: audio, or input devices that act as a keyboard on the box. Remove trust with `bluetoothctl untrust <address>`. Turn off what you don't use with `bluetoothd --noplugin=input,hog,a2dp,avrcp,network` in the `bluetooth.service` drop-in.
+- **Don't mark devices trusted.** `btconsole` doesn't need it, and `btconsole pairing` doesn't do it. A trusted device may use the box's other Bluetooth profiles without asking: audio, or input devices that act as a keyboard on the box. `btconsole devices` shows which devices are trusted; `btconsole devices untrust` takes trust away. Turn off what you don't use with `bluetoothd --noplugin=input,hog,a2dp,avrcp,network` in the `bluetooth.service` drop-in.
 - **`--insecure` admits any device, paired or not, and doesn't require encryption.** Don't use it outside a lab.
 - **Sessions are visible in the journal** with the peer's address: `journalctl -u btconsole`. Consider stopping the service when you don't need it.
 
