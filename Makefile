@@ -5,11 +5,11 @@ UNITDIR   ?= $(SYSCONFDIR)/systemd/system
 VERSION   ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo 0.1)
 CFLAGS    ?= -O2 -g
 CFLAGS    += -Wall -Wextra -Wno-unused-parameter -DVERSION='"$(VERSION)"'
-LDLIBS    += -lbluetooth
+LDLIBS    += -lbluetooth -lcrypt
 # D-Bus features (pairing mode, btconsole devices, connecting by a paired device's name) use
 # sd-bus (libsystemd-dev / systemd-devel). DBUS=0 builds without them.
 DBUS      ?= 1
-SRCS      := src/btconsole.c
+SRCS      := src/btconsole.c src/enrol.c
 ifeq ($(DBUS),1)
 SRCS      += src/pairing.c src/devices.c
 CFLAGS    += -DHAVE_SDBUS $(shell pkg-config --cflags libsystemd 2>/dev/null)
@@ -18,7 +18,7 @@ endif
 
 all: btconsole
 
-btconsole: $(SRCS) src/devices.h
+btconsole: $(SRCS) src/devices.h src/enrol.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $(SRCS) $(LDLIBS)
 
 install: btconsole

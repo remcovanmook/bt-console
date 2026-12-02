@@ -12,6 +12,7 @@
  */
 #define _GNU_SOURCE
 #include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,6 +22,7 @@
 #include <systemd/sd-bus.h>
 
 #include "devices.h"
+#include "enrol.h"
 
 #define MAX_DEVICES 64
 
@@ -180,6 +182,16 @@ static const char *yesno(int v)
 	return v < 0 ? "?" : v ? "yes" : "no";
 }
 
+/* Console access: bonded, and enrolled if a passkey is set. */
+static const char *console_state(const struct bt_device *d, int passkey)
+{
+	if (d->bonded == 0)
+		return "no";
+	if (passkey && !enrol_check(d->address))
+		return "passkey";
+	return yesno(d->bonded);
+}
+
 /* Characters, not bytes: names are UTF-8 ("Kim’s MacBook"). */
 static int utf8_len(const char *s)
 {
@@ -197,11 +209,17 @@ static void print_devices(const struct bt_device *devs, int n)
 	for (i = 0; i < n; i++)
 		if (utf8_len(devs[i].name) > w)
 			w = utf8_len(devs[i].name);
+	int passkey = enrol_required(), waiting = 0;
+
 	printf(" #  %-*s  %-17s  console  trusted  connected\n", w, "name", "address");
 	for (i = 0; i < n; i++)
 		printf("%2d  %s%*s  %-17s  %-7s  %-7s  %s\n", i + 1, devs[i].name,
 		       w - utf8_len(devs[i].name), "", devs[i].address,
-		       yesno(devs[i].bonded), yesno(devs[i].trusted), yesno(devs[i].connected));
+		       console_state(&devs[i], passkey), yesno(devs[i].trusted), yesno(devs[i].connected));
+	for (i = 0; i < n; i++)
+		waiting += !strcmp(console_state(&devs[i], passkey), "passkey");
+	if (waiting)
+		printf("(passkey: paired, but enters the enrolment passkey on its first connection)\n");
 }
 
 static void devices_usage(FILE *f)
@@ -210,6 +228,7 @@ static void devices_usage(FILE *f)
 		"usage: btconsole devices [--adapter hciN]            list paired devices\n"
 		"       btconsole devices untrust WHO... | --all       take away trust\n"
 		"       btconsole devices remove [--yes] WHO...        delete the bond: no more console access\n"
+		"       btconsole devices enrol WHO...                 enrol without the passkey\n"
 		"\n"
 		"WHO is a number from the list, an address, a name, or a unique part of a name\n"
 		"(3 characters or more). remove asks first when run at a terminal.\n"
@@ -236,7 +255,7 @@ int devices_main(int argc, char **argv)
 		devices_usage(stdout);
 		return 0;
 	}
-	if (strcmp(cmd, "list") && strcmp(cmd, "untrust") && strcmp(cmd, "remove")) {
+	if (strcmp(cmd, "list") && strcmp(cmd, "untrust") && strcmp(cmd, "remove") && strcmp(cmd, "enrol")) {
 		devices_usage(stderr);
 		return 2;
 	}
@@ -284,6 +303,15 @@ int devices_main(int argc, char **argv)
 			rc = 1;
 			continue;
 		}
+		if (!strcmp(cmd, "enrol")) {
+			if (enrol_add(devs[k].address, devs[k].name) < 0) {
+				fprintf(stderr, "btconsole: enrol %s: %s\n", devs[k].name, strerror(errno));
+				rc = 1;
+			} else {
+				printf("%s (%s): enrolled\n", devs[k].name, devs[k].address);
+			}
+			continue;
+		}
 		if (!strcmp(cmd, "untrust")) {
 			if (devs[k].trusted == 0) {
 				if (!all)
@@ -316,6 +344,8 @@ int devices_main(int argc, char **argv)
 				e.message ? e.message : strerror(-r));
 			rc = 1;
 		} else {
+			if (!strcmp(cmd, "remove"))
+				enrol_remove(devs[k].address);
 			printf("%s (%s): %s\n", devs[k].name, devs[k].address,
 			       !strcmp(cmd, "untrust") ? "no longer trusted" : "removed, no console access");
 		}
@@ -361,4 +391,25 @@ int dbus_print_paired(void)
 	for (i = 0; i < n; i++)
 		printf("  %-24s %s\n", devs[i].name, devs[i].address);
 	return n;
+}
+
+/* Bonded devices on any adapter, for "btconsole passkey set". */
+int bonded_devices(char addrs[][18], char names[][128], int max)
+{
+	struct bt_device devs[MAX_DEVICES];
+	sd_bus *bus = NULL;
+	int n, i, k = 0;
+
+	if (sd_bus_open_system(&bus) < 0)
+		return 0;
+	n = list_paired(bus, NULL, devs, MAX_DEVICES);
+	sd_bus_unref(bus);
+	for (i = 0; i < n && k < max; i++) {
+		if (devs[i].bonded == 0)
+			continue;
+		snprintf(addrs[k], 18, "%s", devs[i].address);
+		snprintf(names[k], 128, "%s", devs[i].name);
+		k++;
+	}
+	return k;
 }

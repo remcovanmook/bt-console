@@ -1,0 +1,350 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Enrolment passkey: a second gate after pairing.
+ *
+ * Pairing on a headless box is "just works", so anyone in range during pairing mode can pair.
+ * With a passkey set, a paired device gets no login prompt until it has entered the passkey
+ * once; it's then enrolled and goes straight to login from then on.
+ *
+ *   btconsole passkey set [--enrol-existing]   set it (asks twice); stores a crypt(3) hash
+ *   btconsole passkey clear                    turn enrolment off: every paired device gets in
+ *   btconsole passkey status
+ *
+ * Files: /etc/btconsole/passkey (hash, 0600) and /var/lib/btconsole/enrolled
+ * ("ADDRESS  date  name" lines).
+ */
+#define _GNU_SOURCE
+#include <crypt.h>
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "enrol.h"
+
+#define CONF_DIR	"/etc/btconsole"
+#define PASSKEY_FILE	CONF_DIR "/passkey"
+#define STATE_DIR	"/var/lib/btconsole"
+#define ENROLLED_FILE	STATE_DIR "/enrolled"
+
+#define MAX_TRIES	3
+#define FAIL_DELAY	3	/* seconds after each wrong passkey */
+#define PROMPT_TIMEOUT	60	/* seconds to type it */
+
+static int read_hash(char *buf, size_t len)
+{
+	FILE *f = fopen(PASSKEY_FILE, "re");
+	char *nl;
+
+	if (!f)
+		return -1;
+	if (!fgets(buf, len, f))
+		buf[0] = 0;
+	fclose(f);
+	nl = strchr(buf, '\n');
+	if (nl)
+		*nl = 0;
+	return buf[0] == '$' ? 0 : -1;
+}
+
+int enrol_required(void)
+{
+	char hash[512];
+
+	return read_hash(hash, sizeof(hash)) == 0;
+}
+
+int enrol_check(const char *address)
+{
+	char line[512];
+	int found = 0;
+	FILE *f = fopen(ENROLLED_FILE, "re");
+
+	if (!f)
+		return 0;
+	while (!found && fgets(line, sizeof(line), f))
+		found = !strncasecmp(line, address, 17) && (line[17] == ' ' || line[17] == '\t');
+	fclose(f);
+	return found;
+}
+
+int enrol_add(const char *address, const char *name)
+{
+	char date[32];
+	time_t now = time(NULL);
+	FILE *f;
+
+	if (enrol_check(address))
+		return 0;
+	mkdir(STATE_DIR, 0700);
+	f = fopen(ENROLLED_FILE, "ae");
+	if (!f)
+		return -1;
+	strftime(date, sizeof(date), "%Y-%m-%d", localtime(&now));
+	fprintf(f, "%.17s  %s  %s\n", address, date, name ? name : "");
+	return fclose(f);
+}
+
+int enrol_remove(const char *address)
+{
+	char line[512], tmp[] = ENROLLED_FILE ".XXXXXX";
+	FILE *in = fopen(ENROLLED_FILE, "re"), *out;
+	int fd, removed = 0;
+
+	if (!in)
+		return 0;
+	fd = mkstemp(tmp);
+	out = fd >= 0 ? fdopen(fd, "w") : NULL;
+	if (!out) {
+		fclose(in);
+		return -1;
+	}
+	while (fgets(line, sizeof(line), in)) {
+		if (!strncasecmp(line, address, 17)) {
+			removed = 1;
+			continue;
+		}
+		fputs(line, out);
+	}
+	fclose(in);
+	fchmod(fileno(out), 0600);
+	if (fclose(out) != 0 || rename(tmp, ENROLLED_FILE) < 0) {
+		unlink(tmp);
+		return -1;
+	}
+	return removed;
+}
+
+/* ---- the prompt, on the RFCOMM socket, before any getty ---- */
+
+static int sock_write(int sk, const char *s)
+{
+	size_t len = strlen(s);
+
+	while (len) {
+		ssize_t n = write(sk, s, len);
+
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			return -1;
+		s += n;
+		len -= n;
+	}
+	return 0;
+}
+
+/* A line from the client, echoing '*'. -1 on disconnect or timeout. */
+static int read_line(int sk, char *buf, size_t len)
+{
+	size_t n = 0;
+	time_t deadline = time(NULL) + PROMPT_TIMEOUT;
+
+	for (;;) {
+		struct pollfd p = { .fd = sk, .events = POLLIN };
+		int left = (int)(deadline - time(NULL));
+		char c;
+
+		if (left <= 0 || poll(&p, 1, left * 1000) <= 0)
+			return -1;
+		if (read(sk, &c, 1) != 1)
+			return -1;
+		if (c == '\r' || c == '\n') {
+			buf[n] = 0;
+			sock_write(sk, "\r\n");
+			return 0;
+		}
+		if (c == 0x7f || c == 0x08) {
+			if (n) {
+				n--;
+				sock_write(sk, "\b \b");
+			}
+		} else if (c == 0x03 || c == 0x04) {
+			return -1;
+		} else if (n + 1 < len && (unsigned char)c >= 0x20) {
+			buf[n++] = c;
+			sock_write(sk, "*");
+		}
+	}
+}
+
+int enrol_session(int sk, const char *peer)
+{
+	struct crypt_data cd;
+	char hash[512], input[256];
+	const char *out;
+	int tries;
+
+	if (read_hash(hash, sizeof(hash)) < 0)
+		return 0;	/* no passkey: nothing to enrol */
+
+	sock_write(sk, "\r\nThis device isn't enrolled on this console yet.\r\n");
+	for (tries = 1; tries <= MAX_TRIES; tries++) {
+		sock_write(sk, "btconsole passkey: ");
+		if (read_line(sk, input, sizeof(input)) < 0) {
+			fprintf(stderr, "%s: enrolment abandoned\n", peer);
+			return -1;
+		}
+		if (!input[0]) {	/* just Enter (clients send one on connect): ask again */
+			tries--;
+			continue;
+		}
+		memset(&cd, 0, sizeof(cd));
+		out = crypt_r(input, hash, &cd);
+		explicit_bzero(input, sizeof(input));
+		if (out && out[0] == '$' && !strcmp(out, hash)) {
+			if (enrol_add(peer, NULL) < 0)
+				fprintf(stderr, "%s: enrolled, but %s: %s\n", peer, ENROLLED_FILE, strerror(errno));
+			else
+				fprintf(stderr, "%s: enrolled\n", peer);
+			sock_write(sk, "Enrolled.\r\n");
+			return 0;
+		}
+		fprintf(stderr, "%s: wrong passkey (attempt %d of %d)\n", peer, tries, MAX_TRIES);
+		sleep(FAIL_DELAY);
+		sock_write(sk, "Wrong passkey.\r\n");
+	}
+	return -1;
+}
+
+/* ---- btconsole passkey ---- */
+
+/* From the terminal without echo; without one, a line from stdin (for scripts). */
+static int read_secret(const char *prompt, char *buf, size_t len)
+{
+	struct termios old, noecho;
+	int fd = open("/dev/tty", O_RDWR | O_CLOEXEC);
+	char *nl;
+
+	if (fd < 0) {
+		if (!fgets(buf, len, stdin))
+			buf[0] = 0;
+	} else {
+		FILE *in = fdopen(fd, "r+");
+
+		if (!in) {
+			close(fd);
+			return -1;
+		}
+		fputs(prompt, in);
+		fflush(in);
+		tcgetattr(fd, &old);
+		noecho = old;
+		noecho.c_lflag &= ~ECHO;
+		tcsetattr(fd, TCSAFLUSH, &noecho);
+		if (!fgets(buf, len, in))
+			buf[0] = 0;
+		tcsetattr(fd, TCSAFLUSH, &old);
+		fputs("\n", in);
+		fclose(in);
+	}
+	nl = strchr(buf, '\n');
+	if (nl)
+		*nl = 0;
+	return 0;
+}
+
+static int passkey_set(int enrol_existing)
+{
+	char a[256], b[256], tmp[] = PASSKEY_FILE ".XXXXXX";
+	const char *salt, *hash;
+	int fd;
+
+	if (read_secret("New btconsole passkey: ", a, sizeof(a)) < 0 ||
+	    read_secret("Again: ", b, sizeof(b)) < 0)
+		return 1;
+	if (strcmp(a, b)) {
+		fprintf(stderr, "btconsole: the two don't match\n");
+		return 1;
+	}
+	if (strlen(a) < 8) {
+		fprintf(stderr, "btconsole: use at least 8 characters; it's typed once per device\n");
+		return 1;
+	}
+	salt = crypt_gensalt(NULL, 0, NULL, 0);	/* the system's preferred method (yescrypt) */
+	hash = salt ? crypt(a, salt) : NULL;
+	explicit_bzero(a, sizeof(a));
+	explicit_bzero(b, sizeof(b));
+	if (!hash || hash[0] != '$') {
+		fprintf(stderr, "btconsole: crypt failed\n");
+		return 1;
+	}
+	mkdir(CONF_DIR, 0700);
+	fd = mkstemp(tmp);
+	if (fd < 0 || dprintf(fd, "%s\n", hash) < 0 || fchmod(fd, 0600) < 0 || close(fd) < 0 ||
+	    rename(tmp, PASSKEY_FILE) < 0) {
+		fprintf(stderr, "btconsole: writing %s: %s\n", PASSKEY_FILE, strerror(errno));
+		unlink(tmp);
+		return 1;
+	}
+	printf("passkey set: paired devices now enrol once with it before they get a login prompt\n");
+
+#ifdef HAVE_SDBUS
+	{
+		char addrs[64][18], names[64][128];
+		int n = bonded_devices(addrs, names, 64), i, todo = 0;
+
+		for (i = 0; i < n; i++)
+			todo += !enrol_check(addrs[i]);
+		if (todo && !enrol_existing && isatty(STDIN_FILENO)) {
+			char answer[16] = "";
+
+			printf("These paired devices aren't enrolled:\n");
+			for (i = 0; i < n; i++)
+				if (!enrol_check(addrs[i]))
+					printf("  %s  %s\n", addrs[i], names[i]);
+			printf("Enrol them now, so they don't need the passkey? [y/N] ");
+			fflush(stdout);
+			enrol_existing = fgets(answer, sizeof(answer), stdin) && (answer[0] == 'y' || answer[0] == 'Y');
+		}
+		for (i = 0; enrol_existing && i < n; i++)
+			if (!enrol_check(addrs[i]) && enrol_add(addrs[i], names[i]) == 0)
+				printf("enrolled %s (%s)\n", names[i], addrs[i]);
+	}
+#endif
+	return 0;
+}
+
+int passkey_main(int argc, char **argv)
+{
+	const char *cmd = argc > 1 ? argv[1] : "status";
+
+	if (!strcmp(cmd, "set"))
+		return passkey_set(argc > 2 && !strcmp(argv[2], "--enrol-existing"));
+	if (!strcmp(cmd, "clear")) {
+		if (unlink(PASSKEY_FILE) < 0 && errno != ENOENT) {
+			perror(PASSKEY_FILE);
+			return 1;
+		}
+		printf("passkey cleared: every paired device gets a login prompt (enrolments kept in %s)\n",
+		       ENROLLED_FILE);
+		return 0;
+	}
+	if (!strcmp(cmd, "status")) {
+		char line[512];
+		int n = 0;
+		FILE *f;
+
+		printf("passkey: %s\n", enrol_required() ? "set (" PASSKEY_FILE ")" : "not set: paired devices get in directly");
+		f = fopen(ENROLLED_FILE, "re");
+		while (f && fgets(line, sizeof(line), f))
+			n++;
+		if (f)
+			fclose(f);
+		printf("enrolled devices: %d (%s)\n", n, ENROLLED_FILE);
+		return 0;
+	}
+	fprintf(stderr,
+		"usage: btconsole passkey set [--enrol-existing]   set the enrolment passkey (asks twice)\n"
+		"       btconsole passkey clear                    turn enrolment off\n"
+		"       btconsole passkey status\n");
+	return !strcmp(cmd, "-h") || !strcmp(cmd, "--help") ? 0 : 2;
+}

@@ -138,14 +138,44 @@ On the box:
 ```
 
 **The columns:**
-- **console:** the device has a stored key, so `btconsole serve` lets it in.
+- **console:** the device has a stored key, so `btconsole serve` lets it in. It shows `passkey` when an enrolment passkey is set and the device hasn't entered it yet.
 - **trusted:** the device may use the box's other Bluetooth profiles without asking (see [Security](#security)). `btconsole` doesn't need trust.
 
 **Commands:**
 - **`btconsole devices untrust 2`:** takes trust away. `untrust --all` does it for every device.
 - **`btconsole devices remove work`:** deletes the bond, so that device no longer gets a console until it pairs again. It asks first; `--yes` skips the question.
 
+- **`btconsole devices enrol 2`:** enrols a device without it entering the passkey.
+
 **Choosing a device:** use a number from the list, the name, a unique part of the name (at least 3 characters), or the address.
+
+### Enrolment passkey
+
+Pairing mode accepts anyone who pairs while it's open. An **enrolment passkey** adds a second gate: a newly paired device gets no `login:` prompt until it has entered the passkey once, on its first connection. After that it's enrolled and goes straight to login.
+
+```
+# btconsole passkey set           # asks twice; offers to enrol the devices already paired
+# btconsole passkey status
+# btconsole passkey clear         # turn it off: every paired device gets in again
+```
+
+The first connection of a newly paired device then looks like this:
+
+```
+This device isn't enrolled on this console yet.
+btconsole passkey: ****************
+Enrolled.
+
+nanopi login:
+```
+
+**The prompt:** 3 tries per connection, with a 3 s delay after each wrong one. Each attempt is logged.
+
+**Files:**
+- **The passkey:** only a crypt(3) hash is stored, the same kind as `/etc/shadow`, in `/etc/btconsole/passkey` (mode 0600).
+- **Enrolled devices:** listed in `/var/lib/btconsole/enrolled`. `btconsole devices remove` drops a device's enrolment along with its bond.
+
+**Why not a Bluetooth PIN?** Modern pairing (Secure Simple Pairing) generates the passkey randomly on the side that displays it, so a box can't have a fixed one. A fixed PIN needs legacy pairing, which means turning Secure Simple Pairing off: weaker crypto, a PIN that can be cracked offline from a recorded pairing, and existing bonds at risk.
 
 ## Clients
 
@@ -189,8 +219,9 @@ The header of [`macos/btconsole.swift`](macos/btconsole.swift) lists what macOS 
 A Bluetooth console is a convenience for getting at a box when its network is down. **Don't rely on it as your only safeguard, and don't use it where you wouldn't put a login prompt on a serial port someone else could plug into.** What protects it:
 
 1. **Bonding:** only devices with a stored link key get a session. `btconsole devices` lists them; `btconsole devices remove` revokes one.
-2. **Link encryption,** with keys from that pairing.
-3. **The login password.**
+2. **The enrolment passkey,** if you set one: a newly paired device must know it before it gets a login prompt.
+3. **Link encryption,** with keys from that pairing.
+4. **The login password.**
 
 Here is what that does and doesn't protect against.
 
@@ -198,6 +229,7 @@ Here is what that does and doesn't protect against.
   - **During pairing mode, anyone in range can pair:** first come, first served.
   - **An attacker present during the pairing** can intercept it and learn the link key. With the key, they can impersonate your laptop or decrypt the session later.
   - **So:** pair in a quiet place, keep the window short, and check the log or `btconsole devices` afterwards for who actually paired.
+  - **Set an enrolment passkey:** a stranger who pairs during the window then gets a passkey prompt, not a login prompt. It doesn't help against someone who intercepted the pairing itself: they can read the passkey as you send it. Use a passphrase rather than a short code. Attempts are slow, but nothing stops an attacker from reconnecting and trying again.
 - **Encryption strength depends on both controllers.** If both support Secure Connections (Bluetooth 4.1+ and enabled on both sides), the link uses P-256 and AES-CCM. Otherwise it falls back to P-192 and E0, which is weaker.
 - **Known BR/EDR attacks:** KNOB (CVE-2019-9506, encryption key size forced down), BIAS (CVE-2020-10135, impersonating a paired device), BLURtooth (CVE-2020-15802) and BLUFFS (CVE-2023-24023, session-key reuse up to Bluetooth 5.4). Firmware fixes exist for some of them but not all; cheap USB dongles often never get firmware updates. **Keep the kernel and the controller firmware current.**
 - **Range is further than you think.** A class 2 radio reaches about 10 m to a phone, but an attacker with a directional antenna can be much further away.

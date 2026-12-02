@@ -4,7 +4,8 @@
  *
  *   btconsole serve [options] [-- command ...]   run the console server (as root)
  *   btconsole pairing [options]                   pairing mode, e.g. on a button press (pairing.c)
- *   btconsole devices [untrust|remove WHO]        paired devices, by name (devices.c)
+ *   btconsole devices [untrust|remove|enrol WHO]  paired devices, by name (devices.c)
+ *   btconsole passkey set|clear|status            enrolment passkey (enrol.c)
  *   btconsole NAME|ADDRESS [channel]              connect to a console ("~." quits)
  *
  * The server accepts RFCOMM connections itself and runs a getty on a pseudo-terminal for each
@@ -46,6 +47,7 @@
 #include <bluetooth/sdp.h>
 #include <bluetooth/sdp_lib.h>
 
+#include "enrol.h"
 #ifdef HAVE_SDBUS
 #include "devices.h"
 #endif
@@ -293,6 +295,12 @@ static void session(int sk, const char *peer, char **command)
 	sigset_t sigs;
 	pid_t pid;
 
+	/* With an enrolment passkey set, a paired device enters it once before its first login. */
+	if (enrol_required() && !enrol_check(peer) && enrol_session(sk, peer) < 0) {
+		shutdown(sk, SHUT_RDWR);
+		_exit(0);
+	}
+
 	master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
 	if (master < 0 || grantpt(master) < 0 || unlockpt(master) < 0 ||
 	    ptsname_r(master, pts, sizeof(pts))) {
@@ -439,7 +447,8 @@ static void usage(FILE *f)
 		"       btconsole --list                       known hosts and paired devices\n"
 		"       btconsole serve [options] [-- command ...]   run the server (below)\n"
 		"       btconsole pairing [options]            pairing mode (btconsole pairing --help)\n"
-		"       btconsole devices [untrust|remove ...] paired devices (btconsole devices --help)\n"
+		"       btconsole devices [untrust|remove|enrol ...] paired devices (btconsole devices --help)\n"
+		"       btconsole passkey set|clear|status     enrolment passkey for newly paired devices\n"
 		"\n"
 		"NAME is a name from ~/.btconsole/hosts (\"name address [channel]\" lines) or of a\n"
 		"device paired with this machine; one found that way is added to the hosts file.\n"
@@ -822,7 +831,7 @@ static int client(const char *who, int channel_arg)
 {
 	struct sockaddr_rc addr;
 	struct bt_security sec;
-	int sk, at_line_start = 1, tilde = 0, received = 0, channel = DEFAULT_CHANNEL;
+	int sk, at_line_start = 1, tilde = 0, received = 0, channel = DEFAULT_CHANNEL, rc, tries = 0;
 	char buf[4096], address[18];
 
 	if (channel_arg > 0)
@@ -848,7 +857,16 @@ static int client(const char *who, int channel_arg)
 	memset(&sec, 0, sizeof(sec));
 	sec.level = BT_SECURITY_MEDIUM;
 	setsockopt(sk, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec));
-	if (connect(sk, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+	/* EBUSY: the previous connection to this device is still closing; retry for a few seconds. */
+	while ((rc = connect(sk, (struct sockaddr *)&addr, sizeof(addr))) < 0 && errno == EBUSY && tries++ < 5) {
+		close(sk);
+		sleep(1);
+		sk = socket(AF_BLUETOOTH, SOCK_STREAM | SOCK_CLOEXEC, BTPROTO_RFCOMM);
+		if (sk < 0)
+			break;
+		setsockopt(sk, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec));
+	}
+	if (rc < 0) {
 		int e = errno;
 
 		fprintf(stderr, "btconsole: connect to %s channel %d: %s\n", address, channel, strerror(e));
@@ -948,6 +966,8 @@ int main(int argc, char **argv)
 		return serve(argc - 1, argv + 1);
 	if (!strcmp(argv[1], "--list") || !strcmp(argv[1], "-l"))
 		return list_hosts();
+	if (!strcmp(argv[1], "passkey"))
+		return passkey_main(argc - 1, argv + 1);
 	if (!strcmp(argv[1], "pairing") || !strcmp(argv[1], "devices")) {
 #ifdef HAVE_SDBUS
 		return (argv[1][0] == 'p' ? pairing_main : devices_main)(argc - 1, argv + 1);
