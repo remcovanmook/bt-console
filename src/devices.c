@@ -180,7 +180,7 @@ static const char *yesno(int v)
 	return v < 0 ? "?" : v ? "yes" : "no";
 }
 
-/* Characters, not bytes: names are UTF-8 ("Remco’s MacBook"). */
+/* Characters, not bytes: names are UTF-8 ("Kim’s MacBook"). */
 static int utf8_len(const char *s)
 {
 	int n = 0;
