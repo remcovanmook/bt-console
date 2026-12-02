@@ -3,6 +3,7 @@
  * btconsole: a login console over Bluetooth RFCOMM, and a client for it.
  *
  *   btconsole serve [options] [-- command ...]   run the console server (as root)
+ *   btconsole pairing [options]                   pairing mode, e.g. on a button press (pairing.c)
  *   btconsole <address> [channel]                 connect to a console ("~." quits)
  *
  * The server accepts RFCOMM connections itself and runs a getty on a pseudo-terminal for each
@@ -20,6 +21,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -39,6 +41,10 @@
 #include <bluetooth/rfcomm.h>
 #include <bluetooth/sdp.h>
 #include <bluetooth/sdp_lib.h>
+
+#ifdef HAVE_PAIRING
+int pairing_main(int argc, char **argv);
+#endif
 
 #ifndef VERSION
 #define VERSION "0.1"
@@ -393,19 +399,49 @@ static void session(int sk, const char *peer, char **command)
 
 /* ---- server ---- */
 
+/*
+ * Is the peer bonded, i.e. did bluetoothd store a link key for it? An encrypted link alone
+ * doesn't prove that: with no pairing agent the kernel accepts "just works" pairing without
+ * bonding from any device, which gives an encrypted link with a throwaway key.
+ */
+static int peer_bonded(int sk, const bdaddr_t *peer, const char *storage)
+{
+	struct sockaddr_rc local;
+	socklen_t len = sizeof(local);
+	char la[18], pa[18], path[PATH_MAX], line[256];
+	int found = 0;
+	FILE *f;
+
+	if (getsockname(sk, (struct sockaddr *)&local, &len) < 0)
+		return 0;
+	ba2str(&local.rc_bdaddr, la);
+	ba2str(peer, pa);
+	snprintf(path, sizeof(path), "%s/%s/%s/info", storage, la, pa);
+	f = fopen(path, "re");
+	if (!f)
+		return 0;
+	while (!found && fgets(line, sizeof(line), f))
+		found = !strncmp(line, "[LinkKey]", 9);
+	fclose(f);
+	return found;
+}
+
 static void usage(FILE *f)
 {
 	fprintf(f,
 		"btconsole " VERSION ": a login console over Bluetooth RFCOMM\n"
 		"\n"
 		"usage: btconsole serve [options] [-- command ...]\n"
+		"       btconsole pairing [options]     (see btconsole pairing --help)\n"
 		"       btconsole <address> [channel]\n"
 		"\n"
 		"serve options:\n"
 		"  -i, --adapter hciN    adapter to keep connectable (default hci0)\n"
 		"  -c, --channel N       RFCOMM channel (default %d)\n"
 		"  -n, --max-sessions N  concurrent sessions (default %d)\n"
-		"      --insecure        accept unencrypted links from unpaired devices\n"
+		"      --insecure        accept any device, paired or not, and unencrypted links\n"
+		"      --storage DIR     bluetoothd's state directory, to check bonds (default\n"
+		"                        /var/lib/bluetooth)\n"
 		"      --no-connectable  don't manage the adapter's connectable setting\n"
 		"      --no-sdp          don't publish a Serial Port SDP record\n"
 		"  command               run for each session on a pty (its stdin, stdout and\n"
@@ -421,6 +457,7 @@ static int serve(int argc, char **argv)
 		{ "channel", required_argument, NULL, 'c' },
 		{ "max-sessions", required_argument, NULL, 'n' },
 		{ "insecure", no_argument, NULL, 'I' },
+		{ "storage", required_argument, NULL, 's' },
 		{ "no-connectable", no_argument, NULL, 'C' },
 		{ "no-sdp", no_argument, NULL, 'S' },
 		{ "help", no_argument, NULL, 'h' },
@@ -430,6 +467,7 @@ static int serve(int argc, char **argv)
 	int insecure = 0, connectable = 1, sdp = 1, opt, sk, mfd = -1, sfd;
 	uint16_t index = 0;
 	char **command = (char **)default_command;
+	const char *storage = "/var/lib/bluetooth";
 	struct sockaddr_rc addr;
 	struct bt_security sec;
 	sdp_session_t *sdp_sess = NULL;
@@ -448,6 +486,9 @@ static int serve(int argc, char **argv)
 			break;
 		case 'I':
 			insecure = 1;
+			break;
+		case 's':
+			storage = optarg;
 			break;
 		case 'C':
 			connectable = 0;
@@ -485,7 +526,7 @@ static int serve(int argc, char **argv)
 		logmsg("RFCOMM socket: %s (is CONFIG_BT_RFCOMM enabled?)", strerror(errno));
 		return 1;
 	}
-	/* Medium = encrypted link, so only paired (bonded) devices get in. */
+	/* Medium = encrypted link. Encryption alone doesn't mean paired: see peer_bonded(). */
 	memset(&sec, 0, sizeof(sec));
 	sec.level = insecure ? BT_SECURITY_LOW : BT_SECURITY_MEDIUM;
 	if (setsockopt(sk, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec)) < 0)
@@ -559,6 +600,11 @@ static int serve(int argc, char **argv)
 				continue;
 			}
 			ba2str(&raddr.rc_bdaddr, peer);
+			if (!insecure && !peer_bonded(nsk, &raddr.rc_bdaddr, storage)) {
+				logmsg("%s: refused: not paired with this adapter (no stored link key)", peer);
+				close(nsk);
+				continue;
+			}
 			if (sessions >= max_sessions) {
 				static const char msg[] = "\r\nbtconsole: too many sessions\r\n";
 
@@ -606,7 +652,7 @@ static int client(const char *address, int channel)
 {
 	struct sockaddr_rc addr;
 	struct bt_security sec;
-	int sk, at_line_start = 1, tilde = 0;
+	int sk, at_line_start = 1, tilde = 0, received = 0;
 	char buf[4096];
 
 	memset(&addr, 0, sizeof(addr));
@@ -667,8 +713,12 @@ static int client(const char *address, int channel)
 			if (n <= 0) {
 				restore_tty();
 				fprintf(stderr, "\r\n[btconsole] connection closed\r\n");
-				return 0;
+				if (!received)
+					fprintf(stderr, "  (before any output: is this device paired with the server?"
+						" Its log says why)\n");
+				return received ? 0 : 1;
 			}
+			received = 1;
 			write_all(STDOUT_FILENO, buf, n);
 		}
 		if (p[0].revents) {
@@ -719,5 +769,13 @@ int main(int argc, char **argv)
 	}
 	if (!strcmp(argv[1], "serve"))
 		return serve(argc - 1, argv + 1);
+	if (!strcmp(argv[1], "pairing")) {
+#ifdef HAVE_PAIRING
+		return pairing_main(argc - 1, argv + 1);
+#else
+		fputs("btconsole: built without pairing support (PAIRING=0)\n", stderr);
+		return 2;
+#endif
+	}
 	return client(argv[1], argc > 2 ? atoi(argv[2]) : DEFAULT_CHANNEL);
 }

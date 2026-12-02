@@ -1,6 +1,6 @@
 # bt-console
 
-A login console over Bluetooth for small Linux boxes: single-board computers, routers and other headless ARM devices that have Bluetooth but no easy serial console. Pair your laptop once; after that you get a `login:` prompt over Bluetooth, even when the network is down.
+A login console over Bluetooth for small Linux boxes: single-board computers, routers and other headless ARM devices that have Bluetooth but no easy serial console. Pair your laptop once, for example by holding a button on the box; after that you get a `login:` prompt over Bluetooth, even when the network is down.
 
 ```
 laptop$ btconsole AA:BB:CC:DD:EE:FF
@@ -10,19 +10,22 @@ nanopi login:
 ```
 
 **What's here:**
-- **`btconsole serve`** (Linux, C): the server. It accepts RFCOMM connections and runs a getty on a pseudo-terminal for each one.
-- **`btconsole <address>`** (Linux, C): a client.
+- **`btconsole serve`** (Linux, C): the server. It accepts RFCOMM connections from paired devices and runs a getty on a pseudo-terminal for each one.
+- **`btconsole pairing`:** pairing mode for headless boxes, opened by holding a button on the box, or from a shell.
+- **`btconsole <address>`** (Linux): a client.
 - **`macos/`:** the same client for macOS, in Swift.
-- **`bt-pair-window`:** pairs a headless box with your laptop.
+
+**Read [Security](#security) before you use this.** A Bluetooth console is convenient, not strongly protected.
 
 ## Why not `rfcomm watch … getty`?
 
-The usual recipe is BlueZ's `rfcomm watch hci0 1 getty rfcomm0 115200`. It has two problems:
+The usual recipe is BlueZ's `rfcomm watch hci0 1 getty rfcomm0 115200`. It has three problems:
 
 1. **It burns a CPU core.** While a session is open, `rfcomm` waits for the getty in a `ppoll()` loop with a 200 ns timeout. On a NanoPi R76S that measured 31 % of a core and about 14,000 context switches a second, for as long as anyone is logged in.
 2. **The connection drops as soon as you type a user name.** `login` calls `vhangup()` on its terminal, and on the kernel's RFCOMM tty a hangup closes the Bluetooth link.
+3. **Unpaired devices can reach the login prompt.** Nothing checks that the other side is a device you paired. Asking for encryption doesn't help: without a pairing agent, the kernel accepts a "just works" pairing *without bonding* from any device that asks. That gives an encrypted link with a throwaway key.
 
-`btconsole` doesn't use the RFCOMM tty at all. It accepts RFCOMM sockets itself, gives each session its own pty, and relays between the two in a blocking `poll()`. Measured on the same boxes, it uses no CPU time and makes no context switches while a session waits at a prompt.
+`btconsole` doesn't use the RFCOMM tty at all. It accepts RFCOMM sockets itself, admits only peers with a stored link key (bonded devices), gives each session its own pty, and relays between the two in a blocking `poll()`. A session waiting at a prompt uses no CPU time and makes no context switches.
 
 It also:
 - runs several sessions at once (default 4)
@@ -35,8 +38,11 @@ It also:
 ## Requirements
 
 - **Kernel:** `CONFIG_BT`, `CONFIG_BT_BREDR`, `CONFIG_BT_RFCOMM`, and the driver for your controller (`CONFIG_BT_HCIBTUSB` for USB dongles, `CONFIG_BT_HCIUART_*` for on-board UART chips). Classic Bluetooth (BR/EDR) is required; BLE-only controllers can't do RFCOMM.
-- **BlueZ** (`bluetoothd`, `bluetoothctl`) and **libbluetooth** (`libbluetooth-dev` on Debian/Ubuntu, `bluez-libs-devel` on Fedora) to build.
-- **systemd** for the unit; `btconsole serve` itself doesn't need it.
+- **To build:**
+  - BlueZ (`bluetoothd`)
+  - libbluetooth (`libbluetooth-dev` on Debian/Ubuntu, `bluez-libs-devel` on Fedora)
+  - for `btconsole pairing`: libsystemd (`libsystemd-dev`, `systemd-devel`). `make PAIRING=0` builds without it.
+- **systemd** for the units; `btconsole serve` itself doesn't need it.
 - **`agetty`** (util-linux) for the default session command.
 
 ## Server setup
@@ -44,7 +50,7 @@ It also:
 On the box that should get a console, as root:
 
 ```bash
-apt install build-essential libbluetooth-dev bluez
+apt install build-essential pkg-config libbluetooth-dev libsystemd-dev bluez
 make
 make install install-sdp
 systemctl daemon-reload
@@ -54,13 +60,17 @@ systemctl enable --now btconsole
 
 **What gets installed:**
 - **`/usr/local/bin/btconsole`**
-- **`/usr/local/sbin/bt-pair-window`**
-- **`btconsole.service`:** started with `bluetooth.target`.
+- **`btconsole.service`:** the console, started with `bluetooth.target`.
+- **`btconsole-pairing.service`:** pairing mode on a button press; see below.
 - **A `bluetooth.service` drop-in** that runs `bluetoothd --compat`, so `btconsole` can publish its SDP record. Skip `install-sdp` if you only use Linux clients. The drop-in assumes `bluetoothd` is in `/usr/libexec/bluetooth/`; on Arch it's `/usr/lib/bluetooth/`.
 
-**Options** go in `/etc/default/btconsole`, for example `BTCONSOLE_OPTS="--channel 3 --adapter hci1"`. See `btconsole --help`.
+**Options** go in `/etc/default/btconsole`:
+- `BTCONSOLE_OPTS` for the server, e.g. `"--channel 3 --adapter hci1"`
+- `BTCONSOLE_PAIRING_OPTS` for pairing mode
 
-**Building elsewhere:** the binary only links `libbluetooth.so.3`, so a build from one board runs on another with the same distribution and architecture.
+See `btconsole --help` and `btconsole pairing --help`.
+
+**Building elsewhere:** the binary links `libbluetooth.so.3` and `libsystemd.so.0`, so a build from one board runs on another with the same distribution and architecture.
 
 **Check it:** `journalctl -u btconsole` should show:
 
@@ -72,31 +82,62 @@ hci0: connectable
 
 ## Pairing
 
-The console only accepts **paired** devices: links must be encrypted (`--insecure` turns this off). Headless boxes have no screen to confirm a pairing code on. So, on the box:
+Only paired devices get a console. **Pairing mode** is when the box is discoverable and pairable, and accepts the first device that pairs. A box without a screen or keyboard can't show or confirm a passkey, so it accepts "just works" pairing; see [Security](#security) for what that means. Pairing mode closes again after that device, or after 2 minutes.
+
+### By button
+
+Physical access to the box is the proof that you may pair with it.
+
+1. **Find a button** with `btconsole pairing --list-buttons`. It lists each input device and the keys it reports. A small board typically has a `gpio-keys` device for its buttons.
+
+   Input devices that arrive over Bluetooth, such as remotes and keyboards, are refused as triggers.
+2. **Configure it** in `/etc/default/btconsole`:
+
+   ```
+   BTCONSOLE_PAIRING_OPTS="--button /dev/input/by-path/platform-gpio-keys-event:KEY_WPS_BUTTON --led blue:wps"
+   ```
+
+   **Options:**
+   - **`--hold`:** how long the button must be held, default 3 s, so a brush against it does nothing.
+   - **`--led NAME`:** blinks `/sys/class/leds/NAME` while pairing mode is open; `ls /sys/class/leds` lists them.
+   - **`--window`:** how long pairing mode stays open, default 120 s.
+3. **Start it:** `systemctl enable --now btconsole-pairing`.
+
+**`btconsole pairing` takes exclusive use of the button** (`EVIOCGRAB`), so nothing else sees it. This matters because systemd-logind acts on some keys: by default `KEY_POWER` powers the box off and `KEY_RESTART` reboots it. While `btconsole-pairing` runs, logind no longer sees that button. If you stop the service, the button gets its old meaning back. `--no-grab` shares the button instead; only use it for a key nothing else acts on.
+
+**Make sure you have the right button.** Many boards also have a hardware reset button that Linux never sees. Pressing it resets the board at once. On the Banana Pi BPI-R4, frank-w's device tree maps the button labelled **WPS** to `KEY_RESTART`; the one labelled RESET is a hardware reset.
+
+### From a shell
+
+On the box, over ssh or a serial console:
 
 ```bash
-bt-pair-window 120
+btconsole pairing --now
 ```
 
-1. **The box becomes discoverable and pairable** for up to 120 seconds.
-2. **It accepts the first device that pairs** and trusts it.
-3. **It closes the window again.**
+This opens pairing mode once and exits when a device has paired or the window has closed.
 
-Meanwhile, pair from the laptop:
+### On the laptop
+
+While pairing mode is open:
 - **macOS:** System Settings → Bluetooth → the box's name under Nearby Devices → Connect.
-- **Linux:** `bluetoothctl`, then `scan on`, `pair <address>`, `trust <address>`.
+- **Linux:** run `bluetoothctl`, then `scan on` and `pair <address>`.
 
-While the window is open, any device in range can pair, so keep it short. The box's address is in `bluetoothctl show`.
+The box's log names every device that pairs: `journalctl -u btconsole-pairing`, or the output of `--now`. The box's address is in `bluetoothctl show`.
+
+**Revoking access:** `bluetoothctl remove <address>` on the box deletes the bond, and that device no longer gets in. `bluetoothctl devices Paired` lists who has access.
 
 ## Clients
 
-**Linux:** build it with `make` on the laptop, or use the box's build.
+**Linux:** build it with `make`, or `make PAIRING=0` for a client only.
 
 ```bash
 btconsole AA:BB:CC:DD:EE:FF        # channel 22 by default; "~." at the start of a line quits
 ```
 
-It runs as a normal user. `rfcomm connect hci0 AA:BB:CC:DD:EE:FF 22` with `screen /dev/rfcomm0` works too.
+It runs as a normal user.
+- **No output before the connection closes:** the server refused you, usually because this device isn't paired with it. The server's log says why.
+- **Alternative:** `rfcomm connect hci0 AA:BB:CC:DD:EE:FF 22` with `screen /dev/rfcomm0` works too.
 
 **macOS:** `/dev/cu.<name>` doesn't work on macOS 26: the port opens but no channel is ever set up. Use the native client:
 
@@ -106,11 +147,36 @@ cd macos && make
 ./btconsole --probe AA:BB:CC:DD:EE:FF  # print the prompt and exit
 ```
 
-macOS asks once per terminal app for Bluetooth access. `BTCONSOLE_DEBUG=1` traces the SDP query and channel open. The header of [`macos/btconsole.swift`](macos/btconsole.swift) lists what macOS 26 needs for an RFCOMM open to work.
+macOS asks once per terminal app for Bluetooth access. `BTCONSOLE_DEBUG=1` traces the SDP query and channel open.
+- **First attempt times out** ("no RFCOMM connection within 30 s"): seen on the first connection after the box rebooted or restarted `bluetoothd`. The next attempt worked each time. The header of [`macos/btconsole.swift`](macos/btconsole.swift) lists what macOS 26 needs for an RFCOMM open to work.
 
 **Others:** anything that speaks the Serial Port Profile should work: Android serial-terminal apps, or a Windows Bluetooth COM port. These are untested.
 
 **Window size:** sessions start at 80×24. Run `stty rows N cols M`, or `resize` from xterm, after logging in.
+
+## Security
+
+A Bluetooth console is a convenience for getting at a box when its network is down. **Don't rely on it as your only safeguard, and don't use it where you wouldn't put a login prompt on a serial port someone else could plug into.** What protects it:
+
+1. **Bonding:** only devices with a stored link key get a session. You can revoke one with `bluetoothctl remove`.
+2. **Link encryption,** with keys from that pairing.
+3. **The login password.**
+
+Here is what that does and doesn't protect against.
+
+- **Pairing is unauthenticated ("just works").** The box can't show or confirm a passkey, so the pairing has no protection against an attacker in the middle.
+  - **During pairing mode, anyone in range can pair:** first come, first served.
+  - **An attacker present during the pairing** can intercept it and learn the link key. With the key, they can impersonate your laptop or decrypt the session later.
+  - **So:** pair in a quiet place, keep the window short, and check the log or `bluetoothctl devices Paired` afterwards for who actually paired.
+- **Encryption strength depends on both controllers.** If both support Secure Connections (Bluetooth 4.1+ and enabled on both sides), the link uses P-256 and AES-CCM. Otherwise it falls back to P-192 and E0, which is weaker.
+- **Known BR/EDR attacks:** KNOB (CVE-2019-9506, encryption key size forced down), BIAS (CVE-2020-10135, impersonating a paired device), BLURtooth (CVE-2020-15802) and BLUFFS (CVE-2023-24023, session-key reuse up to Bluetooth 5.4). Firmware fixes exist for some of them but not all; cheap USB dongles often never get firmware updates. **Keep the kernel and the controller firmware current.**
+- **Range is further than you think.** A class 2 radio reaches about 10 m to a phone, but an attacker with a directional antenna can be much further away.
+- **The password is the last line of defence.** A paired device, legitimate or not, gets a `login:` prompt. Login attempts are slow: PAM's default delay is about 3 s after a failure, across up to `--max-sessions` sessions. They aren't rate-limited beyond that.
+  - **Use strong passwords.**
+  - **Consider keeping `root` out:** for example `pam_access` in `/etc/pam.d/login`. That also covers a real serial console; ssh uses its own PAM service.
+- **Don't mark devices trusted.** `btconsole` doesn't need it, and `btconsole pairing` doesn't do it. A trusted device may use the box's other Bluetooth profiles without asking: audio, or input devices that act as a keyboard on the box. Remove trust with `bluetoothctl untrust <address>`. Turn off what you don't use with `bluetoothd --noplugin=input,hog,a2dp,avrcp,network` in the `bluetooth.service` drop-in.
+- **`--insecure` admits any device, paired or not, and doesn't require encryption.** Don't use it outside a lab.
+- **Sessions are visible in the journal** with the peer's address: `journalctl -u btconsole`. Consider stopping the service when you don't need it.
 
 ## Beyond a getty
 
@@ -125,10 +191,10 @@ btconsole serve --channel 23 --no-sdp -- /usr/bin/picocom -b 115200 /dev/ttyUSB0
 
 **Servers:**
 
-| Board | Bluetooth | OS / kernel |
-|---|---|---|
-| FriendlyELEC NanoPi R76S (RK3576) | on-board Realtek, UART (`hci_uart_h5`) | Debian 13, vendor 6.1 |
-| Banana Pi BPI-R4 (MT7988A) | RTL8851BU USB stick (`btusb`; needs `usb-modeswitch` to leave its "driver CD" mode) | Debian 13, 6.18 |
+| Board | Bluetooth | OS / kernel | Pairing button |
+|---|---|---|---|
+| FriendlyELEC NanoPi R76S (RK3576) | on-board Realtek, UART (`hci_uart_h5`) | Debian 13, vendor 6.1 | `gpio-keys` `BTN_1` (not tested yet) |
+| Banana Pi BPI-R4 (MT7988A) | RTL8851BU USB stick (`btusb`; needs `usb-modeswitch` to leave its "driver CD" mode) | Debian 13, 6.18 | WPS button (`gpio-keys` `KEY_RESTART`), LED `blue:wps` |
 
 **Clients:**
 - Ubuntu 24.04 (BlueZ 5.72, Intel controller)
@@ -139,6 +205,11 @@ btconsole serve --channel 23 --no-sdp -- /usr/bin/picocom -b 115200 /dev/ttyUSB0
 - user name → `Password:` → `Login incorrect` → `login:`, with the link up throughout
 - several sessions at once
 - cleanup after a disconnect
+
+**Pairing mode** (BPI-R4):
+- **Pairing works:** opened by the button and by `--now`; the first device to pair is accepted and pairing mode closes.
+- **Refusals:** an unpaired device that connects directly is refused, and logind no longer reboots on the grabbed button.
+- **Connectable kept on:** when pairing mode's discoverable timeout ends, `bluetoothd` also turns connectable off. `btconsole serve` turns it back on.
 
 ## Licence
 

@@ -1,0 +1,17 @@
+[Unit]
+Description=Bluetooth pairing mode on a button press (btconsole)
+Documentation=https://github.com/remcovanmook/bt-console
+After=bluetooth.service
+Wants=bluetooth.service
+
+[Service]
+# Required: which button, e.g.
+#   BTCONSOLE_PAIRING_OPTS="--button /dev/input/by-path/platform-gpio-keys-event:KEY_RESTART --led blue:wps"
+# Find yours with: btconsole pairing --list-buttons
+EnvironmentFile=/etc/default/btconsole
+ExecStart=@PREFIX@/bin/btconsole pairing $BTCONSOLE_PAIRING_OPTS
+Restart=on-failure
+RestartSec=10s
+
+[Install]
+WantedBy=bluetooth.target

@@ -24,6 +24,7 @@ final class Console: NSObject, IOBluetoothRFCOMMChannelDelegate {
     var channel: IOBluetoothRFCOMMChannel?
     let probe: Bool
     var received = Data()
+    var gotData = false
 
     init(probe: Bool) { self.probe = probe }
     var onOpen: ((IOReturn, IOBluetoothRFCOMMChannel?) -> Void)?
@@ -38,12 +39,17 @@ final class Console: NSObject, IOBluetoothRFCOMMChannelDelegate {
 
     func rfcommChannelData(_ rfcommChannel: IOBluetoothRFCOMMChannel!, data dataPointer: UnsafeMutableRawPointer!, length dataLength: Int) {
         let d = Data(bytes: dataPointer, count: dataLength)
+        gotData = true
         if probe { received.append(d) } else { FileHandle.standardOutput.write(d) }
     }
 
     func rfcommChannelClosed(_ rfcommChannel: IOBluetoothRFCOMMChannel!) {
         restoreTerminal()
         if !probe { FileHandle.standardError.write("\r\n[btconsole] channel closed\r\n".data(using: .utf8)!) }
+        if !gotData {
+            FileHandle.standardError.write("  (before any output: is this Mac paired with the server? Its log says why)\n".data(using: .utf8)!)
+            exit(1)
+        }
         exit(0)
     }
 

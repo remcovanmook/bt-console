@@ -32,8 +32,8 @@ Measured on a NanoPi R76S with a session open and idle, over 10 s:
 ```
 
 **Main process:**
-- **Listening socket:** binds an RFCOMM socket on the channel, with `BT_SECURITY_MEDIUM`, which needs an encrypted link and so a paired device. It waits in `poll()` on that socket, a `signalfd` (`SIGCHLD`, `SIGTERM`, …) and the mgmt socket.
-- **Connections:** each one gets a forked **session process**, up to `--max-sessions`.
+- **Listening socket:** binds an RFCOMM socket on the channel, with `BT_SECURITY_MEDIUM`, which requires an encrypted link. It waits in `poll()` on that socket, a `signalfd` (`SIGCHLD`, `SIGTERM`, …) and the mgmt socket.
+- **Connections:** each accepted connection is checked for a bond (see Security below). If it passes, it gets a forked **session process**, up to `--max-sessions`.
 - **Connectable:** it sets the adapter connectable through the kernel's management API (`MGMT_OP_SET_CONNECTABLE` on `HCI_CHANNEL_CONTROL`). `bluetoothd` doesn't keep page scan on, and without it the box answers "Host is down" even to paired devices. It also watches `MGMT_EV_NEW_SETTINGS` and `MGMT_EV_INDEX_ADDED`, and turns connectable back on when it drops, after a power cycle or a dongle replug.
 - **SDP record:** it registers a Serial Port record for its channel through the local SDP server (`/run/sdp`, which `bluetoothd --compat` provides). The record lives as long as that connection, so it goes away when `btconsole` stops. macOS needs it; Linux clients connect by channel number.
 
@@ -45,9 +45,22 @@ Measured on a NanoPi R76S with a session open and idle, over 10 s:
 - **When the link drops:** it sends `SIGHUP` to the command's session.
 
 **Security:**
-- **Paired devices only:** only devices with an encrypted link get a prompt, which in practice means paired ones. With the adapter connectable but not pairable, an unknown device can't get in.
+- **Encryption isn't proof of pairing.** With no pairing agent registered, `bluetoothd` sets the adapter's IO capability to NoInputNoOutput. The kernel then auto-accepts "just works" pairing that doesn't bond, from any device, even when the adapter isn't pairable. The result is an encrypted link with a throwaway key. `BT_SECURITY_MEDIUM` is satisfied by that link, so on its own it doesn't keep unknown devices out. (`rfcomm watch` uses no security level at all.)
+- **Bonded devices only:** after `accept()`, `btconsole` looks for a stored link key in `bluetoothd`'s state, `/var/lib/bluetooth/<adapter>/<peer>/info` (`[LinkKey]`). Without one it closes the connection before any session starts. The check reads `bluetoothd`'s files rather than asking it over D-Bus, so `btconsole serve` doesn't need D-Bus.
 - **Then a login:** the getty still asks for a user name and password.
-- **`bt-pair-window`:** it opens a short pairing window with a "just works" agent, for boxes with no way to confirm a passkey.
+
+## Pairing mode (`btconsole pairing`)
+
+A headless box has no display or keyboard, so it can't do passkey or numeric-comparison pairing; only "just works" is possible. `btconsole pairing` limits *when* that can happen:
+
+- **The agent:** an `org.bluez.Agent1` on the system bus (sd-bus), registered with `bluetoothd` as the default agent only while pairing mode is open.
+  - **Accepts** `RequestConfirmation` and `RequestAuthorization` while open, and only from `bluetoothd`'s unique bus name.
+  - **Refuses** legacy PIN and passkey entry.
+  - **Refuses** `AuthorizeService`, i.e. untrusted devices using other profiles.
+- **Opening:** it sets the adapter's `Pairable` and `Discoverable` properties with matching timeouts.
+- **Closing:** it watches `PropertiesChanged` for a device under the adapter whose `Paired` or `Bonded` turns true. It closes at the first one or at the timeout: discoverable and pairable off, agent unregistered. Paired devices are **not** marked trusted.
+- **The trigger:** a long press of a key on one named evdev device, held for `--hold`. It takes the device with `EVIOCGRAB`, so that logind's power or reboot handling for that button doesn't fire. Devices with bus type Bluetooth or virtual are refused, so a paired AVRCP remote can't open pairing mode. `--now` opens pairing mode once from a shell.
+- **LED:** it sets the LED's trigger to `timer` while open, and restores the previous trigger and brightness afterwards.
 
 **Requirements:** no `CONFIG_BT_RFCOMM_TTY`, no `/dev/rfcommN`, and no BlueZ deprecated tools at runtime. `sdptool` isn't needed: the record is registered with libbluetooth directly.
 

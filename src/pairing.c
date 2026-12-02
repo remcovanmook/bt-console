@@ -1,0 +1,614 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * btconsole pairing: a pairing mode for headless boxes, opened by a long press of a button.
+ *
+ *   btconsole pairing --button DEVICE[:KEY] [options]   wait for a long press, open pairing mode
+ *   btconsole pairing --now [options]                   open pairing mode once, then exit
+ *   btconsole pairing --list-buttons                    show input devices and their keys
+ *
+ * Pairing mode makes the adapter discoverable and pairable for --window seconds, accepts the
+ * first device that pairs ("just works": the box has no display or keyboard to confirm a
+ * passkey), and closes again. It acts as bluetoothd's pairing agent (org.bluez.Agent1) only
+ * while the mode is open; outside it, bluetoothd has no agent and refuses pairing.
+ *
+ * Paired devices are not marked trusted: btconsole doesn't need it, and trust would let them
+ * use the box's other Bluetooth profiles (audio, input, ...) without asking.
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <dirent.h>
+#include <getopt.h>
+#include <limits.h>
+#include <linux/input.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+#include <systemd/sd-bus.h>
+#include <systemd/sd-event.h>
+
+#define AGENT_PATH "/org/btconsole/agent"
+
+struct pairing {
+	sd_event *ev;
+	sd_bus *bus;
+	char adapter[64];		/* /org/bluez/hciN */
+	unsigned window;		/* seconds */
+	unsigned hold_ms;
+	int once;
+	int open;
+	char *bluez_owner;		/* unique bus name of bluetoothd */
+	sd_event_source *window_timer, *hold_timer;
+	int button_fd, key;		/* key -1: any key on the device */
+	char led[PATH_MAX];		/* /sys/class/leds/NAME, or "" */
+	char led_trigger[64];
+	char led_brightness[16];
+};
+
+static void plog(const char *fmt, ...)
+{
+	va_list ap;
+
+	va_start(ap, fmt);
+	fputs("pairing: ", stderr);
+	vfprintf(stderr, fmt, ap);
+	va_end(ap);
+	fputc('\n', stderr);
+}
+
+/* ---- LED feedback (sysfs) ---- */
+
+static int sysfs_write(const char *dir, const char *file, const char *val)
+{
+	char path[PATH_MAX + 32];
+	int fd, r;
+
+	snprintf(path, sizeof(path), "%s/%s", dir, file);
+	fd = open(path, O_WRONLY | O_CLOEXEC);
+	if (fd < 0)
+		return -1;
+	r = write(fd, val, strlen(val)) < 0 ? -1 : 0;
+	close(fd);
+	return r;
+}
+
+static void sysfs_read(const char *dir, const char *file, char *buf, size_t len)
+{
+	char path[PATH_MAX + 32];
+	ssize_t n;
+	int fd;
+
+	buf[0] = 0;
+	snprintf(path, sizeof(path), "%s/%s", dir, file);
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return;
+	n = read(fd, buf, len - 1);
+	close(fd);
+	buf[n > 0 ? n : 0] = 0;
+}
+
+static void led_blink(struct pairing *p)
+{
+	char triggers[4096], *s, *e;
+
+	if (!p->led[0])
+		return;
+	/* Remember the active trigger ("[name]") and brightness, to restore them afterwards. */
+	sysfs_read(p->led, "trigger", triggers, sizeof(triggers));
+	s = strchr(triggers, '[');
+	e = s ? strchr(s, ']') : NULL;
+	if (s && e && (size_t)(e - s - 1) < sizeof(p->led_trigger))
+		snprintf(p->led_trigger, sizeof(p->led_trigger), "%.*s", (int)(e - s - 1), s + 1);
+	else
+		strcpy(p->led_trigger, "none");
+	sysfs_read(p->led, "brightness", p->led_brightness, sizeof(p->led_brightness));
+
+	if (sysfs_write(p->led, "trigger", "timer") < 0) {
+		plog("LED %s: %s", p->led, strerror(errno));
+		return;
+	}
+	sysfs_write(p->led, "delay_on", "150");
+	sysfs_write(p->led, "delay_off", "150");
+}
+
+static void led_restore(struct pairing *p)
+{
+	if (!p->led[0] || !p->led_trigger[0])
+		return;
+	sysfs_write(p->led, "trigger", p->led_trigger);
+	if (!strcmp(p->led_trigger, "none") && p->led_brightness[0])
+		sysfs_write(p->led, "brightness", p->led_brightness);
+}
+
+/* ---- the agent ---- */
+
+static int from_bluez(struct pairing *p, sd_bus_message *m)
+{
+	const char *sender = sd_bus_message_get_sender(m);
+
+	return sender && p->bluez_owner && !strcmp(sender, p->bluez_owner);
+}
+
+static int agent_accept(sd_bus_message *m, void *ud, sd_bus_error *err)
+{
+	struct pairing *p = ud;
+	const char *dev = "?";
+
+	sd_bus_message_read(m, "o", &dev);
+	if (!from_bluez(p, m) || !p->open) {
+		plog("%s for %s refused: pairing mode is closed", sd_bus_message_get_member(m), dev);
+		return sd_bus_reply_method_errorf(m, "org.bluez.Error.Rejected", "pairing mode is closed");
+	}
+	plog("%s for %s: accepted", sd_bus_message_get_member(m), dev);
+	return sd_bus_reply_method_return(m, "");
+}
+
+static int agent_reject(sd_bus_message *m, void *ud, sd_bus_error *err)
+{
+	const char *dev = "?";
+
+	sd_bus_message_read(m, "o", &dev);
+	plog("%s for %s refused", sd_bus_message_get_member(m), dev);
+	return sd_bus_reply_method_errorf(m, "org.bluez.Error.Rejected", "not supported");
+}
+
+static int agent_ok(sd_bus_message *m, void *ud, sd_bus_error *err)
+{
+	return sd_bus_reply_method_return(m, "");
+}
+
+static const sd_bus_vtable agent_vtable[] = {
+	SD_BUS_VTABLE_START(0),
+	SD_BUS_METHOD("Release", "", "", agent_ok, 0),
+	/* legacy PIN and passkey entry need input we don't have */
+	SD_BUS_METHOD("RequestPinCode", "o", "s", agent_reject, 0),
+	SD_BUS_METHOD("RequestPasskey", "o", "u", agent_reject, 0),
+	SD_BUS_METHOD("DisplayPinCode", "os", "", agent_ok, 0),
+	SD_BUS_METHOD("DisplayPasskey", "ouq", "", agent_ok, 0),
+	/* "just works" pairing: the only kind a box without display or keyboard can do */
+	SD_BUS_METHOD("RequestConfirmation", "ou", "", agent_accept, 0),
+	SD_BUS_METHOD("RequestAuthorization", "o", "", agent_accept, 0),
+	/* other profiles (audio, input, ...) from untrusted devices: no */
+	SD_BUS_METHOD("AuthorizeService", "os", "", agent_reject, 0),
+	SD_BUS_METHOD("Cancel", "", "", agent_ok, 0),
+	SD_BUS_VTABLE_END
+};
+
+/* ---- pairing mode ---- */
+
+static int bluez_call(struct pairing *p, const char *path, const char *iface, const char *method,
+		      const char *types, ...)
+{
+	sd_bus_error e = SD_BUS_ERROR_NULL;
+	sd_bus_message *m = NULL, *reply = NULL;
+	va_list ap;
+	int r;
+
+	r = sd_bus_message_new_method_call(p->bus, &m, "org.bluez", path, iface, method);
+	if (r >= 0 && types) {
+		va_start(ap, types);
+		r = sd_bus_message_appendv(m, types, ap);
+		va_end(ap);
+	}
+	if (r >= 0)
+		r = sd_bus_call(p->bus, m, 0, &e, &reply);
+	if (r < 0)
+		plog("%s.%s: %s", iface, method, e.message ? e.message : strerror(-r));
+	sd_bus_error_free(&e);
+	sd_bus_message_unref(m);
+	sd_bus_message_unref(reply);
+	return r;
+}
+
+static int set_prop(struct pairing *p, const char *name, const char *type, ...)
+{
+	sd_bus_error e = SD_BUS_ERROR_NULL;
+	sd_bus_message *m = NULL, *reply = NULL;
+	va_list ap;
+	int r;
+
+	r = sd_bus_message_new_method_call(p->bus, &m, "org.bluez", p->adapter,
+					   "org.freedesktop.DBus.Properties", "Set");
+	if (r >= 0)
+		r = sd_bus_message_append(m, "ss", "org.bluez.Adapter1", name);
+	if (r >= 0)
+		r = sd_bus_message_open_container(m, 'v', type);
+	if (r >= 0) {
+		va_start(ap, type);
+		r = sd_bus_message_appendv(m, type, ap);
+		va_end(ap);
+	}
+	if (r >= 0)
+		r = sd_bus_message_close_container(m);
+	if (r >= 0)
+		r = sd_bus_call(p->bus, m, 0, &e, &reply);
+	if (r < 0)
+		plog("%s %s: %s", p->adapter, name, e.message ? e.message : strerror(-r));
+	sd_bus_error_free(&e);
+	sd_bus_message_unref(m);
+	sd_bus_message_unref(reply);
+	return r;
+}
+
+static void close_window(struct pairing *p, const char *why)
+{
+	if (!p->open)
+		return;
+	p->open = 0;
+	set_prop(p, "Discoverable", "b", 0);
+	set_prop(p, "Pairable", "b", 0);
+	bluez_call(p, "/org/bluez", "org.bluez.AgentManager1", "UnregisterAgent", "o", AGENT_PATH);
+	p->window_timer = sd_event_source_disable_unref(p->window_timer);
+	led_restore(p);
+	plog("closed (%s)", why);
+	if (p->once)
+		sd_event_exit(p->ev, 0);
+}
+
+static int on_window_end(sd_event_source *s, uint64_t usec, void *ud)
+{
+	close_window(ud, "timeout");
+	return 0;
+}
+
+static void open_window(struct pairing *p)
+{
+	sd_bus_creds *c = NULL;
+	const char *owner;
+
+	if (p->open)
+		return;
+	free(p->bluez_owner);
+	p->bluez_owner = NULL;
+	if (sd_bus_get_name_creds(p->bus, "org.bluez", SD_BUS_CREDS_UNIQUE_NAME, &c) >= 0 &&
+	    sd_bus_creds_get_unique_name(c, &owner) >= 0)
+		p->bluez_owner = strdup(owner);
+	sd_bus_creds_unref(c);
+	if (!p->bluez_owner) {
+		plog("bluetoothd isn't running");
+		if (p->once)
+			sd_event_exit(p->ev, 1);
+		return;
+	}
+
+	if (bluez_call(p, "/org/bluez", "org.bluez.AgentManager1", "RegisterAgent", "os",
+		       AGENT_PATH, "NoInputNoOutput") < 0) {
+		if (p->once)
+			sd_event_exit(p->ev, 1);
+		return;
+	}
+	bluez_call(p, "/org/bluez", "org.bluez.AgentManager1", "RequestDefaultAgent", "o", AGENT_PATH);
+	p->open = 1;
+	set_prop(p, "PairableTimeout", "u", p->window);
+	set_prop(p, "DiscoverableTimeout", "u", p->window);
+	if (set_prop(p, "Pairable", "b", 1) < 0 || set_prop(p, "Discoverable", "b", 1) < 0) {
+		close_window(p, "adapter refused");
+		if (p->once)
+			sd_event_exit(p->ev, 1);
+		return;
+	}
+	sd_event_add_time_relative(p->ev, &p->window_timer, CLOCK_MONOTONIC,
+				   (uint64_t)p->window * 1000000, 0, on_window_end, p);
+	led_blink(p);
+	plog("open for %us: pair from the other device now", p->window);
+}
+
+/* A device's Paired (or Bonded) property turned true while the window is open: done. */
+static int on_props_changed(sd_bus_message *m, void *ud, sd_bus_error *err)
+{
+	struct pairing *p = ud;
+	const char *path = sd_bus_message_get_path(m), *iface, *key;
+	char prefix[80];
+	int paired = 0, v;
+
+	snprintf(prefix, sizeof(prefix), "%s/dev_", p->adapter);
+	if (!p->open || !path || strncmp(path, prefix, strlen(prefix)))
+		return 0;
+	if (sd_bus_message_read(m, "s", &iface) < 0 || strcmp(iface, "org.bluez.Device1"))
+		return 0;
+	if (sd_bus_message_enter_container(m, 'a', "{sv}") < 0)
+		return 0;
+	while (sd_bus_message_enter_container(m, 'e', "sv") > 0) {
+		if (sd_bus_message_read(m, "s", &key) < 0)
+			break;
+		if ((!strcmp(key, "Paired") || !strcmp(key, "Bonded")) &&
+		    sd_bus_message_read(m, "v", "b", &v) >= 0) {
+			paired |= v;
+		} else {
+			sd_bus_message_skip(m, "v");
+		}
+		sd_bus_message_exit_container(m);
+	}
+	if (paired) {
+		char *alias = NULL;
+
+		sd_bus_get_property_string(p->bus, "org.bluez", path, "org.bluez.Device1", "Alias",
+					   NULL, &alias);
+		plog("paired with %s (%s)", alias ? alias : "?", path + strlen(prefix));
+		free(alias);
+		close_window(p, "device paired");
+	}
+	return 0;
+}
+
+/* ---- the button ---- */
+
+static int on_hold(sd_event_source *s, uint64_t usec, void *ud)
+{
+	struct pairing *p = ud;
+
+	p->hold_timer = sd_event_source_disable_unref(p->hold_timer);
+	plog("button held for %u ms", p->hold_ms);
+	open_window(p);
+	return 0;
+}
+
+static int on_button(sd_event_source *s, int fd, uint32_t revents, void *ud)
+{
+	struct pairing *p = ud;
+	struct input_event ie[16];
+	ssize_t n;
+	size_t i;
+
+	n = read(fd, ie, sizeof(ie));
+	if (n < 0 && errno == EAGAIN)
+		return 0;
+	if (n <= 0) {
+		plog("button device: %s", n < 0 ? strerror(errno) : "gone");
+		return sd_event_exit(p->ev, 1);
+	}
+	for (i = 0; i < n / sizeof(ie[0]); i++) {
+		if (ie[i].type != EV_KEY || (p->key >= 0 && ie[i].code != p->key))
+			continue;
+		if (ie[i].value == 1 && !p->hold_timer)
+			sd_event_add_time_relative(p->ev, &p->hold_timer, CLOCK_MONOTONIC,
+						   (uint64_t)p->hold_ms * 1000, 0, on_hold, p);
+		else if (ie[i].value == 0)
+			p->hold_timer = sd_event_source_disable_unref(p->hold_timer);
+	}
+	return 0;
+}
+
+static const struct {
+	const char *name;
+	int code;
+} key_names[] = {
+	{ "KEY_POWER", KEY_POWER }, { "KEY_RESTART", KEY_RESTART }, { "KEY_WPS_BUTTON", KEY_WPS_BUTTON },
+	{ "KEY_PROG1", KEY_PROG1 }, { "KEY_PROG2", KEY_PROG2 }, { "KEY_CONFIG", KEY_CONFIG },
+	{ "KEY_SETUP", KEY_SETUP }, { "KEY_CONNECT", KEY_CONNECT }, { "KEY_BLUETOOTH", KEY_BLUETOOTH },
+	{ "KEY_VENDOR", KEY_VENDOR }, { "KEY_BACK", KEY_BACK }, { "KEY_ESC", KEY_ESC },
+	{ "BTN_0", BTN_0 }, { "BTN_1", BTN_1 }, { "BTN_2", BTN_2 }, { "BTN_3", BTN_3 },
+	{ NULL, 0 }
+};
+
+static const char *key_name(int code)
+{
+	int i;
+
+	for (i = 0; key_names[i].name; i++)
+		if (key_names[i].code == code)
+			return key_names[i].name;
+	return NULL;
+}
+
+static int parse_key(const char *s)
+{
+	char *end;
+	long v;
+	int i;
+
+	for (i = 0; key_names[i].name; i++)
+		if (!strcasecmp(s, key_names[i].name))
+			return key_names[i].code;
+	v = strtol(s, &end, 0);
+	return (*s && !*end && v >= 0 && v <= KEY_MAX) ? (int)v : -2;
+}
+
+#define BITS_LONG (sizeof(long) * 8)
+#define TEST_BIT(bit, arr) ((arr[(bit) / BITS_LONG] >> ((bit) % BITS_LONG)) & 1)
+
+static int open_button(const char *dev, int grab)
+{
+	struct input_id id;
+	int fd;
+
+	fd = open(dev, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+	if (fd < 0) {
+		plog("%s: %s", dev, strerror(errno));
+		return -1;
+	}
+	/* A key that arrives over Bluetooth (an AVRCP remote, a keyboard) is not a physical press. */
+	if (ioctl(fd, EVIOCGID, &id) == 0 && (id.bustype == BUS_BLUETOOTH || id.bustype == BUS_VIRTUAL)) {
+		plog("%s is a %s input device; use a physical button", dev,
+		     id.bustype == BUS_BLUETOOTH ? "Bluetooth" : "virtual");
+		close(fd);
+		return -1;
+	}
+	if (grab && ioctl(fd, EVIOCGRAB, 1) < 0)
+		plog("%s: exclusive access failed (%s); other programs still see the button",
+		     dev, strerror(errno));
+	return fd;
+}
+
+static int list_buttons(void)
+{
+	const char *dir = "/dev/input/by-path";
+	struct dirent *d;
+	DIR *dp = opendir(dir);
+
+	if (!dp) {
+		dp = opendir(dir = "/dev/input");
+		if (!dp) {
+			perror("/dev/input");
+			return 1;
+		}
+	}
+	while ((d = readdir(dp))) {
+		unsigned long keys[KEY_MAX / BITS_LONG + 1];
+		char path[PATH_MAX], name[128] = "?";
+		struct input_id id;
+		int fd, k, shown = 0;
+
+		if (d->d_name[0] == '.' || (strcmp(dir, "/dev/input") == 0 && strncmp(d->d_name, "event", 5)))
+			continue;
+		snprintf(path, sizeof(path), "%s/%s", dir, d->d_name);
+		fd = open(path, O_RDONLY | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+		ioctl(fd, EVIOCGNAME(sizeof(name)), name);
+		memset(keys, 0, sizeof(keys));
+		ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keys)), keys);
+		if (ioctl(fd, EVIOCGID, &id) < 0)
+			id.bustype = 0;
+		printf("%s  (%s%s)\n", path, name, id.bustype == BUS_BLUETOOTH ? ", Bluetooth: not usable" : "");
+		for (k = 0; k < KEY_MAX && shown < 12; k++) {
+			if (!TEST_BIT(k, keys))
+				continue;
+			printf("    key %d%s%s\n", k, key_name(k) ? " " : "", key_name(k) ? key_name(k) : "");
+			shown++;
+		}
+		close(fd);
+	}
+	closedir(dp);
+	return 0;
+}
+
+static void pairing_usage(FILE *f)
+{
+	fprintf(f,
+		"usage: btconsole pairing --button DEVICE[:KEY] [options]\n"
+		"       btconsole pairing --now [options]\n"
+		"       btconsole pairing --list-buttons\n"
+		"\n"
+		"  -b, --button DEV[:KEY]  input device (e.g. /dev/input/by-path/platform-gpio-keys-event)\n"
+		"                          and key (name or number; default: any key on that device)\n"
+		"      --hold SECONDS      how long to hold the button (default 3)\n"
+		"      --no-grab           don't take exclusive access to the button device\n"
+		"      --now               open pairing mode now, once, and exit\n"
+		"  -w, --window SECONDS    how long pairing mode stays open (default 120)\n"
+		"  -l, --led NAME          blink /sys/class/leds/NAME while open\n"
+		"  -i, --adapter hciN      adapter (default hci0)\n"
+		"      --list-buttons      show input devices and their keys\n");
+}
+
+int pairing_main(int argc, char **argv)
+{
+	static const struct option opts[] = {
+		{ "button", required_argument, NULL, 'b' },
+		{ "hold", required_argument, NULL, 'H' },
+		{ "no-grab", no_argument, NULL, 'G' },
+		{ "now", no_argument, NULL, 'N' },
+		{ "window", required_argument, NULL, 'w' },
+		{ "led", required_argument, NULL, 'l' },
+		{ "adapter", required_argument, NULL, 'i' },
+		{ "list-buttons", no_argument, NULL, 'L' },
+		{ "help", no_argument, NULL, 'h' },
+		{ NULL, 0, NULL, 0 }
+	};
+	struct pairing p = { .window = 120, .hold_ms = 3000, .button_fd = -1, .key = -1 };
+	const char *adapter = "hci0";
+	char *button = NULL, *colon = NULL, keydesc[32] = "";
+	int grab = 1, opt, r;
+	sigset_t sigs;
+
+	while ((opt = getopt_long(argc, argv, "b:w:l:i:h", opts, NULL)) != -1) {
+		switch (opt) {
+		case 'b':
+			button = optarg;
+			break;
+		case 'H':
+			p.hold_ms = (unsigned)(atof(optarg) * 1000);
+			break;
+		case 'G':
+			grab = 0;
+			break;
+		case 'N':
+			p.once = 1;
+			break;
+		case 'w':
+			p.window = atoi(optarg);
+			break;
+		case 'l':
+			snprintf(p.led, sizeof(p.led), "/sys/class/leds/%s", optarg);
+			break;
+		case 'i':
+			adapter = optarg;
+			break;
+		case 'L':
+			return list_buttons();
+		case 'h':
+			pairing_usage(stdout);
+			return 0;
+		default:
+			pairing_usage(stderr);
+			return 2;
+		}
+	}
+	if ((!button && !p.once) || p.window < 10 || p.window > 3600) {
+		pairing_usage(stderr);
+		return 2;
+	}
+	snprintf(p.adapter, sizeof(p.adapter), "/org/bluez/%s", adapter);
+	if (p.led[0] && access(p.led, W_OK) < 0) {
+		plog("LED %s: %s", p.led, strerror(errno));
+		p.led[0] = 0;
+	}
+
+	if (button && !p.once) {
+		/* DEVICE[:KEY]; by-path names can contain colons themselves, so only split off a
+		 * suffix that is a key, or that isn't part of an existing path. */
+		colon = strrchr(button, ':');
+		if (colon && (parse_key(colon + 1) >= 0 || access(button, F_OK) < 0)) {
+			p.key = parse_key(colon + 1);
+			if (p.key < 0) {
+				plog("unknown key %s (use a number; see --list-buttons)", colon + 1);
+				return 2;
+			}
+			*colon = 0;
+		}
+		p.button_fd = open_button(button, grab);
+		if (p.button_fd < 0)
+			return 1;
+	}
+
+	sigemptyset(&sigs);
+	sigaddset(&sigs, SIGTERM);
+	sigaddset(&sigs, SIGINT);
+	sigprocmask(SIG_BLOCK, &sigs, NULL);
+
+	r = sd_event_default(&p.ev);
+	if (r >= 0)
+		r = sd_bus_open_system(&p.bus);
+	if (r < 0) {
+		plog("system bus: %s", strerror(-r));
+		return 1;
+	}
+	sd_bus_attach_event(p.bus, p.ev, 0);
+	sd_event_add_signal(p.ev, NULL, SIGTERM, NULL, NULL);
+	sd_event_add_signal(p.ev, NULL, SIGINT, NULL, NULL);
+	sd_bus_add_object_vtable(p.bus, NULL, AGENT_PATH, "org.bluez.Agent1", agent_vtable, &p);
+	sd_bus_match_signal(p.bus, NULL, "org.bluez", NULL, "org.freedesktop.DBus.Properties",
+			    "PropertiesChanged", on_props_changed, &p);
+	if (p.button_fd >= 0) {
+		sd_event_add_io(p.ev, NULL, p.button_fd, EPOLLIN, on_button, &p);
+		if (p.key >= 0)
+			snprintf(keydesc, sizeof(keydesc), " key %s",
+				 key_name(p.key) ? key_name(p.key) : colon + 1);
+		plog("hold %s%s for %.1f s to open pairing mode", button, keydesc, p.hold_ms / 1000.0);
+	}
+	if (p.once)
+		open_window(&p);
+
+	r = sd_event_loop(p.ev);
+	close_window(&p, "stopping");
+	sd_bus_flush_close_unref(p.bus);
+	sd_event_unref(p.ev);
+	return r < 0 ? 1 : r;
+}

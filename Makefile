@@ -6,19 +6,30 @@ VERSION   ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo 0.
 CFLAGS    ?= -O2 -g
 CFLAGS    += -Wall -Wextra -Wno-unused-parameter -DVERSION='"$(VERSION)"'
 LDLIBS    += -lbluetooth
+# "btconsole pairing" talks to bluetoothd over D-Bus with sd-bus (libsystemd-dev / systemd-devel).
+# PAIRING=0 builds without it, e.g. for a client-only build.
+PAIRING   ?= 1
+SRCS      := src/btconsole.c
+ifeq ($(PAIRING),1)
+SRCS      += src/pairing.c
+CFLAGS    += -DHAVE_PAIRING $(shell pkg-config --cflags libsystemd 2>/dev/null)
+LDLIBS    += $(shell pkg-config --libs libsystemd 2>/dev/null || echo -lsystemd)
+endif
 
 all: btconsole
 
-btconsole: src/btconsole.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LDLIBS)
+btconsole: $(SRCS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $(SRCS) $(LDLIBS)
 
 install: btconsole
 	install -D -m 755 btconsole $(DESTDIR)$(PREFIX)/bin/btconsole
-	install -D -m 755 scripts/bt-pair-window $(DESTDIR)$(PREFIX)/sbin/bt-pair-window
 	sed 's|@PREFIX@|$(PREFIX)|g' systemd/btconsole.service > btconsole.service.tmp
 	install -D -m 644 btconsole.service.tmp $(DESTDIR)$(UNITDIR)/btconsole.service
+	sed 's|@PREFIX@|$(PREFIX)|g' systemd/btconsole-pairing.service > btconsole.service.tmp
+	install -D -m 644 btconsole.service.tmp $(DESTDIR)$(UNITDIR)/btconsole-pairing.service
 	rm -f btconsole.service.tmp
 	@echo "Next: systemctl daemon-reload && systemctl enable --now btconsole"
+	@echo "Pairing by button: set BTCONSOLE_PAIRING_OPTS in /etc/default/btconsole, then enable btconsole-pairing"
 	@echo "For the SDP record (macOS clients): make install-sdp"
 
 # bluetoothd --compat opens the local SDP socket btconsole publishes its Serial Port record on.
@@ -27,8 +38,8 @@ install-sdp:
 	@echo "Next: systemctl daemon-reload && systemctl restart bluetooth"
 
 uninstall:
-	rm -f $(DESTDIR)$(PREFIX)/bin/btconsole $(DESTDIR)$(PREFIX)/sbin/bt-pair-window
-	rm -f $(DESTDIR)$(UNITDIR)/btconsole.service $(DESTDIR)$(UNITDIR)/bluetooth.service.d/btconsole-compat.conf
+	rm -f $(DESTDIR)$(PREFIX)/bin/btconsole
+	rm -f $(DESTDIR)$(UNITDIR)/btconsole.service $(DESTDIR)$(UNITDIR)/btconsole-pairing.service $(DESTDIR)$(UNITDIR)/bluetooth.service.d/btconsole-compat.conf
 
 clean:
 	rm -f btconsole btconsole.service.tmp
