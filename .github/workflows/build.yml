@@ -22,7 +22,7 @@ jobs:
           fetch-depth: 0    # for git describe
       - name: zig, meson, ninja
         run: |
-          sudo apt-get update && sudo apt-get install -y meson ninja-build
+          sudo apt-get update && sudo apt-get install -y meson ninja-build gperf
           python3 -m venv /tmp/zig && /tmp/zig/bin/pip install -q ziglang==0.13.0
       - name: build (tools/cross-build.sh has the target list)
         run: ZIG="/tmp/zig/bin/python -m ziglang" WERROR=1 tools/cross-build.sh
@@ -43,7 +43,7 @@ jobs:
       - run: make clean && make DBUS=0 CFLAGS="-O2 -Werror"
       - name: DBUS=basu against a system basu
         run: |
-          sudo apt-get install -y meson ninja-build
+          sudo apt-get install -y meson ninja-build gperf
           git -c advice.detachedHead=false clone -q --depth 1 --branch v0.2.1 https://git.sr.ht/~emersion/basu /tmp/basu
           meson setup /tmp/basu/build /tmp/basu -Dlibcap=disabled -Daudit=disabled --prefix /tmp/basu/inst --libdir lib
           ninja -C /tmp/basu/build install

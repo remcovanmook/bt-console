@@ -7,7 +7,7 @@
 #
 #   ZIG     the zig command (default: zig); "pip install ziglang" provides "python3 -m ziglang"
 #   DBUS    basu (default): every feature, with basu (sd-bus without systemd) linked in statically,
-#           built here from BASU_SRC (fetched at BASU_TAG if missing). Needs meson and ninja.
+#           built here from BASU_SRC (fetched at BASU_TAG if missing). Needs meson, ninja and gperf.
 #           0: no D-Bus features (no pairing mode, btconsole devices or name lookup), half the size.
 set -eu
 
@@ -96,7 +96,7 @@ build_basu() {
 		--prefix "$prefix" --libdir lib -Ddefault_library=static -Dbuildtype=minsize \
 		-Dlibcap=disabled -Daudit=disabled > "build/$name/basu.log" 2>&1 &&
 	ninja -C "build/$name/basu" install >> "build/$name/basu.log" 2>&1 ||
-		{ echo "$name: basu build failed; see build/$name/basu.log" >&2; return 1; }
+		{ echo "$name: basu build failed; see build/$name/basu.log" >&2; tail -5 "build/$name/basu.log" >&2; return 1; }
 }
 
 want=" ${*:-all} "
