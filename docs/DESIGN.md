@@ -1,8 +1,12 @@
 # Design notes
 
-## The problems with `rfcomm watch … getty`
+## Why not BlueZ's `rfcomm`
 
-**Busy-waiting.** BlueZ's `rfcomm` (`tools/rfcomm.c`) starts the command from `run_cmdline()`. While it runs, it waits like this:
+The usual recipe for a Bluetooth console is `rfcomm watch hci0 1 getty rfcomm0 115200`: `rfcomm` listens, and for each connection runs a getty on the kernel's `/dev/rfcommN` tty. It has three problems.
+
+**It's abandoned.** BlueZ builds `rfcomm` only with `--enable-deprecated`, together with `hciconfig`, `hcitool` and `sdptool`. Its last change to what it does was in 2012–2013. Since then `tools/rfcomm.c` has only had build fixes, licence headers, renamed parameters, a handle-leak fix (2022) and signal handling after `fork()` (2024). The busy loop below is still there. The kernel's RFCOMM tty layer it depends on (`CONFIG_BT_RFCOMM_TTY`) is a separate kernel option, which btconsole doesn't need.
+
+**It burns a CPU core.** `rfcomm` starts the command from `run_cmdline()`. While it runs, it waits like this:
 
 ```c
 while (1) {
@@ -22,7 +26,7 @@ Measured on a NanoPi R76S with a session open and idle, over 10 s:
 | stock `rfcomm watch` | 3.09 s | 143,378 |
 | `btconsole serve` | 0 | 0 |
 
-**login hangs up the link.** util-linux `login` calls `vhangup()` on its terminal at startup, to drop other processes' access to it. On `/dev/rfcommN` the hangup shuts the tty port down, and `rfcomm_dev_shutdown()` closes the RFCOMM DLC. The client sees the connection close right after it sends the user name. Nothing reaches PAM, so nothing is logged. `agetty` itself doesn't hang up the terminal unless asked to, which is why the prompt appears and only the login fails.
+**It doesn't work with getty and login.** A getty expects a terminal it can hang up and reopen; `/dev/rfcommN` is the Bluetooth link itself. util-linux `login` calls `vhangup()` on its terminal at startup, to drop other processes' access to it. On `/dev/rfcommN` the hangup shuts the tty port down, and `rfcomm_dev_shutdown()` closes the RFCOMM DLC. The client sees the connection close right after it sends the user name. Nothing reaches PAM, so nothing is logged. `agetty` itself doesn't hang up the terminal unless asked to, which is why the prompt appears and only the login fails.
 
 ## How `btconsole serve` works
 
