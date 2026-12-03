@@ -40,9 +40,9 @@ It also:
 ## Requirements
 
 - **Kernel:** `CONFIG_BT`, `CONFIG_BT_BREDR`, `CONFIG_BT_RFCOMM`, and the driver for your controller (`CONFIG_BT_HCIBTUSB` for USB dongles, `CONFIG_BT_HCIUART_*` for on-board UART chips). Classic Bluetooth (BR/EDR) is required; BLE-only controllers can't do RFCOMM.
+- **BlueZ** (`bluetoothd`) at runtime. No BlueZ library: btconsole talks to the kernel's Bluetooth sockets directly.
 - **To build:**
-  - BlueZ (`bluetoothd`)
-  - libbluetooth (`libbluetooth-dev` on Debian/Ubuntu, `bluez-libs-devel` on Fedora)
+  - a C compiler and libcrypt
   - for `btconsole pairing`: libsystemd (`libsystemd-dev`, `systemd-devel`). It's also used by `btconsole devices` and for connecting by a paired device's name. `make DBUS=0` builds without it.
 - **systemd** for the units; `btconsole serve` itself doesn't need it.
 - **`agetty`** (util-linux) for the default session command.
@@ -52,7 +52,7 @@ It also:
 On the box that should get a console, as root:
 
 ```bash
-apt install build-essential pkg-config libbluetooth-dev libsystemd-dev bluez
+apt install build-essential pkg-config libsystemd-dev bluez
 make
 make install install-sdp
 systemctl daemon-reload
@@ -72,7 +72,7 @@ systemctl enable --now btconsole
 
 See `btconsole --help` and `btconsole pairing --help`.
 
-**Building elsewhere:** the binary links `libbluetooth.so.3` and `libsystemd.so.0`, so a build from one board runs on another with the same distribution and architecture.
+**Building elsewhere:** the binary links `libcrypt.so.1` and `libsystemd.so.0`, so a build from one board runs on another with the same distribution and architecture.
 
 **Check it:** `journalctl -u btconsole` should show:
 

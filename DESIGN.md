@@ -62,7 +62,7 @@ A headless box has no display or keyboard, so it can't do passkey or numeric-com
 - **The trigger:** a long press of a key on one named evdev device, held for `--hold`. It takes the device with `EVIOCGRAB`, so that logind's power or reboot handling for that button doesn't fire. Devices with bus type Bluetooth or virtual are refused, so a paired AVRCP remote can't open pairing mode. `--now` opens pairing mode once from a shell.
 - **LED:** it sets the LED's trigger to `timer` while open, and restores the previous trigger and brightness afterwards.
 
-**Requirements:** no `CONFIG_BT_RFCOMM_TTY`, no `/dev/rfcommN`, and no BlueZ deprecated tools at runtime. `sdptool` isn't needed: the record is registered with libbluetooth directly.
+**Requirements:** no `CONFIG_BT_RFCOMM_TTY`, no `/dev/rfcommN`, and no BlueZ deprecated tools at runtime. `sdptool` isn't needed, and neither is libbluetooth: btconsole sends bluetoothd a fixed, pre-encoded record over its local SDP socket, and gets the socket definitions from `src/bt.h`.
 
 ## Possible later work
 

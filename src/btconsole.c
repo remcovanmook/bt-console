@@ -41,12 +41,9 @@
 #include <termios.h>
 #include <unistd.h>
 
-#include <bluetooth/bluetooth.h>
-#include <bluetooth/hci.h>
-#include <bluetooth/hci_lib.h>
-#include <bluetooth/rfcomm.h>
-#include <bluetooth/sdp.h>
-#include <bluetooth/sdp_lib.h>
+#include <sys/un.h>
+
+#include "bt.h"
 
 #include "enrol.h"
 #ifdef HAVE_SDBUS
@@ -133,7 +130,7 @@ static void mgmt_set_connectable(int fd, uint16_t index)
 		struct mgmt_hdr hdr;
 		uint8_t val;
 	} __attribute__((packed)) cmd = {
-		{ htobs(MGMT_OP_SET_CONNECTABLE), htobs(index), htobs(1) }, 1
+		{ htole16(MGMT_OP_SET_CONNECTABLE), htole16(index), htole16(1) }, 1
 	};
 
 	if (write(fd, &cmd, sizeof(cmd)) < 0)
@@ -151,7 +148,7 @@ static void mgmt_event(int fd, uint16_t index)
 
 	while ((n = read(fd, buf, sizeof(buf))) >= (ssize_t)sizeof(struct mgmt_hdr)) {
 		struct mgmt_hdr *h = (struct mgmt_hdr *)buf;
-		uint16_t ev = btohs(h->opcode), idx = btohs(h->index);
+		uint16_t ev = le16toh(h->opcode), idx = le16toh(h->index);
 		uint8_t *p = buf + sizeof(*h);
 		size_t plen = n - sizeof(*h);
 		uint32_t settings;
@@ -165,7 +162,7 @@ static void mgmt_event(int fd, uint16_t index)
 		case MGMT_EV_NEW_SETTINGS:
 			if (plen < 4)
 				break;
-			settings = bt_get_le32(p);
+			settings = p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
 			if ((settings & MGMT_SETTING_POWERED) && !(settings & MGMT_SETTING_CONNECTABLE)) {
 				logmsg("hci%u: no longer connectable, turning it back on", index);
 				mgmt_set_connectable(fd, index);
@@ -173,7 +170,7 @@ static void mgmt_event(int fd, uint16_t index)
 			break;
 		case MGMT_EV_CMD_COMPLETE:
 		case MGMT_EV_CMD_STATUS:
-			if (plen < 3 || bt_get_le16(p) != MGMT_OP_SET_CONNECTABLE)
+			if (plen < 3 || (p[0] | p[1] << 8) != MGMT_OP_SET_CONNECTABLE)
 				break;
 			if (p[2])
 				logmsg("hci%u: set connectable failed, mgmt status 0x%02x", index, p[2]);
@@ -186,71 +183,83 @@ static void mgmt_event(int fd, uint16_t index)
 
 /* ---- SDP record (needs bluetoothd --compat for the local SDP socket) ---- */
 
-static sdp_session_t *sdp_publish(uint8_t channel)
-{
-	sdp_session_t *sess;
-	sdp_record_t *rec;
-	uuid_t root_uuid, sp_uuid, l2cap_uuid, rfcomm_uuid;
-	sdp_profile_desc_t profile;
-	sdp_list_t *root, *svclass, *profiles, *l2cap, *rfcomm, *apseq, *aproto;
-	sdp_data_t *ch;
-	int err;
+#define SDP_UNIX_PATH		"/var/run/sdp"
+#define SDP_ERROR_RSP		0x01
+#define SDP_SVC_REGISTER_REQ	0x75
+#define SDP_SVC_REGISTER_RSP	0x76
 
-	sess = sdp_connect(BDADDR_ANY, BDADDR_LOCAL, SDP_RETRY_IF_BUSY);
-	if (!sess) {
+/*
+ * The Serial Port record, as SDP data elements: a sequence of (attribute id, value) pairs.
+ * 0x35 n: sequence of n bytes, 0x09: uint16, 0x19: UUID16, 0x08: uint8, 0x25 n: text.
+ */
+static const uint8_t sdp_record[] = {
+	0x35, 0x4c,
+	0x09, 0x00, 0x01, 0x35, 0x03, 0x19, 0x11, 0x01,		/* ServiceClassIDList: SerialPort */
+	0x09, 0x00, 0x04, 0x35, 0x0c,				/* ProtocolDescriptorList: */
+	      0x35, 0x03, 0x19, 0x01, 0x00,			/*   L2CAP */
+	      0x35, 0x05, 0x19, 0x00, 0x03, 0x08, 0x00,		/*   RFCOMM, channel (byte 26) */
+	0x09, 0x00, 0x05, 0x35, 0x03, 0x19, 0x10, 0x02,		/* BrowseGroupList: public */
+	0x09, 0x00, 0x09, 0x35, 0x08,				/* ProfileDescriptorList: */
+	      0x35, 0x06, 0x19, 0x11, 0x01, 0x09, 0x01, 0x00,	/*   SerialPort 1.0 */
+	0x09, 0x01, 0x00, 0x25, 0x0b, 'S', 'e', 'r', 'i', 'a', 'l', ' ', 'P', 'o', 'r', 't',
+	0x09, 0x01, 0x01, 0x25, 0x09, 'b', 't', 'c', 'o', 'n', 's', 'o', 'l', 'e',
+};
+#define SDP_RECORD_CHANNEL	26
+_Static_assert(sizeof(sdp_record) == 2 + 0x4c, "SDP record length");
+
+/*
+ * Register the record with bluetoothd over its local SDP socket (bluetoothd --compat). It stays
+ * published as long as the returned socket is open. -1 on failure.
+ */
+static int sdp_publish(uint8_t channel)
+{
+	struct sockaddr_un sa = { .sun_family = AF_UNIX, .sun_path = SDP_UNIX_PATH };
+	uint8_t req[5 + 1 + sizeof(sdp_record)], rsp[64];
+	size_t got = 0;
+	int fd;
+
+	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0 || connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
 		logmsg("no local SDP server (run bluetoothd with --compat to publish a Serial Port record): %s",
 		       strerror(errno));
-		return NULL;
+		if (fd >= 0)
+			close(fd);
+		return -1;
 	}
+	/* PDU header (id, transaction id, parameter length; big endian), flags (0: not persistent). */
+	memset(req, 0, sizeof(req));
+	req[0] = SDP_SVC_REGISTER_REQ;
+	req[2] = 1;
+	req[3] = (sizeof(req) - 5) >> 8;
+	req[4] = (sizeof(req) - 5) & 0xff;
+	memcpy(req + 6, sdp_record, sizeof(sdp_record));
+	req[6 + SDP_RECORD_CHANNEL] = channel;
+	errno = 0;
+	if (write(fd, req, sizeof(req)) != (ssize_t)sizeof(req))
+		goto fail;
+	while (got < 5 || got < 5 + (size_t)(rsp[3] << 8 | rsp[4])) {
+		struct pollfd p = { .fd = fd, .events = POLLIN };
+		ssize_t n;
 
-	rec = sdp_record_alloc();
-	sdp_uuid16_create(&root_uuid, PUBLIC_BROWSE_GROUP);
-	root = sdp_list_append(NULL, &root_uuid);
-	sdp_set_browse_groups(rec, root);
-
-	sdp_uuid16_create(&sp_uuid, SERIAL_PORT_SVCLASS_ID);
-	svclass = sdp_list_append(NULL, &sp_uuid);
-	sdp_set_service_classes(rec, svclass);
-
-	sdp_uuid16_create(&profile.uuid, SERIAL_PORT_PROFILE_ID);
-	profile.version = 0x0100;
-	profiles = sdp_list_append(NULL, &profile);
-	sdp_set_profile_descs(rec, profiles);
-
-	sdp_uuid16_create(&l2cap_uuid, L2CAP_UUID);
-	l2cap = sdp_list_append(NULL, &l2cap_uuid);
-	apseq = sdp_list_append(NULL, l2cap);
-	sdp_uuid16_create(&rfcomm_uuid, RFCOMM_UUID);
-	ch = sdp_data_alloc(SDP_UINT8, &channel);
-	rfcomm = sdp_list_append(NULL, &rfcomm_uuid);
-	sdp_list_append(rfcomm, ch);
-	apseq = sdp_list_append(apseq, rfcomm);
-	aproto = sdp_list_append(NULL, apseq);
-	sdp_set_access_protos(rec, aproto);
-
-	sdp_set_info_attr(rec, "Serial Port", NULL, "btconsole");
-
-	err = sdp_record_register(sess, rec, 0);
-
-	sdp_data_free(ch);
-	sdp_list_free(root, NULL);
-	sdp_list_free(svclass, NULL);
-	sdp_list_free(profiles, NULL);
-	sdp_list_free(l2cap, NULL);
-	sdp_list_free(rfcomm, NULL);
-	sdp_list_free(apseq, NULL);
-	sdp_list_free(aproto, NULL);
-
-	if (err < 0) {
-		logmsg("SDP: registering the Serial Port record failed: %s", strerror(errno));
-		sdp_record_free(rec);
-		sdp_close(sess);
-		return NULL;
+		if (got == sizeof(rsp) || poll(&p, 1, 3000) <= 0)
+			goto fail;
+		n = read(fd, rsp + got, sizeof(rsp) - got);
+		if (n <= 0)
+			goto fail;
+		got += n;
 	}
-	/* The record lives as long as this connection to the SDP server. */
-	fcntl(sess->sock, F_SETFD, FD_CLOEXEC);
+	if (rsp[0] != SDP_SVC_REGISTER_RSP) {
+		logmsg("SDP: registering the Serial Port record failed (%s)",
+		       rsp[0] == SDP_ERROR_RSP ? "bluetoothd refused it" : "unexpected reply");
+		close(fd);
+		return -1;
+	}
 	logmsg("SDP: Serial Port record published for channel %u", channel);
-	return sess;
+	return fd;
+fail:
+	logmsg("SDP: registering the Serial Port record failed: %s", errno ? strerror(errno) : "no reply");
+	close(fd);
+	return -1;
 }
 
 /* ---- one console session: getty on a pty, relayed to the RFCOMM socket ---- */
@@ -490,7 +499,7 @@ static int serve(int argc, char **argv)
 	const char *storage = "/var/lib/bluetooth";
 	struct sockaddr_rc addr;
 	struct bt_security sec;
-	sdp_session_t *sdp_sess = NULL;
+	int sdp_fd = -1;
 	sigset_t sigs;
 
 	while ((opt = getopt_long(argc, argv, "+i:c:n:h", opts, NULL)) != -1) {
@@ -554,7 +563,7 @@ static int serve(int argc, char **argv)
 
 	memset(&addr, 0, sizeof(addr));
 	addr.rc_family = AF_BLUETOOTH;
-	bacpy(&addr.rc_bdaddr, BDADDR_ANY);
+	addr.rc_bdaddr = bt_addr_any;
 	addr.rc_channel = channel;
 	if (bind(sk, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(sk, 4) < 0) {
 		logmsg("RFCOMM channel %d: %s", channel, strerror(errno));
@@ -570,7 +579,7 @@ static int serve(int argc, char **argv)
 			mgmt_set_connectable(mfd, index);
 	}
 	if (sdp)
-		sdp_sess = sdp_publish(channel);
+		sdp_fd = sdp_publish(channel);
 
 	logmsg("btconsole " VERSION ": listening on RFCOMM channel %d%s", channel,
 	       insecure ? " (insecure)" : "");
@@ -652,8 +661,8 @@ static int serve(int argc, char **argv)
 	/* Hang up the sessions; their pty and getty go with them. */
 	signal(SIGTERM, SIG_IGN);
 	kill(0, SIGTERM);
-	if (sdp_sess)
-		sdp_close(sdp_sess);
+	if (sdp_fd >= 0)
+		close(sdp_fd);	/* bluetoothd drops the record */
 	return 0;
 }
 
@@ -829,7 +838,7 @@ static int resolve(const char *who, char address[18], int *channel)
 	return -1;
 }
 
-/* An encrypted RFCOMM connection from SRC (BDADDR_ANY: the kernel picks the adapter). fd, or -errno. */
+/* An encrypted RFCOMM connection from SRC (all zeroes: the kernel picks the adapter). fd, or -errno. */
 static int rc_connect(const bdaddr_t *src, const struct sockaddr_rc *addr)
 {
 	struct sockaddr_rc local;
@@ -838,7 +847,7 @@ static int rc_connect(const bdaddr_t *src, const struct sockaddr_rc *addr)
 
 	memset(&local, 0, sizeof(local));
 	local.rc_family = AF_BLUETOOTH;
-	bacpy(&local.rc_bdaddr, src);
+	local.rc_bdaddr = *src;
 	memset(&sec, 0, sizeof(sec));
 	sec.level = BT_SECURITY_MEDIUM;
 	/* EBUSY: the previous connection to this device is still closing; retry for a few seconds. */
@@ -851,7 +860,7 @@ static int rc_connect(const bdaddr_t *src, const struct sockaddr_rc *addr)
 		if (sk < 0)
 			return -errno;
 		setsockopt(sk, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec));
-		if (bacmp(src, BDADDR_ANY) && bind(sk, (struct sockaddr *)&local, sizeof(local)) < 0) {
+		if (bacmp(src, &bt_addr_any) && bind(sk, (struct sockaddr *)&local, sizeof(local)) < 0) {
 			e = errno;
 			close(sk);
 			return -e;
@@ -864,6 +873,35 @@ static int rc_connect(const bdaddr_t *src, const struct sockaddr_rc *addr)
 		return -e;
 	}
 	return sk;
+}
+
+/* hciN or an adapter's address -> its address. */
+static int adapter_address(const char *adapter, char out[18])
+{
+	struct hci_dev_info di;
+	bdaddr_t ba;
+	char *end;
+	int fd, r;
+
+	if (str2ba(adapter, &ba) == 0) {
+		ba2str(&ba, out);
+		return 0;
+	}
+	if (strncmp(adapter, "hci", 3))
+		return -1;
+	memset(&di, 0, sizeof(di));
+	di.dev_id = strtoul(adapter + 3, &end, 10);
+	if (end == adapter + 3 || *end)
+		return -1;
+	fd = socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC, BTPROTO_HCI);
+	if (fd < 0)
+		return -1;
+	r = ioctl(fd, HCIGETDEVINFO, &di);
+	close(fd);
+	if (r < 0)
+		return -1;
+	ba2str(&di.bdaddr, out);
+	return 0;
 }
 
 static int client(const char *who, int channel_arg, const char *adapter)
@@ -892,14 +930,10 @@ static int client(const char *who, int channel_arg, const char *adapter)
 	 * the kernel pick (it takes the newest adapter, so with two plugged in say which).
 	 */
 	if (adapter) {
-		bdaddr_t ba;
-		int id = hci_devid(adapter);
-
-		if (id < 0 || hci_devba(id, &ba) < 0) {
+		if (adapter_address(adapter, from[n++]) < 0) {
 			fprintf(stderr, "btconsole: no adapter %s\n", adapter);
 			return 2;
 		}
-		ba2str(&ba, from[n++]);
 	}
 #ifdef HAVE_SDBUS
 	else {
