@@ -1,6 +1,6 @@
 # btconsole @VERSION@ for Windows: installs the client for this user, no administrator needed.
 #
-#   powershell -ExecutionPolicy Bypass -File btconsole-@VERSION@-windows-install.ps1 [-Uninstall]
+#   powershell -ExecutionPolicy Bypass -File btconsole-windows-install.ps1 [-Uninstall]
 #
 # Fetches this machine's btconsole.exe from the release, checks it against the sha256 below,
 # puts it in %LOCALAPPDATA%\Programs\btconsole and adds that folder to the user's PATH.

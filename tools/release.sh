@@ -1,30 +1,30 @@
 #!/bin/sh
-# Build a release on a Linux build host, into release/VERSION/:
-#
-#   btconsole-install.ps1                one file for every platform (hexec): picks the right
-#                                        installer below, checks its sha256, runs it
-#   btconsole-VERSION-linux-ARCH.sh      self-installer: static binary and service files for
-#                                        systemd, procd, OpenRC, runit and sysvinit
-#   btconsole-VERSION-linux-ARCH.tar.gz  the same files, as a plain archive
-#   btconsole_*.deb, *.rpm, *.apk        packages (nfpm)
-#   btconsole-VERSION-windows-ARCH.exe   the Windows client (x64, arm64)
-#   btconsole-VERSION-windows-install.ps1    installs it for the user, checking its sha256
-#   btconsole-VERSION-macos.sh, .tar.gz  the macOS client (with --macos)
-#   btconsole-VERSION-src.tar.gz, basu-TAG-src.tar.gz    the corresponding source
-#   SHA256SUMS
+# Build a release on a Linux build host, into release/VERSION/. See docs/BUILDING.md.
 #
 #   tools/release.sh [--macos FILE] [--draft]
-#     --macos FILE   include the macOS client: btconsole-VERSION-macos.tar.gz from
+#     --macos FILE   include the macOS client: dist/btconsole-VERSION-macos.tar.gz from
 #                    tools/build-macos.sh, run on a Mac at the same commit
-#     --draft        upload it all as a draft GitHub release (needs a vX.Y.Z tag on HEAD, and
-#                    gh logged in); publishing the draft is up to you
+#     --draft        upload it as a draft GitHub release (needs a vX.Y.Z tag on HEAD, and gh
+#                    with write access to the repository); publishing it is up to you
 #
-#   ZIG, BASU_SRC, BASU_TAG     as for tools/cross-build.sh
-#   NFPM                        nfpm command (default: nfpm)
-#   HEXEC_SRC                   hexec checkout (default: build/hexec-src, fetched at HEXEC_REF)
-#   BASE_URL                    where the files will be downloaded from (default: this
-#                               repository's GitHub release for the tag); for testing
-#   ALLOW_DIRTY=1               build from a tree with uncommitted changes
+# What a release holds:
+#   btconsole-install.ps1          the installer people download: hexec, with this release's
+#                                  files below pinned by their sha256. The stable link
+#                                  .../releases/latest/download/btconsole-install.ps1 always
+#                                  serves the newest release's copy.
+#   btconsole-linux-ARCH.sh        Linux self-installers: the static binary and service files
+#   btconsole-macos.sh             the macOS client, as a self-installer (with --macos)
+#   btconsole-windows-ARCH.exe     the Windows client (x64, arm64), and
+#   btconsole-windows-install.ps1  what installs it for the user
+#   btconsole_*.deb, *.rpm, *.apk  packages
+#   btconsole-VERSION-src.tar.gz, basu-TAG-src.tar.gz, SHA256SUMS
+#
+#   ZIG, BASU_SRC, BASU_TAG   as for tools/cross-build.sh
+#   NFPM                      nfpm command (default: nfpm)
+#   HEXEC_SRC                 hexec checkout (default: build/hexec-src, fetched at HEXEC_REF)
+#   BASE_URL                  where the files are downloaded from (default: this repository's
+#                             GitHub release for the tag); for testing
+#   ALLOW_DIRTY=1             build from a tree with uncommitted changes
 set -eu
 
 NFPM=${NFPM:-nfpm}
@@ -62,27 +62,27 @@ esac
 [ $draft = 0 ] || [ -n "$tag" ] || die "--draft needs a vX.Y.Z tag on HEAD"
 repo=$(git remote get-url origin | sed -e 's#^git@github.com:##' -e 's#^https://github.com/##' -e 's#\.git$##')
 BASE_URL=${BASE_URL:-https://github.com/$repo/releases/download/${tag:-$VERSION}}
-
-out=$TOP/release/$VERSION
 if [ -n "$macos" ]; then
 	[ -f "$macos" ] || die "no such file: $macos"
 	[ "$(basename "$macos")" = "btconsole-$VERSION-macos.tar.gz" ] ||
 		die "$(basename "$macos") isn't btconsole-$VERSION-macos.tar.gz: build it at this commit"
 fi
-stage=$out/.stage
-rm -rf "$out"
-mkdir -p "$stage"
+
+out=$TOP/release/$VERSION
+stage=$TOP/build/release-stage
+rm -rf "$out" "$stage"
+mkdir -p "$out" "$stage"
 say "btconsole $VERSION (packages $pkgver${pkgmeta:++$pkgmeta}), into release/$VERSION"
 
-# ---- binaries --------------------------------------------------------------------------------
+# ---- binaries ----------------------------------------------------------------------------------
 VERSION=$VERSION WERROR=1 tools/cross-build.sh >&2
 
-# ---- what goes into every archive, self-installer and package -----------------------------------
+# ---- what every self-installer and package holds -----------------------------------------------
 c=$stage/common
 mkdir -p "$c/default" "$c/doc/licenses"
-cp -R systemd sysvinit openrc runit openwrt "$c/"
+cp -R init/* "$c/"
 cp packaging/btconsole.default "$c/default/btconsole"
-cp README.md DESIGN.md LICENSE "$c/doc/"
+cp README.md LICENSE "$c/doc/"
 cp "$BASU_SRC/LICENSE.LGPL2.1" "$c/doc/licenses/basu-LICENSE.LGPL2.1"
 zig_lib=$(${ZIG:-zig} env | sed -n 's/.*"lib_dir": *"\([^"]*\)".*/\1/p')
 cp "$zig_lib/libc/musl/COPYRIGHT" "$c/doc/licenses/musl-COPYRIGHT"
@@ -93,15 +93,11 @@ cat > "$c/doc/licenses/README" <<-EOF
 	The source of both btconsole and basu is published with each release.
 EOF
 
-tarball() {	# tarball DIR FILE: reproducible-ish, owned by root
-	tar -C "$1" --owner=0 --group=0 --numeric-owner --sort=name -cf - . | gzip -9n > "$2"
-}
-
-# The self-installer: tools/install.sh with its three values filled in, then the tar.gz. The
-# offset field has a fixed width, so filling it in doesn't move the payload.
+# A self-installer: packaging/install.sh with its three values filled in, then the files as a
+# tar.gz. The offset field has a fixed width, so filling it in doesn't move the payload.
 self_installer() {	# self_installer ARCH TARGZ OUT
 	sed -e "s|^VERSION=@VERSION@|VERSION=$VERSION|" -e "s|^ARCH=@ARCH@|ARCH=$1|" \
-		-e "s|^PAYLOAD_OFFSET=@OFFSET@|PAYLOAD_OFFSET=0000000000|" tools/install.sh > "$3.head"
+		-e "s|^PAYLOAD_OFFSET=@OFFSET@|PAYLOAD_OFFSET=0000000000|" packaging/install.sh > "$3.head"
 	off=$(printf '%010d' $(($(wc -c < "$3.head") + 1)))
 	sed -i "s|^PAYLOAD_OFFSET=0000000000|PAYLOAD_OFFSET=$off|" "$3.head"
 	cat "$3.head" "$2" > "$3"
@@ -123,21 +119,21 @@ pkg_arch() {
 	esac
 }
 
+# ---- Linux: a self-installer and packages per architecture ------------------------------------
 for bin in dist/btconsole-linux-*; do
 	arch=${bin#dist/btconsole-linux-}
 	s=$stage/$arch
 	cp -R "$c" "$s"
 	cp "$bin" "$s/btconsole"
 	chmod 755 "$s/btconsole"
-	tarball "$s" "$out/btconsole-$VERSION-linux-$arch.tar.gz"
-	self_installer "$arch" "$out/btconsole-$VERSION-linux-$arch.tar.gz" "$out/btconsole-$VERSION-linux-$arch.sh"
+	tar -C "$s" --owner=0 --group=0 --numeric-owner --sort=name -cf - . | gzip -9n > "$stage/$arch.tar.gz"
+	self_installer "$arch" "$stage/$arch.tar.gz" "$out/btconsole-linux-$arch.sh"
 
 	set -- $(pkg_arch "$arch")
 	[ $# -gt 0 ] || continue
 	goarch=$1
 	shift
-	# package layout: /usr/bin/btconsole
-	p=$stage/pkg-$arch
+	p=$stage/pkg-$arch	# package layout: /usr/bin/btconsole
 	cp -R "$s" "$p"
 	sed -i 's|@PREFIX@|/usr|g' "$p/systemd/"*.service
 	sed -i 's|/usr/local/bin/btconsole|/usr/bin/btconsole|g' "$p/sysvinit/"* "$p/openrc/btconsole" "$p/openrc/btconsole-pairing"
@@ -149,69 +145,60 @@ for bin in dist/btconsole-linux-*; do
 	done
 done
 
-# ---- the Windows client --------------------------------------------------------------------
-for a in x64:x86_64 arm64:aarch64; do
-	cp "dist/btconsole-windows-${a#*:}.exe" "$out/btconsole-$VERSION-windows-${a%:*}.exe"
-done
-wsum() { sha256sum "$out/btconsole-$VERSION-windows-$1.exe" | cut -d' ' -f1; }
+# ---- Windows: the client and the script that installs it ---------------------------------------
+cp dist/btconsole-windows-x86_64.exe "$out/btconsole-windows-x64.exe"
+cp dist/btconsole-windows-aarch64.exe "$out/btconsole-windows-arm64.exe"
+sum() { sha256sum "$out/$1" | cut -d' ' -f1; }
 sed -e "s|@VERSION@|$VERSION|g" \
-    -e "s|@URL_X64@|$BASE_URL/btconsole-$VERSION-windows-x64.exe|" -e "s|@SUM_X64@|$(wsum x64)|" \
-    -e "s|@URL_ARM64@|$BASE_URL/btconsole-$VERSION-windows-arm64.exe|" -e "s|@SUM_ARM64@|$(wsum arm64)|" \
-    packaging/windows-install.ps1 > "$out/btconsole-$VERSION-windows-install.ps1"
-! grep -q '@[A-Z0-9_]*@' "$out/btconsole-$VERSION-windows-install.ps1" || die "windows-install.ps1: a value wasn't filled in"
+    -e "s|@URL_X64@|$BASE_URL/btconsole-windows-x64.exe|" -e "s|@SUM_X64@|$(sum btconsole-windows-x64.exe)|" \
+    -e "s|@URL_ARM64@|$BASE_URL/btconsole-windows-arm64.exe|" -e "s|@SUM_ARM64@|$(sum btconsole-windows-arm64.exe)|" \
+    packaging/windows-install.ps1 > "$out/btconsole-windows-install.ps1"
+! grep -q '@[A-Z0-9_]*@' "$out/btconsole-windows-install.ps1" || die "windows-install.ps1: a value wasn't filled in"
 
-# ---- the macOS client (built on a Mac: tools/build-macos.sh) --------------------------------
-if [ -n "$macos" ]; then
-	cp "$macos" "$out/"
-	self_installer macos "$macos" "$out/btconsole-$VERSION-macos.sh"
-fi
+# ---- macOS: the client, built on a Mac -----------------------------------------------------------
+[ -z "$macos" ] || self_installer macos "$macos" "$out/btconsole-macos.sh"
 
 # ---- source ------------------------------------------------------------------------------------
 git archive --prefix="btconsole-$VERSION/" HEAD | gzip -9n > "$out/btconsole-$VERSION-src.tar.gz"
 git -C "$BASU_SRC" archive --prefix="basu-$BASU_TAG/" "$BASU_TAG" | gzip -9n > "$out/basu-$BASU_TAG-src.tar.gz"
 
-# ---- btconsole-install.ps1: hexec, with this release's self-installers pinned ----------------
+# ---- btconsole-install.ps1: hexec, with this release's installers pinned -----------------------
 if [ ! -d "$HEXEC_SRC" ]; then
 	git clone -q "$HEXEC_URL" "$HEXEC_SRC"
 fi
 git -C "$HEXEC_SRC" -c advice.detachedHead=false checkout -q "$HEXEC_REF" 2>/dev/null ||
 	{ git -C "$HEXEC_SRC" fetch -q origin && git -C "$HEXEC_SRC" -c advice.detachedHead=false checkout -q "$HEXEC_REF"; }
-sum() { sha256sum "$out/btconsole-$VERSION-$1" | cut -d' ' -f1; }
-pick() {	# pick ARCH: the case branch body
-	printf 'DEFAULT_URL=%s/btconsole-%s-linux-%s.sh DEFAULT_SUM=%s' "$BASE_URL" "$VERSION" "$1" "$(sum "linux-$1.sh")"
+pick() {	# pick FILE: a case branch body
+	printf 'DEFAULT_URL=%s/%s DEFAULT_SUM=%s' "$BASE_URL" "$1" "$(sum "$1")"
 }
+darwin= elsewhere="the server runs on Linux; the client on Linux and Windows"
 if [ -n "$macos" ]; then
-	darwin="Darwin/*) DEFAULT_URL=$BASE_URL/btconsole-$VERSION-macos.sh DEFAULT_SUM=$(sum macos.sh) ;;"
-	elsewhere="the server runs on Linux, the client on Linux, macOS and Windows"
-else
-	darwin=
-	elsewhere="the server runs on Linux; for the macOS client, build macos/ from source"
+	darwin="Darwin/*) $(pick btconsole-macos.sh) ;;"
+	elsewhere="the server runs on Linux; the client on Linux, macOS and Windows"
 fi
-{
-	cat <<-EOF
-	# --- btconsole $VERSION: this machine's self-installer, pinned by its sha256 -------------
+cat > "$stage/hexec-defaults" <<-EOF
+	# --- btconsole $VERSION: this machine's installer, pinned by its sha256 -----------------
 	# Linux: run as root. Options after --, e.g.: sudo bash btconsole-install.ps1 -- --no-start
 	DEFAULT_URL= DEFAULT_SUM=
 	case \$(uname -s)/\$(uname -m) in
-	Linux/x86_64) $(pick x86_64) ;;
-	Linux/i[3-6]86) $(pick i386) ;;
-	Linux/aarch64 | Linux/arm64) $(pick aarch64) ;;
-	Linux/armv7* | Linux/armv8l) $(pick armv7) ;;
-	Linux/armv6*) $(pick armv6) ;;
-	Linux/riscv64) $(pick riscv64) ;;
-	Linux/ppc64le) $(pick ppc64le) ;;
+	Linux/x86_64) $(pick btconsole-linux-x86_64.sh) ;;
+	Linux/i[3-6]86) $(pick btconsole-linux-i386.sh) ;;
+	Linux/aarch64 | Linux/arm64) $(pick btconsole-linux-aarch64.sh) ;;
+	Linux/armv7* | Linux/armv8l) $(pick btconsole-linux-armv7.sh) ;;
+	Linux/armv6*) $(pick btconsole-linux-armv6.sh) ;;
+	Linux/riscv64) $(pick btconsole-linux-riscv64.sh) ;;
+	Linux/ppc64le) $(pick btconsole-linux-ppc64le.sh) ;;
 	Linux/mips)	# uname doesn't tell the byte order: /bin/sh's ELF header does
 	    case \$(od -An -tx1 -j5 -N1 /bin/sh) in
-	    *01*) $(pick mipsel) ;;
-	    *) $(pick mips) ;;
+	    *01*) $(pick btconsole-linux-mipsel.sh) ;;
+	    *) $(pick btconsole-linux-mips.sh) ;;
 	    esac ;;
 	$darwin
 	*) [ \$# -gt 0 ] || printf 'btconsole: no build for %s %s; $elsewhere\\n' "\$(uname -s)" "\$(uname -m)" >&2 ;;
 	esac
-	EOF
-} > "$stage/hexec-defaults"
-awk -v q="'" -v defs="$stage/hexec-defaults" -v wurl="$BASE_URL/btconsole-$VERSION-windows-install.ps1" \
-    -v wsum="$(sum windows-install.ps1)" '
+EOF
+awk -v q="'" -v defs="$stage/hexec-defaults" -v wurl="$BASE_URL/btconsole-windows-install.ps1" \
+    -v wsum="$(sum btconsole-windows-install.ps1)" '
 	/^DEFAULT_URL= / && !done { while ((getline l < defs) > 0) print l; skip = 1; next }
 	skip && /^DEFAULT_SUM= / { skip = 0; done = 1; next }
 	/^\$DefaultUrl = / { print "$DefaultUrl = " q wurl q "        # btconsole: the Windows client installer"; next }
@@ -222,38 +209,14 @@ chmod 755 "$out/btconsole-install.ps1"
 grep -q "^Linux/x86_64) DEFAULT_URL=" "$out/btconsole-install.ps1" || die "hexec: the DEFAULT_URL line wasn't found"
 grep -q "^\\\$DefaultSum = '[0-9a-f]\{64\}'" "$out/btconsole-install.ps1" || die "hexec: the \$DefaultSum line wasn't found"
 
-# ---- checksums ---------------------------------------------------------------------------------
+# ---- checksums -----------------------------------------------------------------------------------
 rm -rf "$stage"
 (cd "$out" && sha256sum -- * > SHA256SUMS)
 ls -l "$out" | tail -n +2 >&2
 
+notes=$TOP/release/$VERSION.notes
+sed -e "s|@REPO@|$repo|g" -e "s|@VERSION@|$VERSION|g" packaging/release-notes.md > "$notes"
 if [ $draft = 1 ]; then
-	cat > "$out.notes" <<-EOF
-	## Install
-
-	**Linux, macOS and Windows:** one file, which fetches the installer for this machine and
-	checks it against the sha256 it carries before running it:
-
-	    sudo bash btconsole-install.ps1      # Linux: the server and client
-	    bash btconsole-install.ps1           # macOS: the client (asks for sudo to write /usr/local/bin)
-	    pwsh btconsole-install.ps1           # Windows (PowerShell 7): the client, for this user
-
-	On Windows without PowerShell 7, run btconsole-$VERSION-windows-install.ps1 instead:
-	\`powershell -ExecutionPolicy Bypass -File btconsole-$VERSION-windows-install.ps1\`.
-
-	Its own sha256 is in SHA256SUMS. Options for the installer go after \`--\`
-	(\`-- --no-start\`, \`-- --sdp\`, \`-- --uninstall\`).
-
-	**Busybox systems (OpenWrt, Alpine):** fetch \`btconsole-$VERSION-linux-ARCH.sh\` and
-	SHA256SUMS, then \`sha256sum -c SHA256SUMS --ignore-missing && sh btconsole-$VERSION-linux-ARCH.sh\`.
-
-	**Packages:** \`apt install ./btconsole_*.deb\`, \`dnf install ./btconsole-*.rpm\`,
-	\`apk add --allow-untrusted ./btconsole_*.apk\`.
-
-	The binaries are static (musl, with basu linked in); their source is attached.
-	EOF
-	gh release create "$tag" --draft --verify-tag --title "btconsole $tag" --notes-file "$out.notes" \
-		"$out"/*
-	rm -f "$out.notes"
+	gh release create "$tag" --draft --verify-tag --title "btconsole $tag" --notes-file "$notes" "$out"/*
 	say "draft release $tag created: review and publish it on GitHub"
 fi

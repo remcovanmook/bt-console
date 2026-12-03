@@ -45,9 +45,9 @@ install-bin: btconsole
 	install -D -m 755 btconsole $(DESTDIR)$(PREFIX)/bin/btconsole
 
 install-systemd: install-bin
-	sed 's|@PREFIX@|$(PREFIX)|g' systemd/btconsole.service > btconsole.service.tmp
+	sed 's|@PREFIX@|$(PREFIX)|g' init/systemd/btconsole.service > btconsole.service.tmp
 	install -D -m 644 btconsole.service.tmp $(DESTDIR)$(UNITDIR)/btconsole.service
-	sed 's|@PREFIX@|$(PREFIX)|g' systemd/btconsole-pairing.service > btconsole.service.tmp
+	sed 's|@PREFIX@|$(PREFIX)|g' init/systemd/btconsole-pairing.service > btconsole.service.tmp
 	install -D -m 644 btconsole.service.tmp $(DESTDIR)$(UNITDIR)/btconsole-pairing.service
 	rm -f btconsole.service.tmp
 	@echo "Next: systemctl daemon-reload && systemctl enable --now btconsole"
@@ -57,23 +57,23 @@ install-systemd: install-bin
 # OpenWrt keeps its programs in /usr/bin.
 install-procd: PREFIX = /usr
 install-procd: install-bin
-	install -D -m 755 openwrt/btconsole.init $(DESTDIR)/etc/init.d/btconsole
-	[ -e $(DESTDIR)/etc/config/btconsole ] || install -D -m 644 openwrt/btconsole.config $(DESTDIR)/etc/config/btconsole
+	install -D -m 755 init/openwrt/btconsole.init $(DESTDIR)/etc/init.d/btconsole
+	[ -e $(DESTDIR)/etc/config/btconsole ] || install -D -m 644 init/openwrt/btconsole.config $(DESTDIR)/etc/config/btconsole
 	@echo "Next: /etc/init.d/btconsole enable && /etc/init.d/btconsole start"
-	@echo "Pairing by button: openwrt/btconsole.button (gpio-button-hotplug) or pairing_opts in /etc/config/btconsole"
+	@echo "Pairing by button: init/openwrt/btconsole.button (gpio-button-hotplug) or pairing_opts in /etc/config/btconsole"
 
 install-openrc: install-bin
-	sed 's|/usr/local/bin/btconsole|$(PREFIX)/bin/btconsole|' openrc/btconsole > btconsole.service.tmp
+	sed 's|/usr/local/bin/btconsole|$(PREFIX)/bin/btconsole|' init/openrc/btconsole > btconsole.service.tmp
 	install -D -m 755 btconsole.service.tmp $(DESTDIR)$(SYSCONFDIR)/init.d/btconsole
-	sed 's|/usr/local/bin/btconsole|$(PREFIX)/bin/btconsole|' openrc/btconsole-pairing > btconsole.service.tmp
+	sed 's|/usr/local/bin/btconsole|$(PREFIX)/bin/btconsole|' init/openrc/btconsole-pairing > btconsole.service.tmp
 	install -D -m 755 btconsole.service.tmp $(DESTDIR)$(SYSCONFDIR)/init.d/btconsole-pairing
 	rm -f btconsole.service.tmp
-	[ -e $(DESTDIR)$(SYSCONFDIR)/conf.d/btconsole ] || install -D -m 644 openrc/btconsole.confd $(DESTDIR)$(SYSCONFDIR)/conf.d/btconsole
+	[ -e $(DESTDIR)$(SYSCONFDIR)/conf.d/btconsole ] || install -D -m 644 init/openrc/btconsole.confd $(DESTDIR)$(SYSCONFDIR)/conf.d/btconsole
 	@echo "Next: rc-update add btconsole default && rc-service btconsole start"
 
 install-sysvinit: install-bin
 	for f in btconsole btconsole-pairing; do \
-		sed 's|/usr/local/bin/btconsole|$(PREFIX)/bin/btconsole|' sysvinit/$$f > btconsole.service.tmp && \
+		sed 's|/usr/local/bin/btconsole|$(PREFIX)/bin/btconsole|' init/sysvinit/$$f > btconsole.service.tmp && \
 		install -D -m 755 btconsole.service.tmp $(DESTDIR)$(SYSCONFDIR)/init.d/$$f || exit 1; \
 	done
 	rm -f btconsole.service.tmp
@@ -81,17 +81,17 @@ install-sysvinit: install-bin
 
 install-runit: install-bin
 	for f in btconsole btconsole-pairing; do \
-		sed 's|/usr/local/bin/btconsole|$(PREFIX)/bin/btconsole|' runit/$$f/run > btconsole.service.tmp && \
+		sed 's|/usr/local/bin/btconsole|$(PREFIX)/bin/btconsole|' init/runit/$$f/run > btconsole.service.tmp && \
 		install -D -m 755 btconsole.service.tmp $(DESTDIR)$(RUNIT_SVDIR)/$$f/run && \
-		install -D -m 755 runit/$$f/log/run $(DESTDIR)$(RUNIT_SVDIR)/$$f/log/run || exit 1; \
-		[ -e $(DESTDIR)$(RUNIT_SVDIR)/$$f/conf ] || install -m 644 runit/$$f/conf $(DESTDIR)$(RUNIT_SVDIR)/$$f/conf; \
+		install -D -m 755 init/runit/$$f/log/run $(DESTDIR)$(RUNIT_SVDIR)/$$f/log/run || exit 1; \
+		[ -e $(DESTDIR)$(RUNIT_SVDIR)/$$f/conf ] || install -m 644 init/runit/$$f/conf $(DESTDIR)$(RUNIT_SVDIR)/$$f/conf; \
 	done
 	rm -f btconsole.service.tmp
 	@echo "Next: ln -s $(RUNIT_SVDIR)/btconsole /var/service/   (Void; Artix: /run/runit/service/)"
 
 # bluetoothd --compat opens the local SDP socket btconsole publishes its Serial Port record on.
 install-sdp:
-	install -D -m 644 systemd/bluetooth-compat.conf $(DESTDIR)$(UNITDIR)/bluetooth.service.d/btconsole-compat.conf
+	install -D -m 644 init/systemd/bluetooth-compat.conf $(DESTDIR)$(UNITDIR)/bluetooth.service.d/btconsole-compat.conf
 	@echo "Next: systemctl daemon-reload && systemctl restart bluetooth"
 
 uninstall:

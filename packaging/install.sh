@@ -1,12 +1,13 @@
 #!/bin/sh
 # btconsole self-installer: this script, with one release's files appended as a tar.gz.
 #
-#   sh btconsole-VERSION-linux-ARCH.sh [options]     (as root)
-#   sh btconsole-VERSION-macos.sh [--prefix DIR | --uninstall | --extract DIR]
+#   sh btconsole-linux-ARCH.sh [options]     (as root)
+#   sh btconsole-macos.sh [--prefix DIR | --uninstall | --extract DIR]
 #                    macOS: the client, into /usr/local/bin (with sudo when that isn't writable)
 #
 #   --init NAME      systemd, procd, openrc, runit, sysvinit or none (default: the one running)
 #   --prefix DIR     where bin/btconsole goes (default /usr/local; /usr on OpenWrt)
+#   --client         only the client (btconsole NAME), for a laptop: no service files
 #   --no-start       install, but don't enable or start the console
 #   --sdp            also make bluetoothd publish SDP records (bluetoothd --compat; systemd
 #                    only), which macOS clients need
@@ -25,11 +26,12 @@ PAYLOAD_OFFSET=@OFFSET@		# first byte of the tar.gz, counting from 1; fixed widt
 say() { printf 'btconsole-install: %s\n' "$*" >&2; }
 die() { say "$@"; exit 1; }
 
-init= prefix= start=1 sdp=0 uninstall=0 extract= force=0
+init= prefix= start=1 sdp=0 uninstall=0 extract= force=0 client=0
 while [ $# -gt 0 ]; do
 	case $1 in
 	--init) init=${2:?--init needs a name}; shift 2 ;;
 	--prefix) prefix=${2:?--prefix needs a directory}; shift 2 ;;
+	--client) client=1 init=none start=0; shift ;;
 	--no-start) start=0; shift ;;
 	--sdp) sdp=1; shift ;;
 	--uninstall) uninstall=1; shift ;;
@@ -54,7 +56,7 @@ fi
 
 # macOS: only the client, no service
 if [ "$(uname -s)" = Darwin ]; then
-	[ "$ARCH" = macos ] || die "this is the Linux $ARCH build: on a Mac, use btconsole-$VERSION-macos.sh"
+	[ "$ARCH" = macos ] || die "this is the Linux $ARCH build: on a Mac, use btconsole-macos.sh"
 	bin=${prefix:-/usr/local}/bin/btconsole
 	dir=$(dirname "$bin")
 	as=
@@ -82,7 +84,7 @@ if [ "$(uname -s)" = Darwin ]; then
 	say "macOS asks once, per terminal app, to allow Bluetooth access"
 	exit 0
 fi
-[ "$ARCH" != macos ] || die "this is the macOS client: on Linux, use btconsole-$VERSION-linux-$(uname -m).sh"
+[ "$ARCH" != macos ] || die "this is the macOS client: on Linux, use btconsole-linux-$(uname -m).sh"
 
 [ "$(id -u)" = 0 ] || die "run this as root (or use --extract DIR)"
 
@@ -225,7 +227,7 @@ sysvinit)
 	put_path "$tmp/sysvinit/btconsole-pairing" /etc/init.d/btconsole-pairing 755
 	put_conf "$tmp/default/btconsole" /etc/default/btconsole ;;
 esac
-say "installed btconsole $VERSION ($ARCH) as $bin, for $init"
+if [ $client = 1 ]; then say "installed btconsole $VERSION ($ARCH) as $bin"; else say "installed btconsole $VERSION ($ARCH) as $bin, for $init"; fi
 
 # What btconsole needs from the system: bluetoothd (BlueZ), with D-Bus.
 found=
@@ -245,6 +247,10 @@ fi
 
 if [ $upgrade = 1 ]; then
 	say "btconsole is already running: restart it to use the new version (that ends open console sessions)"
+	exit 0
+fi
+if [ $client = 1 ]; then
+	say "installed the client: pair this computer with the box, then: btconsole NAME"
 	exit 0
 fi
 [ $start = 1 ] || { say "not started (--no-start)"; exit 0; }

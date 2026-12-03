@@ -5,7 +5,7 @@
  *                       CSI 6 n (at 999,999)  cursor position     -> CSI row ; col R
  *                       CSI ? 2048 h/l    in-band resize reports  -> CSI 48 ; rows ; cols ; ypx ; xpx t
  * The btconsole clients answer the first and handle the last themselves, so live resizing works
- * whatever the terminal supports. See DESIGN.md.
+ * whatever the terminal supports. See docs/DESIGN.md.
  */
 #ifndef BTCONSOLE_TERM_H
 #define BTCONSOLE_TERM_H

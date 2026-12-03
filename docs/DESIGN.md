@@ -111,3 +111,37 @@ A name found among the paired devices is appended to the hosts file under the na
 - **`btconsole passkey set`:** reads the passkey twice from `/dev/tty` without echo, or from stdin for scripts. It then offers to enrol the devices already bonded, so turning it on doesn't lock them out.
 
 **What it doesn't do:** it doesn't authenticate the pairing itself. Someone who intercepts the pairing learns the link key and can read the passkey off the encrypted link when the real device enrols.
+
+## The clients
+
+All three clients connect to RFCOMM channel 22 directly, answer the server's size query for the terminal, and quit on `~.` at the start of a line. Escape sequences in what is typed (arrow keys, the terminal's own replies) don't count as typing for `~.`.
+
+- **Linux** (`btconsole NAME`, in `src/btconsole.c`): with several adapters it connects from the one paired with the box; `-i hci1` picks one. It looks names up among the paired devices through BlueZ over D-Bus; built with `DBUS=0` it only knows addresses and the hosts file.
+- **macOS** (`macos/btconsole.swift`, IOBluetooth): `/dev/cu.<name>` doesn't work on macOS 26: the port opens but no channel is ever set up. The client opens the channel itself; the header of the Swift file lists what macOS 26 needs for that. macOS asks once per terminal app for Bluetooth access. `BTCONSOLE_DEBUG=1` traces the SDP query and channel open. `--probe NAME` prints the prompt and exits. The first connection after the box rebooted or restarted `bluetoothd` sometimes times out ("no RFCOMM connection within 30 s"); the next one works.
+- **Windows** (`windows/btconsole.c`): Winsock's Bluetooth sockets, so no COM port. It runs the console in its VT modes, so Windows Terminal and the console window (Windows 10 1809 or later) handle what a Linux console sends. `BTCONSOLE_DEBUG=1` traces each key event and what is sent, passwords included.
+- **Other clients:** anything that speaks the Serial Port Profile should work, such as `rfcomm connect hci0 ADDRESS 22` with `screen /dev/rfcomm0`, or Android serial-terminal apps. Most terminals report their size at the start; kitty, foot, ghostty and other terminals with "mode 2048" follow resizes too. Otherwise the session stays at 80×24: run `stty rows N cols M`. A client that isn't a terminal (a script) sees the size queries as escape codes: `btconsole serve --no-winsize` turns them off.
+
+## Tested on
+
+**Servers:**
+
+| Board | Bluetooth | OS / kernel | Pairing button |
+|---|---|---|---|
+| FriendlyELEC NanoPi R76S (RK3576) | on-board Realtek, UART (`hci_uart_h5`) | Debian 13, vendor 6.1 | `gpio-keys` `BTN_1` (not tested yet) |
+| Banana Pi BPI-R4 (MT7988A) | RTL8851BU USB stick (`btusb`; needs `usb-modeswitch` to leave its "driver CD" mode) | Debian 13, 6.18 | WPS button (`gpio-keys` `KEY_RESTART`), LED `blue:wps` |
+
+**Clients:**
+- Ubuntu 24.04 (BlueZ 5.72, Intel controller)
+- macOS 26.6
+- Windows 11, in Windows Terminal: login, `~.` (against the BPI-R4). Smart App Control blocks the unsigned .exe; the releases aren't code-signed yet.
+
+**Checks** on both servers, from the Linux and macOS clients:
+- the login prompt
+- user name → `Password:` → `Login incorrect` → `login:`, with the link up throughout
+- several sessions at once
+- cleanup after a disconnect
+
+**Pairing mode** (BPI-R4):
+- **Pairing works:** opened by the button and by `--now`; the first device to pair is accepted and pairing mode closes.
+- **Refusals:** an unpaired device that connects directly is refused, and logind no longer reboots on the grabbed button.
+- **Connectable kept on:** when pairing mode's discoverable timeout ends, `bluetoothd` also turns connectable off. `btconsole serve` turns it back on.
