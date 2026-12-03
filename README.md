@@ -42,7 +42,7 @@ It also:
 - **Kernel:** `CONFIG_BT`, `CONFIG_BT_BREDR`, `CONFIG_BT_RFCOMM`, and the driver for your controller (`CONFIG_BT_HCIBTUSB` for USB dongles, `CONFIG_BT_HCIUART_*` for on-board UART chips). Classic Bluetooth (BR/EDR) is required; BLE-only controllers can't do RFCOMM.
 - **BlueZ** (`bluetoothd`) at runtime. No BlueZ library: btconsole talks to the kernel's Bluetooth sockets directly.
 - **To build:**
-  - a C compiler and libcrypt
+  - a C compiler, nothing else for the core
   - for `btconsole pairing`: libsystemd (`libsystemd-dev`, `systemd-devel`). It's also used by `btconsole devices` and for connecting by a paired device's name. `make DBUS=0` builds without it.
 - **systemd** for the units; `btconsole serve` itself doesn't need it.
 - **`agetty`** (util-linux) for the default session command.
@@ -72,7 +72,7 @@ systemctl enable --now btconsole
 
 See `btconsole --help` and `btconsole pairing --help`.
 
-**Building elsewhere:** the binary links `libcrypt.so.1` and `libsystemd.so.0`, so a build from one board runs on another with the same distribution and architecture.
+**Building elsewhere:** the binary links only libc and `libsystemd.so.0` (only libc with `DBUS=0`), so a build from one board runs on another with the same distribution and architecture.
 
 **Check it:** `journalctl -u btconsole` should show:
 
@@ -173,7 +173,7 @@ nanopi login:
 **The prompt:** 3 tries per connection, with a 3 s delay after each wrong one. Each attempt is logged.
 
 **Files:**
-- **The passkey:** only a crypt(3) hash is stored, the same kind as `/etc/shadow`, in `/etc/btconsole/passkey` (mode 0600).
+- **The passkey:** only a hash is stored, in `/etc/btconsole/passkey` (mode 0600): SHA-512-crypt (`$6$`, as in `/etc/shadow`) with 200,000 rounds. btconsole has its own implementation, so it needs no libcrypt.
 - **Enrolled devices:** listed in `/var/lib/btconsole/enrolled`. `btconsole devices remove` drops a device's enrolment along with its bond.
 
 **Why not a Bluetooth PIN?** Modern pairing (Secure Simple Pairing) generates the passkey randomly on the side that displays it, so a box can't have a fixed one. A fixed PIN needs legacy pairing, which means turning Secure Simple Pairing off: weaker crypto, a PIN that can be cracked offline from a recorded pairing, and existing bonds at risk.

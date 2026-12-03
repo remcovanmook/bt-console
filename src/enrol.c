@@ -6,7 +6,7 @@
  * With a passkey set, a paired device gets no login prompt until it has entered the passkey
  * once; it's then enrolled and goes straight to login from then on.
  *
- *   btconsole passkey set [--enrol-existing]   set it (asks twice); stores a crypt(3) hash
+ *   btconsole passkey set [--enrol-existing]   set it (asks twice); stores a SHA-512-crypt hash
  *   btconsole passkey clear                    turn enrolment off: every paired device gets in
  *   btconsole passkey status
  *
@@ -14,7 +14,6 @@
  * ("ADDRESS  date  name" lines).
  */
 #define _GNU_SOURCE
-#include <crypt.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -29,15 +28,22 @@
 #include <unistd.h>
 
 #include "enrol.h"
+#include "sha512crypt.h"
 
+#ifndef CONF_DIR
 #define CONF_DIR	"/etc/btconsole"
-#define PASSKEY_FILE	CONF_DIR "/passkey"
+#endif
+#ifndef STATE_DIR
 #define STATE_DIR	"/var/lib/btconsole"
+#endif
+#define PASSKEY_FILE	CONF_DIR "/passkey"
 #define ENROLLED_FILE	STATE_DIR "/enrolled"
 
 #define MAX_TRIES	3
 #define FAIL_DELAY	3	/* seconds after each wrong passkey */
 #define PROMPT_TIMEOUT	60	/* seconds to type it */
+/* $6$ at 200k rounds: about 0.2 s on a laptop, a second or so on a small ARM board. Checked once per device. */
+#define HASH_ROUNDS	200000
 
 static int read_hash(char *buf, size_t len)
 {
@@ -178,13 +184,17 @@ static int read_line(int sk, char *buf, size_t len)
 
 int enrol_session(int sk, const char *peer)
 {
-	struct crypt_data cd;
 	char hash[512], input[256];
-	const char *out;
-	int tries;
+	int tries, ok;
 
 	if (read_hash(hash, sizeof(hash)) < 0)
 		return 0;	/* no passkey: nothing to enrol */
+	if (strncmp(hash, "$6$", 3)) {
+		fprintf(stderr, "%s: refused: %s isn't a $6$ hash; set the passkey again with \"btconsole passkey set\"\n",
+			peer, PASSKEY_FILE);
+		sock_write(sk, "\r\nThis console's passkey needs to be set again.\r\n");
+		return -1;
+	}
 
 	sock_write(sk, "\r\nThis device isn't enrolled on this console yet.\r\n");
 	for (tries = 1; tries <= MAX_TRIES; tries++) {
@@ -197,10 +207,9 @@ int enrol_session(int sk, const char *peer)
 			tries--;
 			continue;
 		}
-		memset(&cd, 0, sizeof(cd));
-		out = crypt_r(input, hash, &cd);
+		ok = sha512_crypt_check(input, hash) == 1;
 		explicit_bzero(input, sizeof(input));
-		if (out && out[0] == '$' && !strcmp(out, hash)) {
+		if (ok) {
 			if (enrol_add(peer, NULL) < 0)
 				fprintf(stderr, "%s: enrolled, but %s: %s\n", peer, ENROLLED_FILE, strerror(errno));
 			else
@@ -254,9 +263,8 @@ static int read_secret(const char *prompt, char *buf, size_t len)
 
 static int passkey_set(int enrol_existing)
 {
-	char a[256], b[256], tmp[] = PASSKEY_FILE ".XXXXXX";
-	const char *salt, *hash;
-	int fd;
+	char a[256], b[256], hash[SHA512_CRYPT_MAX], tmp[] = PASSKEY_FILE ".XXXXXX";
+	int fd, r;
 
 	if (read_secret("New btconsole passkey: ", a, sizeof(a)) < 0 ||
 	    read_secret("Again: ", b, sizeof(b)) < 0)
@@ -269,12 +277,11 @@ static int passkey_set(int enrol_existing)
 		fprintf(stderr, "btconsole: use at least 8 characters; it's typed once per device\n");
 		return 1;
 	}
-	salt = crypt_gensalt(NULL, 0, NULL, 0);	/* the system's preferred method (yescrypt) */
-	hash = salt ? crypt(a, salt) : NULL;
+	r = sha512_crypt_new(a, HASH_ROUNDS, hash, sizeof(hash));
 	explicit_bzero(a, sizeof(a));
 	explicit_bzero(b, sizeof(b));
-	if (!hash || hash[0] != '$') {
-		fprintf(stderr, "btconsole: crypt failed\n");
+	if (r < 0) {
+		fprintf(stderr, "btconsole: hashing the passkey: %s\n", strerror(errno));
 		return 1;
 	}
 	mkdir(CONF_DIR, 0700);

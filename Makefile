@@ -1,15 +1,14 @@
-# btconsole: build on the target (needs a C compiler; no Bluetooth library: see src/bt.h).
+# btconsole: build on the target (needs only a C compiler; libsystemd for the D-Bus features).
 PREFIX    ?= /usr/local
 SYSCONFDIR ?= /etc
 UNITDIR   ?= $(SYSCONFDIR)/systemd/system
 VERSION   ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo 0.1)
 CFLAGS    ?= -O2 -g
 CFLAGS    += -Wall -Wextra -Wno-unused-parameter -DVERSION='"$(VERSION)"'
-LDLIBS    += -lcrypt
 # D-Bus features (pairing mode, btconsole devices, connecting by a paired device's name) use
 # sd-bus (libsystemd-dev / systemd-devel). DBUS=0 builds without them.
 DBUS      ?= 1
-SRCS      := src/btconsole.c src/enrol.c
+SRCS      := src/btconsole.c src/enrol.c src/sha512crypt.c
 ifeq ($(DBUS),1)
 SRCS      += src/pairing.c src/devices.c
 CFLAGS    += -DHAVE_SDBUS $(shell pkg-config --cflags libsystemd 2>/dev/null)
@@ -18,7 +17,7 @@ endif
 
 all: btconsole
 
-btconsole: $(SRCS) src/bt.h src/devices.h src/enrol.h
+btconsole: $(SRCS) src/bt.h src/devices.h src/enrol.h src/sha512crypt.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $(SRCS) $(LDLIBS)
 
 install: btconsole
