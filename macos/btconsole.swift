@@ -108,8 +108,11 @@ func saveHost(_ name: String, _ address: String, _ channel: Int, comment: String
     FileHandle.standardError.write("[btconsole] saved as \"\(clean)\" in \(hostsFile.path)\n".data(using: .utf8)!)
 }
 
+// IOBluetooth can list a device twice (e.g. after re-pairing); one entry per address.
 func pairedDevices() -> [IOBluetoothDevice] {
-    ((IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice]) ?? [])
+    var seen = Set<String>()
+    return ((IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice]) ?? [])
+        .filter { seen.insert(($0.addressString ?? "").uppercased()).inserted }
         .sorted { ($0.name ?? "").lowercased() < ($1.name ?? "").lowercased() }
 }
 

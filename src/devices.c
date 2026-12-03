@@ -356,6 +356,20 @@ int devices_main(int argc, char **argv)
 	return rc;
 }
 
+/* One entry per address: a device paired with two local adapters is still one device to a client. */
+static int unique_addresses(struct bt_device *devs, int n)
+{
+	int i, j, k = 0;
+
+	for (i = 0; i < n; i++) {
+		for (j = 0; j < k && strcasecmp(devs[j].address, devs[i].address); j++)
+			;
+		if (j == k)
+			devs[k++] = devs[i];
+	}
+	return k;
+}
+
 /* Client side: find a paired device by name. 0 found, -1 not found or no bluetoothd, -2 ambiguous. */
 int dbus_find_paired(const char *who, char address[18], char *name, size_t namelen)
 {
@@ -367,6 +381,7 @@ int dbus_find_paired(const char *who, char address[18], char *name, size_t namel
 		return -1;
 	n = list_paired(bus, NULL, devs, MAX_DEVICES);
 	sd_bus_unref(bus);
+	n = n > 0 ? unique_addresses(devs, n) : n;
 	if (n <= 0)
 		return -1;
 	k = select_device(devs, n, who, 0);
@@ -428,6 +443,8 @@ int dbus_print_paired(void)
 		return -1;
 	n = list_paired(bus, NULL, devs, MAX_DEVICES);
 	sd_bus_unref(bus);
+	if (n > 0)
+		n = unique_addresses(devs, n);
 	if (n < 0)
 		return -1;
 	for (i = 0; i < n; i++)
