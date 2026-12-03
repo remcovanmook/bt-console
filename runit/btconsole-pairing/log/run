@@ -1,0 +1,4 @@
+#!/bin/sh
+# to syslog (socklog on Void)
+command -v vlogger >/dev/null && exec vlogger -t btconsole -p daemon
+exec logger -t btconsole

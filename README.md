@@ -44,7 +44,7 @@ It also:
 - **To build:**
   - a C compiler, nothing else for the core
   - for `btconsole pairing`: sd-bus, from libsystemd (`libsystemd-dev`, `systemd-devel`) or, on systems without systemd (OpenWrt, Alpine, Void, Gentoo with OpenRC), from [basu](https://git.sr.ht/~emersion/basu) with `make DBUS=basu`. It's also used by `btconsole devices` and for connecting by a paired device's name. `make DBUS=0` builds without it.
-- **An init system** to run it: systemd, OpenWrt's procd or OpenRC; `make install` picks the one it finds. `btconsole serve` itself needs none of them.
+- **An init system** to run it: systemd, OpenWrt's procd, OpenRC, runit or sysvinit; `make install` picks the one it finds (or `make install INIT=runit`). `btconsole serve` itself needs none of them.
 - **A getty or login** for the default session command, the first one installed of: `agetty` (util-linux; Debian, Ubuntu, Raspberry Pi OS, Armbian, Fedora), OpenWrt's `/usr/libexec/login.sh`, busybox `getty` (Alpine), `/bin/login`. On OpenWrt, login.sh does what the serial console does: a root shell without a password unless `uci set system.@system[0].ttylogin=1` (with a root password set). Any other command can be given after `--`.
 
 ## Server setup
@@ -88,6 +88,10 @@ cp openwrt/btconsole.config /etc/config/btconsole    # options: uci set btconsol
 Sessions run OpenWrt's `/usr/libexec/login.sh`, as the serial console does: a root shell, unless `uci set system.@system[0].ttylogin=1` (with a root password set). Router buttons are usually handled by `gpio-button-hotplug` rather than being input devices: `openwrt/btconsole.button` opens pairing mode from `/etc/rc.button/` on a 3–10 s hold.
 
 **Alpine and other OpenRC systems:** `make install` (or `make install-openrc`) installs `/etc/init.d/btconsole`, `btconsole-pairing` and `/etc/conf.d/btconsole`; then `rc-update add btconsole default && rc-service btconsole start`. Needs the `bluez` package (its `bluetooth` service) and `dbus`. Sessions run busybox `getty`.
+
+**runit** (Void, Artix): `make install` (or `make install-runit`) installs `/etc/sv/btconsole` and `/etc/sv/btconsole-pairing`, each with its options in `conf` and a `log` service to syslog. Enable with `ln -s /etc/sv/btconsole /var/service/` (Artix: `/run/runit/service/`). The service waits for `bluetoothd`'s.
+
+**sysvinit** (Devuan, Debian without systemd): `make install` (or `make install-sysvinit`) installs `/etc/init.d/btconsole` and `btconsole-pairing`, with the options in `/etc/default/btconsole` as for systemd; then `update-rc.d btconsole defaults && service btconsole start`. It uses `start-stop-daemon` and sends the output to syslog; unlike the others, nothing restarts it if it dies.
 
 **Check it:** `journalctl -u btconsole` should show:
 

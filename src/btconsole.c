@@ -653,7 +653,8 @@ static int serve(int argc, char **argv)
 		{ "help", no_argument, NULL, 'h' },
 		{ NULL, 0, NULL, 0 }
 	};
-	int channel = DEFAULT_CHANNEL, max_sessions = DEFAULT_MAX_SESSIONS, sessions = 0;
+	int channel = DEFAULT_CHANNEL, max_sessions = DEFAULT_MAX_SESSIONS, sessions = 0, i;
+	pid_t *kids;	/* the session processes, max_sessions slots, 0 = free */
 	int insecure = 0, connectable = 1, sdp = 1, opt, sk, mfd = -1, sfd;
 	uint16_t index = 0;
 	char **command = NULL;
@@ -703,10 +704,13 @@ static int serve(int argc, char **argv)
 		logmsg("no agetty, getty or login found: give the session command after --");
 		return 1;
 	}
-	if (channel < 1 || channel > 30 || max_sessions < 1) {
+	if (channel < 1 || channel > 30 || max_sessions < 1 || max_sessions > 1000) {
 		usage(stderr);
 		return 2;
 	}
+	kids = calloc(max_sessions, sizeof(*kids));
+	if (!kids)
+		return 1;
 
 	/* Block the signals we handle; they're read from a signalfd. */
 	sigemptyset(&sigs);
@@ -772,8 +776,14 @@ static int serve(int argc, char **argv)
 			if (read(sfd, &si, sizeof(si)) != sizeof(si))
 				continue;
 			if (si.ssi_signo == SIGCHLD) {
-				while (waitpid(-1, NULL, WNOHANG) > 0)
-					sessions--;
+				pid_t pid;
+
+				while ((pid = waitpid(-1, NULL, WNOHANG)) > 0)
+					for (i = 0; i < max_sessions; i++)
+						if (kids[i] == pid) {
+							kids[i] = 0;
+							sessions--;
+						}
 				continue;
 			}
 			logmsg("signal %d: stopping", si.ssi_signo);
@@ -818,17 +828,24 @@ static int serve(int argc, char **argv)
 					close(mfd);
 				session(nsk, peer, command);
 			}
-			if (pid > 0)
+			if (pid > 0) {
+				for (i = 0; kids[i]; i++)
+					;	/* a free slot: sessions < max_sessions */
+				kids[i] = pid;
 				sessions++;
-			else
+			} else
 				logmsg("fork: %s", strerror(errno));
 			close(nsk);
 		}
 	}
 
-	/* Hang up the sessions; their pty and getty go with them. */
-	signal(SIGTERM, SIG_IGN);
-	kill(0, SIGTERM);
+	/*
+	 * Hang up the sessions; each hangs up its command on the pty. Only them: the process group
+	 * can be a supervisor's (runsv), which a kill(0) would take down too.
+	 */
+	for (i = 0; i < max_sessions; i++)
+		if (kids[i])
+			kill(kids[i], SIGTERM);
 	if (sdp_fd >= 0)
 		close(sdp_fd);	/* bluetoothd drops the record */
 	return 0;

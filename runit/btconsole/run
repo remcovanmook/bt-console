@@ -1,0 +1,15 @@
+#!/bin/sh
+# runit (Void, Artix, ...): /etc/sv/btconsole, enabled by linking it into the service
+# directory (Void: ln -s /etc/sv/btconsole /var/service/). Options: BTCONSOLE_OPTS in ./conf.
+exec 2>&1
+BTCONSOLE_OPTS=
+[ -r ./conf ] && . ./conf
+# bluetoothd first, by name in $SVDIR or by its definition (Void: /etc/sv, Artix: /etc/runit/sv);
+# until it's up, runsv runs this again every second.
+for s in bluetoothd bluetooth /etc/sv/bluetoothd /etc/runit/sv/bluetoothd; do
+	sv check "$s" >/dev/null 2>&1 && break
+	s=
+done
+[ -n "$s" ] || exit 1
+# shellcheck disable=SC2086
+exec /usr/local/bin/btconsole serve $BTCONSOLE_OPTS

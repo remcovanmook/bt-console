@@ -1,0 +1,2 @@
+# btconsole pairing options, e.g. "--button /dev/input/event0:KEY_RESTART --led blue:wps"
+BTCONSOLE_PAIRING_OPTS=""

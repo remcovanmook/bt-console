@@ -28,8 +28,16 @@ all: btconsole
 btconsole: $(SRCS) src/bt.h src/devices.h src/enrol.h src/sdbus.h src/sha512crypt.h src/term.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $(SRCS) $(LDLIBS)
 
-# The init system's service files: systemd, procd (OpenWrt) or openrc (Alpine, Gentoo, ...).
-INIT      ?= $(shell if [ -f /etc/rc.common ]; then echo procd; elif [ -x /sbin/openrc-run ]; then echo openrc; else echo systemd; fi)
+# The init system's service files: systemd, procd (OpenWrt), openrc (Alpine, Gentoo, ...),
+# runit (Void, Artix) or sysvinit (Devuan, ...); found by looking at the running system.
+INIT      ?= $(shell if [ -f /etc/rc.common ]; then echo procd; \
+		elif [ -x /sbin/openrc-run ]; then echo openrc; \
+		elif [ -d /run/systemd/system ]; then echo systemd; \
+		elif [ -d /run/runit ] || [ -d /etc/runit ]; then echo runit; \
+		elif [ -d /etc/init.d ]; then echo sysvinit; \
+		else echo systemd; fi)
+# runit service definitions; enable one by linking it into the service directory
+RUNIT_SVDIR ?= $(SYSCONFDIR)/sv
 
 install: btconsole install-$(INIT)
 
@@ -63,6 +71,24 @@ install-openrc: install-bin
 	[ -e $(DESTDIR)$(SYSCONFDIR)/conf.d/btconsole ] || install -D -m 644 openrc/btconsole.confd $(DESTDIR)$(SYSCONFDIR)/conf.d/btconsole
 	@echo "Next: rc-update add btconsole default && rc-service btconsole start"
 
+install-sysvinit: install-bin
+	for f in btconsole btconsole-pairing; do \
+		sed 's|/usr/local/bin/btconsole|$(PREFIX)/bin/btconsole|' sysvinit/$$f > btconsole.service.tmp && \
+		install -D -m 755 btconsole.service.tmp $(DESTDIR)$(SYSCONFDIR)/init.d/$$f || exit 1; \
+	done
+	rm -f btconsole.service.tmp
+	@echo "Next: update-rc.d btconsole defaults && service btconsole start (options: /etc/default/btconsole)"
+
+install-runit: install-bin
+	for f in btconsole btconsole-pairing; do \
+		sed 's|/usr/local/bin/btconsole|$(PREFIX)/bin/btconsole|' runit/$$f/run > btconsole.service.tmp && \
+		install -D -m 755 btconsole.service.tmp $(DESTDIR)$(RUNIT_SVDIR)/$$f/run && \
+		install -D -m 755 runit/$$f/log/run $(DESTDIR)$(RUNIT_SVDIR)/$$f/log/run || exit 1; \
+		[ -e $(DESTDIR)$(RUNIT_SVDIR)/$$f/conf ] || install -m 644 runit/$$f/conf $(DESTDIR)$(RUNIT_SVDIR)/$$f/conf; \
+	done
+	rm -f btconsole.service.tmp
+	@echo "Next: ln -s $(RUNIT_SVDIR)/btconsole /var/service/   (Void; Artix: /run/runit/service/)"
+
 # bluetoothd --compat opens the local SDP socket btconsole publishes its Serial Port record on.
 install-sdp:
 	install -D -m 644 systemd/bluetooth-compat.conf $(DESTDIR)$(UNITDIR)/bluetooth.service.d/btconsole-compat.conf
@@ -72,8 +98,9 @@ uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/btconsole $(DESTDIR)/usr/bin/btconsole
 	rm -f $(DESTDIR)$(UNITDIR)/btconsole.service $(DESTDIR)$(UNITDIR)/btconsole-pairing.service $(DESTDIR)$(UNITDIR)/bluetooth.service.d/btconsole-compat.conf
 	rm -f $(DESTDIR)/etc/init.d/btconsole $(DESTDIR)/etc/init.d/btconsole-pairing
+	for f in btconsole btconsole-pairing; do rm -f $(DESTDIR)$(RUNIT_SVDIR)/$$f/run $(DESTDIR)$(RUNIT_SVDIR)/$$f/log/run; done
 
 clean:
 	rm -f btconsole btconsole.service.tmp
 
-.PHONY: all install install-bin install-systemd install-procd install-openrc install-sdp uninstall clean
+.PHONY: all install install-bin install-systemd install-procd install-openrc install-sysvinit install-runit install-sdp uninstall clean
