@@ -43,6 +43,7 @@
 
 #include <bluetooth/bluetooth.h>
 #include <bluetooth/hci.h>
+#include <bluetooth/hci_lib.h>
 #include <bluetooth/rfcomm.h>
 #include <bluetooth/sdp.h>
 #include <bluetooth/sdp_lib.h>
@@ -443,7 +444,7 @@ static void usage(FILE *f)
 	fprintf(f,
 		"btconsole " VERSION ": a login console over Bluetooth RFCOMM\n"
 		"\n"
-		"usage: btconsole NAME|ADDRESS [channel]       connect to a console\n"
+		"usage: btconsole [-i hciN] NAME|ADDRESS [channel]   connect to a console\n"
 		"       btconsole --list                       known hosts and paired devices\n"
 		"       btconsole serve [options] [-- command ...]   run the server (below)\n"
 		"       btconsole pairing [options]            pairing mode (btconsole pairing --help)\n"
@@ -452,6 +453,7 @@ static void usage(FILE *f)
 		"\n"
 		"NAME is a name from ~/.btconsole/hosts (\"name address [channel]\" lines) or of a\n"
 		"device paired with this machine; one found that way is added to the hosts file.\n"
+		"It connects from the adapter paired with that device (-i: from this one).\n"
 		"\n"
 		"serve options:\n"
 		"  -i, --adapter hciN    adapter to keep connectable (default hci0)\n"
@@ -827,12 +829,48 @@ static int resolve(const char *who, char address[18], int *channel)
 	return -1;
 }
 
-static int client(const char *who, int channel_arg)
+/* An encrypted RFCOMM connection from SRC (BDADDR_ANY: the kernel picks the adapter). fd, or -errno. */
+static int rc_connect(const bdaddr_t *src, const struct sockaddr_rc *addr)
+{
+	struct sockaddr_rc local;
+	struct bt_security sec;
+	int sk = -1, rc, e = 0, tries = 0;
+
+	memset(&local, 0, sizeof(local));
+	local.rc_family = AF_BLUETOOTH;
+	bacpy(&local.rc_bdaddr, src);
+	memset(&sec, 0, sizeof(sec));
+	sec.level = BT_SECURITY_MEDIUM;
+	/* EBUSY: the previous connection to this device is still closing; retry for a few seconds. */
+	do {
+		if (sk >= 0) {
+			close(sk);
+			sleep(1);
+		}
+		sk = socket(AF_BLUETOOTH, SOCK_STREAM | SOCK_CLOEXEC, BTPROTO_RFCOMM);
+		if (sk < 0)
+			return -errno;
+		setsockopt(sk, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec));
+		if (bacmp(src, BDADDR_ANY) && bind(sk, (struct sockaddr *)&local, sizeof(local)) < 0) {
+			e = errno;
+			close(sk);
+			return -e;
+		}
+		rc = connect(sk, (const struct sockaddr *)addr, sizeof(*addr));
+		e = errno;
+	} while (rc < 0 && e == EBUSY && tries++ < 5);
+	if (rc < 0) {
+		close(sk);
+		return -e;
+	}
+	return sk;
+}
+
+static int client(const char *who, int channel_arg, const char *adapter)
 {
 	struct sockaddr_rc addr;
-	struct bt_security sec;
-	int sk, at_line_start = 1, tilde = 0, received = 0, channel = DEFAULT_CHANNEL, rc, tries = 0;
-	char buf[4096], address[18];
+	int sk = -1, at_line_start = 1, tilde = 0, received = 0, channel = DEFAULT_CHANNEL, i, n = 0;
+	char buf[4096], address[18], from[4][18];
 
 	if (channel_arg > 0)
 		channel = channel_arg;
@@ -849,25 +887,39 @@ static int client(const char *who, int channel_arg)
 		return 2;
 	}
 
-	sk = socket(AF_BLUETOOTH, SOCK_STREAM | SOCK_CLOEXEC, BTPROTO_RFCOMM);
-	if (sk < 0) {
-		fprintf(stderr, "btconsole: RFCOMM socket: %s\n", strerror(errno));
-		return 1;
+	/*
+	 * Which local adapter to connect from: -i, else the one(s) paired with the server, else let
+	 * the kernel pick (it takes the newest adapter, so with two plugged in say which).
+	 */
+	if (adapter) {
+		bdaddr_t ba;
+		int id = hci_devid(adapter);
+
+		if (id < 0 || hci_devba(id, &ba) < 0) {
+			fprintf(stderr, "btconsole: no adapter %s\n", adapter);
+			return 2;
+		}
+		ba2str(&ba, from[n++]);
 	}
-	memset(&sec, 0, sizeof(sec));
-	sec.level = BT_SECURITY_MEDIUM;
-	setsockopt(sk, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec));
-	/* EBUSY: the previous connection to this device is still closing; retry for a few seconds. */
-	while ((rc = connect(sk, (struct sockaddr *)&addr, sizeof(addr))) < 0 && errno == EBUSY && tries++ < 5) {
-		close(sk);
-		sleep(1);
-		sk = socket(AF_BLUETOOTH, SOCK_STREAM | SOCK_CLOEXEC, BTPROTO_RFCOMM);
-		if (sk < 0)
+#ifdef HAVE_SDBUS
+	else {
+		n = dbus_paired_adapters(address, from, 4);
+	}
+#endif
+	if (!n)
+		snprintf(from[n++], 18, "00:00:00:00:00:00");
+
+	for (i = 0; i < n; i++) {
+		bdaddr_t src;
+
+		str2ba(from[i], &src);
+		sk = rc_connect(&src, &addr);
+		if (sk >= 0 || (sk != -EHOSTDOWN && sk != -ETIMEDOUT) || i + 1 == n)
 			break;
-		setsockopt(sk, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec));
+		fprintf(stderr, "[btconsole] %s: not reachable from %s, trying %s\r\n", address, from[i], from[i + 1]);
 	}
-	if (rc < 0) {
-		int e = errno;
+	if (sk < 0) {
+		int e = -sk;
 
 		fprintf(stderr, "btconsole: connect to %s channel %d: %s\n", address, channel, strerror(e));
 		if (e == EHOSTDOWN)
@@ -876,8 +928,12 @@ static int client(const char *who, int channel_arg)
 			fprintf(stderr, "  (nothing listens on that channel)\n");
 		else if (e == EACCES || e == ECONNRESET)
 			fprintf(stderr, "  (pair the devices first)\n");
+		else if (e == EADDRNOTAVAIL)
+			fprintf(stderr, "  (adapter %s is down)\n", from[i]);
 		return 1;
 	}
+	if (n > 1 || adapter)
+		fprintf(stderr, "[btconsole] from adapter %s\r\n", from[i]);
 	fprintf(stderr, "[btconsole] connected to %s channel %d; ~. to quit\r\n", address, channel);
 
 	if (isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &saved_tio) == 0) {
@@ -976,5 +1032,7 @@ int main(int argc, char **argv)
 		return 2;
 #endif
 	}
-	return client(argv[1], argc > 2 ? atoi(argv[2]) : -1);
+	if ((!strcmp(argv[1], "-i") || !strcmp(argv[1], "--adapter")) && argc > 3)
+		return client(argv[3], argc > 4 ? atoi(argv[4]) : -1, argv[2]);
+	return client(argv[1], argc > 2 ? atoi(argv[2]) : -1, NULL);
 }

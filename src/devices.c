@@ -8,7 +8,8 @@
  *   btconsole devices remove WHO           delete the bond: no more console access
  * WHO is a number from the list, a name or a unique part of one, or an address.
  *
- * Client side: dbus_find_paired() resolves a name to an address from this machine's paired devices.
+ * Client side: dbus_find_paired() resolves a name to an address from this machine's paired devices,
+ * and dbus_paired_adapters() says which local adapter(s) hold the pairing, to connect from.
  */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -374,6 +375,47 @@ int dbus_find_paired(const char *who, char address[18], char *name, size_t namel
 	snprintf(address, 18, "%s", devs[k].address);
 	snprintf(name, namelen, "%s", devs[k].name);
 	return 0;
+}
+
+static int by_adapter(const void *a, const void *b)
+{
+	const struct bt_device *x = a, *y = b;
+	size_t lx = strlen(x->adapter), ly = strlen(y->adapter);
+
+	return lx != ly ? (lx > ly) - (lx < ly) : strcmp(x->adapter, y->adapter);	/* hci2 before hci10 */
+}
+
+/*
+ * Client side: the addresses of the local adapters paired with ADDRESS, hci0 first. With a second
+ * adapter plugged in, the kernel connects from whichever it lists first (the newest), which may
+ * have no pairing with the server or not reach it.
+ */
+int dbus_paired_adapters(const char *address, char adapters[][18], int max)
+{
+	struct bt_device devs[MAX_DEVICES];
+	sd_bus *bus = NULL;
+	int n, i, k = 0;
+
+	if (sd_bus_open_system(&bus) < 0)
+		return 0;
+	n = list_paired(bus, NULL, devs, MAX_DEVICES);
+	if (n > 0)
+		qsort(devs, n, sizeof(*devs), by_adapter);
+	for (i = 0; i < n && k < max; i++) {
+		sd_bus_error e = SD_BUS_ERROR_NULL;
+		char *a = NULL;
+
+		if (strcasecmp(devs[i].address, address) || devs[i].bonded == 0)
+			continue;
+		if (sd_bus_get_property_string(bus, "org.bluez", devs[i].adapter, "org.bluez.Adapter1",
+					       "Address", &e, &a) >= 0 && a) {
+			snprintf(adapters[k++], 18, "%s", a);
+			free(a);
+		}
+		sd_bus_error_free(&e);
+	}
+	sd_bus_unref(bus);
+	return k;
 }
 
 int dbus_print_paired(void)

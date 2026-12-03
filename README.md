@@ -14,6 +14,7 @@ nanopi login:
 - **`btconsole pairing`:** pairing mode for headless boxes, opened by holding a button on the box, or from a shell.
 - **`btconsole devices`:** who has access to the box, by name; take away trust or access.
 - **`btconsole NAME`** (Linux): a client. It finds the box by its paired name or in `~/.btconsole/hosts`.
+  With several adapters it connects from the one paired with the box; `btconsole -i hci1 NAME` picks one.
 - **`macos/`:** the same client for macOS, in Swift.
 
 **Read [Security](#security) before you use this.** A Bluetooth console is convenient, not strongly protected.
