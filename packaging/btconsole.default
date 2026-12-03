@@ -1,0 +1,9 @@
+# /etc/default/btconsole: options for btconsole (systemd units and sysvinit scripts)
+
+# btconsole serve, e.g. "--channel 22 --adapter hci0"; see btconsole --help
+BTCONSOLE_OPTS=""
+
+# btconsole pairing, for btconsole-pairing: which button opens pairing mode, e.g.
+#   "--button /dev/input/by-path/platform-gpio-keys-event:KEY_RESTART --led blue:wps"
+# Find it with: btconsole pairing --list-buttons
+BTCONSOLE_PAIRING_OPTS=""

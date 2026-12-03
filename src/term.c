@@ -107,6 +107,31 @@ size_t csi_flush(struct csi_scan *st, uint8_t *out)
 	return emit(st, out);
 }
 
+int esc_track(struct esc_track *t, uint8_t c)
+{
+	switch (t->state) {
+	case 0:
+		if (c != ESC)
+			return 0;
+		t->state = 1;
+		return 1;
+	case 1:
+		t->state = c == '[' ? 2 : c == 'O' ? 3 : c == ESC ? 1 : 0;
+		return 1;
+	case 2:
+		if (c < 0x20 || c > 0x7e) {	/* not a sequence after all */
+			t->state = c == ESC;
+			return c == ESC;
+		}
+		if (c >= 0x40)
+			t->state = 0;
+		return 1;
+	default:
+		t->state = 0;
+		return 1;
+	}
+}
+
 int csi_has_param(const struct csi *c, int value)
 {
 	int i;

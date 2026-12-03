@@ -16,6 +16,7 @@ nanopi login:
 - **`btconsole NAME`** (Linux): a client. It finds the box by its paired name or in `~/.btconsole/hosts`.
   With several adapters it connects from the one paired with the box; `btconsole -i hci1 NAME` picks one.
 - **`macos/`:** the same client for macOS, in Swift.
+- **`windows/`:** the same client for Windows 10 and 11, in C.
 
 **Read [Security](#security) before you use this.** A Bluetooth console is convenient, not strongly protected.
 
@@ -48,6 +49,24 @@ It also:
 - **A getty or login** for the default session command, the first one installed of: `agetty` (util-linux; Debian, Ubuntu, Raspberry Pi OS, Armbian, Fedora), OpenWrt's `/usr/libexec/login.sh`, busybox `getty` (Alpine), `/bin/login`. On OpenWrt, login.sh does what the serial console does: a root shell without a password unless `uci set system.@system[0].ttylogin=1` (with a root password set). Any other command can be given after `--`.
 
 ## Server setup
+
+### From a release
+
+Each release has static binaries for x86_64, i386, aarch64, armv7, armv6, riscv64, mips, mipsel and ppc64le, in four forms:
+
+- **`btconsole-install.ps1`**: one file for any machine. It's [hexec](https://github.com/remcovanmook/hexec): it picks this machine's installer from the release, checks it against the SHA-256 it carries, and only then runs it. It needs bash, and nothing else: no curl or wget. Check its own SHA-256 against `SHA256SUMS`, then `sudo bash btconsole-install.ps1`. Installer options go after `--`, e.g. `-- --no-start`. The same file installs the [clients](#from-a-release-1) on macOS and Windows.
+- **`btconsole-VERSION-linux-ARCH.sh`**: the self-installer itself, a shell script with the files appended. It runs with nothing but busybox, so it's the one for OpenWrt and Alpine: `sha256sum -c SHA256SUMS --ignore-missing`, then `sh btconsole-VERSION-linux-ARCH.sh`. It installs `/usr/local/bin/btconsole` (`/usr` on OpenWrt) and the service files for the init system it finds (systemd, procd, OpenRC, runit or sysvinit), and starts the console. `--help` lists its options: `--no-start`, `--sdp`, `--prefix`, `--init`, `--uninstall`, `--extract DIR`. On an upgrade it doesn't restart a running console, as that would end open sessions.
+- **Packages:** `apt install ./btconsole_VERSION_ARCH.deb` (Debian, Ubuntu, Raspberry Pi OS, Armbian, Devuan), `dnf install ./btconsole-VERSION.ARCH.rpm`, `apk add --allow-untrusted ./btconsole_VERSION_ARCH.apk` (Alpine). They install to `/usr/bin` and start the console; settings in `/etc/default/btconsole` (`/etc/conf.d/btconsole` on Alpine).
+- **`btconsole-VERSION-linux-ARCH.tar.gz`**: the same files, to place yourself.
+
+The binaries include basu (LGPL-2.1) and musl (MIT); the release carries their source along with btconsole's.
+
+**Making a release:**
+1. **On a Mac** (Xcode command line tools), at the commit to release: `tools/build-macos.sh` builds the universal macOS client into `dist/btconsole-VERSION-macos.tar.gz`. Copy that file to the build host.
+2. **On a Linux build host** (zig, meson, ninja, gperf and [nfpm](https://nfpm.goreleaser.com)), at the same commit: `tools/release.sh --macos btconsole-VERSION-macos.tar.gz` builds the rest, the Windows client included, into `release/VERSION/`. Without `--macos` the release has no macOS client.
+3. **Upload:** with `--draft` and a `vX.Y.Z` tag on HEAD, it uploads them as a draft GitHub release, to check and publish by hand.
+
+### From source
 
 On the box that should get a console, as root:
 
@@ -142,6 +161,7 @@ This opens pairing mode once and exits when a device has paired or the window ha
 
 While pairing mode is open:
 - **macOS:** System Settings → Bluetooth → the box's name under Nearby Devices → Connect.
+- **Windows:** Settings → Bluetooth & devices → Add device → Bluetooth → the box's name.
 - **Linux:** run `bluetoothctl`, then `scan on`, and `pair` with the address `scan` shows next to the box's name. That's the only time you need the address.
 
 The box's log names every device that pairs: `journalctl -u btconsole-pairing`, or the output of `--now`.
@@ -212,6 +232,16 @@ btconsole --list           # known names: ~/.btconsole/hosts, and the devices pa
 
 An address works too: `btconsole AA:BB:CC:DD:EE:FF`. A channel after the name overrides the hosts file's.
 
+### From a release
+
+`btconsole-install.ps1` from a release installs the client on macOS and Windows as well. It checks the SHA-256 of what it fetches, as on Linux:
+- **macOS** (12 or later, Apple silicon or Intel): `bash btconsole-install.ps1`. It installs `/usr/local/bin/btconsole` and asks for your password only if that directory isn't writable; `-- --prefix ~/.local` avoids that. `-- --uninstall` removes it.
+- **Windows** (10 or 11, x64 or arm64): `pwsh btconsole-install.ps1` in PowerShell 7. It installs `btconsole.exe` for your user only, into `%LOCALAPPDATA%\Programs\btconsole`, and adds that folder to your PATH. No administrator rights are needed. Without PowerShell 7, run the installer it fetches directly: `powershell -ExecutionPolicy Bypass -File btconsole-VERSION-windows-install.ps1`, which also takes `-Uninstall`.
+
+The macOS and Windows binaries are also attached to the release as they are: `btconsole-VERSION-macos.tar.gz`, `btconsole-VERSION-windows-x64.exe` and `btconsole-VERSION-windows-arm64.exe`.
+
+### Building and using each client
+
 **Linux:** build it with `make`, or `make DBUS=0` for a client without the paired-device lookup. It runs as a normal user.
 - **No output before the connection closes:** the server refused you, usually because this device isn't paired with it. The server's log says why.
 - **Alternative:** `rfcomm connect hci0 <address> 22` with `screen /dev/rfcomm0` works too.
@@ -230,10 +260,19 @@ macOS asks once per terminal app for Bluetooth access. `BTCONSOLE_DEBUG=1` trace
 
 The header of [`macos/btconsole.swift`](macos/btconsole.swift) lists what macOS 26 needs for an RFCOMM open to work.
 
-**Others:** anything that speaks the Serial Port Profile should work: Android serial-terminal apps, or a Windows Bluetooth COM port. These are untested.
+**Windows:** `btconsole.exe` uses Winsock's Bluetooth sockets, so it needs no COM port. It runs in Windows Terminal or the console window, both of which handle the escape sequences a Linux console sends (Windows 10 1809 or later).
+
+```powershell
+btconsole nanopi       # the same names as elsewhere; the hosts file is %USERPROFILE%\.btconsole\hosts
+btconsole --list
+```
+
+To build it on any machine with zig: `tools/cross-build.sh win-x86_64 win-aarch64` writes `dist/btconsole-windows-*.exe`.
+
+**Others:** anything that speaks the Serial Port Profile should work, such as Android serial-terminal apps. These are untested.
 
 **Window size:** the server asks the client's terminal for its size when a session starts, and for resize reports after that, with escape sequences terminals already know (see [DESIGN.md](DESIGN.md#window-size)).
-- **The btconsole clients** (Linux and macOS) answer for the terminal, so the size is right from the login prompt and follows the window live, in any terminal app.
+- **The btconsole clients** (Linux, macOS and Windows) answer for the terminal, so the size is right from the login prompt and follows the window live, in any terminal app.
 - **Other clients** (`screen /dev/rfcomm0`, a serial app): most terminals still report their size at the start, and kitty, foot, ghostty and other terminals with "mode 2048" follow resizes too. Otherwise the session stays at 80×24: run `stty rows N cols M`, or `resize` from xterm.
 - **A client that isn't a terminal** (a script reading the console) sees the queries as escape codes in its input. `btconsole serve --no-winsize` turns them off.
 
@@ -284,6 +323,7 @@ btconsole serve --channel 23 --no-sdp -- /usr/bin/picocom -b 115200 /dev/ttyUSB0
 **Clients:**
 - Ubuntu 24.04 (BlueZ 5.72, Intel controller)
 - macOS 26.6
+- Windows 11, in Windows Terminal: login, `~.` (against the BPI-R4). Smart App Control blocks the unsigned .exe; the releases aren't code-signed yet.
 
 **Checks** on both servers, from both clients:
 - the login prompt

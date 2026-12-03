@@ -4,6 +4,7 @@
 //   btconsole NAME|ADDRESS [channel]          interactive; "~." at the start of a line quits
 //   btconsole --probe NAME|ADDRESS [channel]  send one CR, print what comes back for 8 s, exit
 //   btconsole --list                          ~/.btconsole/hosts and the Mac's paired devices
+//   btconsole --version
 //
 // The default channel is 22, as for "btconsole serve". The address is the server's Bluetooth address
 // (Linux: bluetoothctl show), with : or - separators. Pair the two first (System Settings > Bluetooth).
@@ -206,7 +207,14 @@ func pairedDevices() -> [IOBluetoothDevice] {
 // Address as Linux writes it: AA:BB:CC:DD:EE:FF
 func linuxAddress(_ s: String) -> String { s.replacingOccurrences(of: "-", with: ":").uppercased() }
 
+// CFBundleShortVersionString of the Info.plist linked into the binary; the Makefile fills it in.
+let btconsoleVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "unknown"
+
 var args = Array(CommandLine.arguments.dropFirst())
+if args.first == "--version" || args.first == "-V" {
+    print("btconsole \(btconsoleVersion) (macOS client)")
+    exit(0)
+}
 if args.first == "--list" || args.first == "-l" {
     print("\(hostsFile.path):")
     let hosts = readHosts()
@@ -291,19 +299,35 @@ func start(_ opened: IOBluetoothRFCOMMChannel) {
     winchSource?.setEventHandler { if console.mode2048, let r = sizeReport(48) { console.send(r) } }
     winchSource?.resume()
     Thread {
+        // "~." at the start of a line quits. Escape sequences don't count as typing (as esc_track in
+        // src/term.c): the terminal's answer to the server's size query arrives here as input, and
+        // so do arrow and function keys; and the "~" ending one (Delete: ESC [ 3 ~) isn't a tilde.
         var atLineStart = true, sawTilde = false
+        var esc = 0   // 0: none, 1: after ESC, 2: in CSI, 3: after ESC O
+        func inEscape(_ c: UInt8) -> Bool {
+            switch esc {
+            case 0: if c != 0x1b { return false }; esc = 1; return true
+            case 1: esc = c == UInt8(ascii: "[") ? 2 : c == UInt8(ascii: "O") ? 3 : c == 0x1b ? 1 : 0; return true
+            case 2:
+                if c < 0x20 || c > 0x7e { esc = c == 0x1b ? 1 : 0; return c == 0x1b }
+                if c >= 0x40 { esc = 0 }
+                return true
+            default: esc = 0; return true
+            }
+        }
         var b: UInt8 = 0
         while read(STDIN_FILENO, &b, 1) == 1 {
             if sawTilde {
                 sawTilde = false
+                atLineStart = false
                 if b == UInt8(ascii: ".") { DispatchQueue.main.async { opened.close(); restoreTerminal(); exit(0) }; return }
-                DispatchQueue.main.async { console.send([UInt8(ascii: "~")]) }
-            } else if atLineStart && b == UInt8(ascii: "~") {
+                if b != UInt8(ascii: "~") { DispatchQueue.main.async { console.send([UInt8(ascii: "~")]) } }
+            } else if atLineStart && b == UInt8(ascii: "~") && esc == 0 {
                 sawTilde = true
                 continue
             }
             let c = b
-            atLineStart = (c == 13 || c == 10)
+            if !inEscape(c) { atLineStart = (c == 13 || c == 10) }
             DispatchQueue.main.async { console.send([c]) }
         }
         DispatchQueue.main.async { opened.close(); restoreTerminal(); exit(0) }

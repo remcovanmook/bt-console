@@ -1139,6 +1139,7 @@ static int client(const char *who, int channel_arg, const char *adapter)
 	uint8_t obuf[sizeof(buf) + CSI_SCAN_SLACK];
 	struct csi_scan scan = { .hold = 1 };
 	struct cterm term = { 0 };
+	struct esc_track et = { 0 };
 	sigset_t winch;
 
 	if (channel_arg > 0)
@@ -1271,6 +1272,7 @@ static int client(const char *who, int channel_arg, const char *adapter)
 
 				if (tilde) {
 					tilde = 0;
+					at_line_start = 0;
 					if (c == '.') {
 						write_all(sk, out, o);
 						restore_tty();
@@ -1279,12 +1281,13 @@ static int client(const char *who, int channel_arg, const char *adapter)
 					}
 					if (c != '~')
 						out[o++] = '~';
-				} else if (at_line_start && c == '~') {
+				} else if (at_line_start && c == '~' && !et.state) {
 					tilde = 1;
 					continue;
 				}
 				out[o++] = c;
-				at_line_start = (c == '\r' || c == '\n');
+				if (!esc_track(&et, c))
+					at_line_start = (c == '\r' || c == '\n');
 			}
 			if (write_all(sk, out, o) < 0)
 				break;

@@ -1,0 +1,265 @@
+#!/bin/sh
+# btconsole self-installer: this script, with one release's files appended as a tar.gz.
+#
+#   sh btconsole-VERSION-linux-ARCH.sh [options]     (as root)
+#   sh btconsole-VERSION-macos.sh [--prefix DIR | --uninstall | --extract DIR]
+#                    macOS: the client, into /usr/local/bin (with sudo when that isn't writable)
+#
+#   --init NAME      systemd, procd, openrc, runit, sysvinit or none (default: the one running)
+#   --prefix DIR     where bin/btconsole goes (default /usr/local; /usr on OpenWrt)
+#   --no-start       install, but don't enable or start the console
+#   --sdp            also make bluetoothd publish SDP records (bluetoothd --compat; systemd
+#                    only), which macOS clients need
+#   --uninstall      stop the console and remove what this installed (not its settings)
+#   --extract DIR    only unpack the files into DIR
+#   --force          install even if the binary is for another architecture than /bin/sh's
+#
+# It needs nothing beyond a POSIX shell, tail, gzip and tar (busybox has them all). Built by
+# tools/release.sh, which fills in the three values below.
+set -eu
+
+VERSION=@VERSION@
+ARCH=@ARCH@
+PAYLOAD_OFFSET=@OFFSET@		# first byte of the tar.gz, counting from 1; fixed width
+
+say() { printf 'btconsole-install: %s\n' "$*" >&2; }
+die() { say "$@"; exit 1; }
+
+init= prefix= start=1 sdp=0 uninstall=0 extract= force=0
+while [ $# -gt 0 ]; do
+	case $1 in
+	--init) init=${2:?--init needs a name}; shift 2 ;;
+	--prefix) prefix=${2:?--prefix needs a directory}; shift 2 ;;
+	--no-start) start=0; shift ;;
+	--sdp) sdp=1; shift ;;
+	--uninstall) uninstall=1; shift ;;
+	--extract) extract=${2:?--extract needs a directory}; shift 2 ;;
+	--force) force=1; shift ;;
+	-h | --help) sed -n '2,/^# It needs/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	*) die "unknown option $1 (see --help)" ;;
+	esac
+done
+
+unpack() {	# into $1
+	mkdir -p "$1"
+	tail -c +"$(expr "$PAYLOAD_OFFSET" + 0)" "$0" | gzip -dc | tar -xf - -C "$1" ||
+		die "unpacking failed: is this file complete?"
+}
+
+if [ -n "$extract" ]; then
+	unpack "$extract"
+	say "btconsole $VERSION ($ARCH) unpacked into $extract"
+	exit 0
+fi
+
+# macOS: only the client, no service
+if [ "$(uname -s)" = Darwin ]; then
+	[ "$ARCH" = macos ] || die "this is the Linux $ARCH build: on a Mac, use btconsole-$VERSION-macos.sh"
+	bin=${prefix:-/usr/local}/bin/btconsole
+	dir=$(dirname "$bin")
+	as=
+	w=$dir	# the first existing directory up from it
+	while [ ! -d "$w" ]; do w=$(dirname "$w"); done
+	if [ "$(id -u)" != 0 ] && [ ! -w "$w" ]; then
+		as=sudo
+		say "$dir isn't writable: using sudo"
+	fi
+	if [ $uninstall = 1 ]; then
+		[ -e "$bin" ] || { say "$bin isn't there: nothing to remove"; exit 0; }
+		$as rm -f "$bin"
+		say "removed $bin (~/.btconsole is left in place)"
+		exit 0
+	fi
+	tmp=$(mktemp -d "${TMPDIR:-/tmp}/btconsole.XXXXXX") || die "cannot create a temp directory"
+	trap 'rm -rf "$tmp"' EXIT INT TERM
+	unpack "$tmp"
+	"$tmp/btconsole" --version >/dev/null 2>&1 || die "the client doesn't run on this Mac (macOS 12 or later is needed)"
+	$as mkdir -p "$dir"
+	$as cp "$tmp/btconsole" "$bin.new" && $as chmod 755 "$bin.new" && $as mv -f "$bin.new" "$bin" ||
+		die "cannot install $bin"
+	say "installed the btconsole $VERSION client as $bin"
+	say "next: pair the Mac with the server (System Settings > Bluetooth), then: btconsole NAME"
+	say "macOS asks once, per terminal app, to allow Bluetooth access"
+	exit 0
+fi
+[ "$ARCH" != macos ] || die "this is the macOS client: on Linux, use btconsole-$VERSION-linux-$(uname -m).sh"
+
+[ "$(id -u)" = 0 ] || die "run this as root (or use --extract DIR)"
+
+detect_init() {
+	if [ -f /etc/rc.common ]; then echo procd
+	elif [ -x /sbin/openrc-run ]; then echo openrc
+	elif [ -d /run/systemd/system ]; then echo systemd
+	elif [ -d /run/runit ] || [ -d /etc/runit ]; then echo runit
+	elif [ -d /etc/init.d ]; then echo sysvinit
+	else echo none
+	fi
+}
+[ -n "$init" ] || init=$(detect_init)
+case $init in systemd | procd | openrc | runit | sysvinit | none) ;; *) die "unknown init system $init" ;; esac
+if [ -z "$prefix" ]; then
+	if [ "$init" = procd ]; then prefix=/usr; else prefix=/usr/local; fi
+fi
+bin=$prefix/bin/btconsole
+SYSTEMD_DIR=/etc/systemd/system
+
+runit_svdir() {	# where enabled runit services are linked
+	for d in /var/service /run/runit/service /etc/service; do
+		[ -d "$d" ] && { echo "$d"; return; }
+	done
+	echo /var/service
+}
+runit_defs() {	# where runit service definitions live
+	if [ -d /etc/runit/sv ] && [ ! -d /etc/sv ]; then echo /etc/runit/sv; else echo /etc/sv; fi
+}
+
+# a "btconsole serve" process: then this is an upgrade, and it isn't restarted
+serving() {
+	for p in /proc/[0-9]*; do
+		case $(tr '\0' ' ' < "$p/cmdline" 2>/dev/null) in
+		*btconsole\ serve*) return 0 ;;
+		esac
+	done
+	return 1
+}
+
+stop_disable() {
+	case $init in
+	systemd)
+		systemctl disable --now btconsole btconsole-pairing 2>/dev/null || true ;;
+	procd)
+		[ -x /etc/init.d/btconsole ] && { /etc/init.d/btconsole stop; /etc/init.d/btconsole disable; } || true ;;
+	openrc)
+		for s in btconsole btconsole-pairing; do
+			[ -x /etc/init.d/$s ] && { rc-service $s stop; rc-update del $s default; } >/dev/null 2>&1 || true
+		done ;;
+	runit)
+		d=$(runit_svdir)
+		for s in btconsole btconsole-pairing; do
+			[ -L "$d/$s" ] && { sv down "$d/$s" 2>/dev/null; rm -f "$d/$s"; } || true
+		done ;;
+	sysvinit)
+		for s in btconsole btconsole-pairing; do
+			[ -x /etc/init.d/$s ] || continue
+			/etc/init.d/$s stop >/dev/null 2>&1 || true
+			if command -v update-rc.d >/dev/null; then update-rc.d -f $s remove >/dev/null 2>&1 || true
+			elif command -v chkconfig >/dev/null; then chkconfig --del $s >/dev/null 2>&1 || true
+			fi
+		done ;;
+	esac
+}
+
+if [ $uninstall = 1 ]; then
+	stop_disable
+	rm -f "$bin"
+	case $init in
+	systemd)
+		rm -f $SYSTEMD_DIR/btconsole.service $SYSTEMD_DIR/btconsole-pairing.service \
+			$SYSTEMD_DIR/bluetooth.service.d/btconsole-compat.conf
+		systemctl daemon-reload ;;
+	procd) rm -f /etc/init.d/btconsole ;;
+	openrc | sysvinit) rm -f /etc/init.d/btconsole /etc/init.d/btconsole-pairing ;;
+	runit)
+		d=$(runit_defs)
+		rm -f "$d/btconsole/run" "$d/btconsole/log/run" "$d/btconsole-pairing/run" "$d/btconsole-pairing/log/run" ;;
+	esac
+	say "removed btconsole; settings in /etc are left in place"
+	exit 0
+fi
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/btconsole.XXXXXX") || die "cannot create a temp directory"
+trap 'rm -rf "$tmp"' EXIT INT TERM
+unpack "$tmp"
+# The binary has to be for this machine. Running it isn't proof enough: with qemu's binfmt
+# handlers registered, another architecture's binary runs too, emulated. So compare its ELF
+# class, byte order and machine with /bin/sh's; then run it, for what the header doesn't tell
+# apart (an armv7 build on an armv6 CPU).
+elf() { od -An -tx1 -j4 -N2 "$1"; od -An -tx1 -j18 -N2 "$1"; }
+if [ $force = 0 ] && [ "$(elf "$tmp/btconsole")" != "$(elf /bin/sh)" ]; then
+	die "this is the $ARCH build, and this machine ($(uname -m)) is another: pick its file (or --force)"
+fi
+"$tmp/btconsole" --version >/dev/null 2>&1 ||
+	die "this is the $ARCH build, and it doesn't run here ($(uname -m)): pick the file for this machine"
+
+upgrade=0
+serving && upgrade=1
+
+put() {	# put SRC DST MODE: atomically, so a running binary can be replaced
+	mkdir -p "$(dirname "$2")"
+	cp "$1" "$2.new" && chmod "$3" "$2.new" && mv -f "$2.new" "$2"
+}
+put_path() {	# put_path SRC DST MODE: with the binary's path filled in
+	sed -e "s|@PREFIX@|$prefix|g" -e "s|/usr/local/bin/btconsole|$bin|g" \
+	    -e "s|PROG=/usr/bin/btconsole|PROG=$bin|" -e "s|^\([[:space:]]*\)/usr/bin/btconsole |\1$bin |" "$1" > "$tmp/.f"
+	put "$tmp/.f" "$2" "$3"
+}
+put_conf() {	# settings: only if not there yet
+	[ -e "$2" ] || put "$1" "$2" 644
+}
+
+put "$tmp/btconsole" "$bin" 755
+case $init in
+systemd)
+	put_path "$tmp/systemd/btconsole.service" $SYSTEMD_DIR/btconsole.service 644
+	put_path "$tmp/systemd/btconsole-pairing.service" $SYSTEMD_DIR/btconsole-pairing.service 644
+	put_conf "$tmp/default/btconsole" /etc/default/btconsole
+	[ $sdp = 1 ] && put "$tmp/systemd/bluetooth-compat.conf" $SYSTEMD_DIR/bluetooth.service.d/btconsole-compat.conf 644
+	systemctl daemon-reload ;;
+procd)
+	put_path "$tmp/openwrt/btconsole.init" /etc/init.d/btconsole 755
+	put_conf "$tmp/openwrt/btconsole.config" /etc/config/btconsole
+	put_path "$tmp/openwrt/btconsole.button" /usr/share/btconsole/btconsole.button 755 ;;
+openrc)
+	put_path "$tmp/openrc/btconsole" /etc/init.d/btconsole 755
+	put_path "$tmp/openrc/btconsole-pairing" /etc/init.d/btconsole-pairing 755
+	put_conf "$tmp/openrc/btconsole.confd" /etc/conf.d/btconsole ;;
+runit)
+	d=$(runit_defs)
+	for s in btconsole btconsole-pairing; do
+		put_path "$tmp/runit/$s/run" "$d/$s/run" 755
+		put "$tmp/runit/$s/log/run" "$d/$s/log/run" 755
+		put_conf "$tmp/runit/$s/conf" "$d/$s/conf"
+	done ;;
+sysvinit)
+	put_path "$tmp/sysvinit/btconsole" /etc/init.d/btconsole 755
+	put_path "$tmp/sysvinit/btconsole-pairing" /etc/init.d/btconsole-pairing 755
+	put_conf "$tmp/default/btconsole" /etc/default/btconsole ;;
+esac
+say "installed btconsole $VERSION ($ARCH) as $bin, for $init"
+
+# What btconsole needs from the system: bluetoothd (BlueZ), with D-Bus.
+found=
+for b in bluetoothd /usr/libexec/bluetooth/bluetoothd /usr/lib/bluetooth/bluetoothd /usr/sbin/bluetoothd; do
+	command -v "$b" >/dev/null 2>&1 && { found=1; break; }
+done
+if [ -z "$found" ]; then
+	say "bluetoothd (BlueZ) isn't installed; btconsole needs it:"
+	if [ -f /etc/openwrt_release ]; then say "  OpenWrt: install kmod-bluetooth bluez-daemon dbus"
+	elif command -v apt-get >/dev/null; then say "  apt-get install bluez"
+	elif command -v apk >/dev/null; then say "  apk add bluez dbus"
+	elif command -v dnf >/dev/null; then say "  dnf install bluez"
+	elif command -v xbps-install >/dev/null; then say "  xbps-install bluez dbus"
+	elif command -v pacman >/dev/null; then say "  pacman -S bluez"
+	fi
+fi
+
+if [ $upgrade = 1 ]; then
+	say "btconsole is already running: restart it to use the new version (that ends open console sessions)"
+	exit 0
+fi
+[ $start = 1 ] || { say "not started (--no-start)"; exit 0; }
+case $init in
+systemd) systemctl enable --now btconsole ;;
+procd) /etc/init.d/btconsole enable; /etc/init.d/btconsole start ;;
+openrc) rc-update add btconsole default; rc-service btconsole start ;;
+runit) ln -sf "$(runit_defs)/btconsole" "$(runit_svdir)/" ;;
+sysvinit)
+	if command -v update-rc.d >/dev/null; then update-rc.d btconsole defaults
+	elif command -v chkconfig >/dev/null; then chkconfig --add btconsole
+	fi
+	/etc/init.d/btconsole start ;;
+none) say "no init system found: start it with $bin serve" ;;
+esac
+say "next: pair a device (btconsole pairing --now opens pairing mode for 2 minutes)"
+exit 0
+# The tar.gz follows this line.

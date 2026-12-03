@@ -41,4 +41,17 @@ size_t csi_flush(struct csi_scan *st, uint8_t *out);
 
 int csi_has_param(const struct csi *c, int value);
 
+/*
+ * The clients' "~." escape works at the start of a line. Escape sequences in what is typed don't
+ * count as typing: the terminal's own answers (the cursor position report to the server's size
+ * query arrives as input), arrow and function keys. And the "~" ending one (Delete: ESC [ 3 ~)
+ * isn't a tilde typed.
+ */
+struct esc_track {
+	int state;	/* 0: none, 1: after ESC, 2: in CSI, 3: after ESC O */
+};
+
+/* 1 if c is part of an escape sequence. */
+int esc_track(struct esc_track *t, uint8_t c);
+
 #endif

@@ -1,0 +1,93 @@
+# nfpm config for the .deb, .rpm and Alpine .apk packages. tools/release.sh runs it once per
+# architecture and format, with:
+#   ARCH       Go-style architecture (amd64, 386, arm64, arm7, arm6, riscv64, ppc64le)
+#   VERSION    e.g. 0.1.0, or 0.0.0+git88de489 for an untagged build
+# It runs in a staging directory: btconsole, the service files with /usr/bin paths, scripts/.
+name: btconsole
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+section: admin
+priority: optional
+maintainer: bt-console <noreply@users.noreply.github.com>
+description: |-
+  Login console over Bluetooth RFCOMM.
+  A server that gives paired devices a login prompt over Bluetooth, for headless boxes
+  without a serial console, and the client for it. Statically linked.
+homepage: https://github.com/remcovanmook/bt-console
+license: GPL-2.0-or-later
+
+depends:
+  - bluez
+overrides:
+  apk:
+    depends:
+      - bluez
+      - dbus
+
+contents:
+  - src: btconsole
+    dst: /usr/bin/btconsole
+    file_info: { mode: 0755 }
+
+  # systemd (deb, rpm)
+  - src: systemd/btconsole.service
+    dst: /usr/lib/systemd/system/btconsole.service
+    packager: deb
+  - src: systemd/btconsole-pairing.service
+    dst: /usr/lib/systemd/system/btconsole-pairing.service
+    packager: deb
+  - src: systemd/btconsole.service
+    dst: /usr/lib/systemd/system/btconsole.service
+    packager: rpm
+  - src: systemd/btconsole-pairing.service
+    dst: /usr/lib/systemd/system/btconsole-pairing.service
+    packager: rpm
+  - src: default/btconsole
+    dst: /etc/default/btconsole
+    type: config|noreplace
+    packager: deb
+  - src: default/btconsole
+    dst: /etc/default/btconsole
+    type: config|noreplace
+    packager: rpm
+  # bluetoothd --compat, for the SDP record macOS clients need: opt-in, see the README
+  - src: systemd/bluetooth-compat.conf
+    dst: /usr/share/btconsole/bluetooth-compat.conf
+    packager: deb
+  - src: systemd/bluetooth-compat.conf
+    dst: /usr/share/btconsole/bluetooth-compat.conf
+    packager: rpm
+
+  # sysvinit (deb: Devuan, Debian without systemd; systemd ignores these next to the units)
+  - src: sysvinit/btconsole
+    dst: /etc/init.d/btconsole
+    type: config
+    file_info: { mode: 0755 }
+    packager: deb
+  - src: sysvinit/btconsole-pairing
+    dst: /etc/init.d/btconsole-pairing
+    type: config
+    file_info: { mode: 0755 }
+    packager: deb
+
+  # OpenRC (apk)
+  - src: openrc/btconsole
+    dst: /etc/init.d/btconsole
+    file_info: { mode: 0755 }
+    packager: apk
+  - src: openrc/btconsole-pairing
+    dst: /etc/init.d/btconsole-pairing
+    file_info: { mode: 0755 }
+    packager: apk
+  - src: openrc/btconsole.confd
+    dst: /etc/conf.d/btconsole
+    type: config|noreplace
+    packager: apk
+
+  - src: doc/
+    dst: /usr/share/doc/btconsole/
+
+scripts:
+  postinstall: scripts/postinstall.sh
+  preremove: scripts/preremove.sh

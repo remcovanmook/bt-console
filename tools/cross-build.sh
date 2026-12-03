@@ -5,6 +5,9 @@
 #   tools/cross-build.sh [NAME ...]      default: all of them
 #   ZIG="python3 -m ziglang" tools/cross-build.sh aarch64
 #
+# Also the Windows client (windows/btconsole.c), as dist/btconsole-windows-ARCH.exe: the names
+# win-x86_64 and win-aarch64.
+#
 #   ZIG     the zig command (default: zig); "pip install ziglang" provides "python3 -m ziglang"
 #   DBUS    basu (default): every feature, with basu (sd-bus without systemd) linked in statically,
 #           built here from BASU_SRC (fetched at BASU_TAG if missing). Needs meson, ninja and gperf.
@@ -121,6 +124,22 @@ echo "$TARGETS" | while read -r name target meson flags; do
 	fi
 done
 make -s clean
+
+# The Windows client: one C file, Winsock and the Universal C Runtime (Windows 10 and later)
+for name in win-x86_64 win-aarch64; do
+	case "$want" in *" all "* | *" $name "*) ;; *) continue ;; esac
+	target=${name#win-}-windows-gnu
+	out=dist/btconsole-windows-${name#win-}.exe
+	# shellcheck disable=SC2086
+	if $ZIG cc -target "$target" -Os -s -Wall -Wextra ${WERROR:+-Werror} -DVERSION="\"$VERSION\"" \
+		-o "$out" windows/btconsole.c src/term.c -lws2_32; then
+		rm -f "${out%.exe}.pdb"
+		printf '%-11s %6s bytes  %s\n' "$name" "$(wc -c < "$out")" "$target"
+	else
+		echo "$name: FAILED ($target)" >&2
+		echo "$name" >> build/failed
+	fi
+done
 if [ -s build/failed ]; then
 	exit 1
 fi

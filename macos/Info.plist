@@ -6,6 +6,8 @@
 	<string>local.btconsole</string>
 	<key>CFBundleName</key>
 	<string>btconsole</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>btconsole opens an RFCOMM channel to a Bluetooth serial console.</string>
 </dict>
