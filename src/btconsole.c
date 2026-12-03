@@ -38,12 +38,14 @@
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <termios.h>
 #include <unistd.h>
 
 #include <sys/un.h>
 
 #include "bt.h"
+#include "term.h"
 
 #include "enrol.h"
 #ifdef HAVE_SDBUS
@@ -297,10 +299,93 @@ static void exec_command(char **command, const char *pty_path)
 	_exit(127);
 }
 
+/* ---- terminal size (see term.h) ---- */
+
+static int winsize_enabled = 1;
+
+#define WINSIZE_QUERY	"\033[18t" "\0337\033[999;999H\033[6n\0338" "\033[?2048h"
+#define PROBE_MS	3000	/* how long a reply to the start-up query counts as one */
+#define FLUSH_MS	30	/* an unfinished escape sequence from the client waits this long */
+
+struct sess {
+	int master;
+	const char *peer;
+	int probing, got_report, app_2048, reenable;
+	unsigned short rows, cols;
+};
+
+static long now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000L + ts.tv_nsec / 1000000;
+}
+
+static void set_size(struct sess *s, int rows, int cols, int ypx, int xpx, const char *how)
+{
+	struct winsize ws = { .ws_row = rows, .ws_col = cols, .ws_xpixel = xpx, .ws_ypixel = ypx };
+
+	if (rows < 2 || cols < 2 || rows > 9999 || cols > 9999)
+		return;
+	if (rows == s->rows && cols == s->cols)
+		return;
+	if (!s->rows)
+		logmsg("%s: terminal %dx%d (%s)", s->peer, cols, rows, how);
+	s->rows = rows;
+	s->cols = cols;
+	ioctl(s->master, TIOCSWINSZ, &ws);	/* the kernel sends SIGWINCH to the foreground */
+}
+
+/* Sequences from the client: size reports are taken out (unless a program asked for them). */
+static int input_csi(void *ud, const struct csi *c)
+{
+	struct sess *s = ud;
+
+	if (c->priv || c->inter)
+		return 0;
+	if (c->final == 't' && c->nparam >= 3 && c->param[0] == 8) {		/* reply to CSI 18 t */
+		set_size(s, c->param[1], c->param[2], 0, 0, "size report");
+		if (s->probing && !s->got_report) {
+			s->got_report = 1;
+			return 1;
+		}
+		return 0;	/* a program in the session asked */
+	}
+	if (c->final == 't' && c->nparam >= 3 && c->param[0] == 48) {		/* mode 2048 */
+		set_size(s, c->param[1], c->param[2], c->nparam > 3 ? c->param[3] : 0,
+			 c->nparam > 4 ? c->param[4] : 0, "resize report");
+		return !s->app_2048;
+	}
+	if (c->final == 'R' && c->nparam == 2 && s->probing) {			/* our cursor query */
+		if (!s->got_report)
+			set_size(s, c->param[0], c->param[1], 0, 0, "cursor position");
+		s->probing = 0;
+		return 1;
+	}
+	return 0;
+}
+
+/* Sequences from the session: notice a program switching mode 2048 itself. */
+static int output_csi(void *ud, const struct csi *c)
+{
+	struct sess *s = ud;
+
+	if (c->priv == '?' && (c->final == 'h' || c->final == 'l') && csi_has_param(c, 2048)) {
+		s->app_2048 = c->final == 'h';
+		s->reenable = c->final == 'l';	/* we still want the reports */
+	}
+	return 0;
+}
+
 static void session(int sk, const char *peer, char **command)
 {
 	struct winsize ws = { .ws_row = 24, .ws_col = 80 };
+	struct csi_scan in_scan = { .hold = 1 }, out_scan = { .hold = 0 };
+	struct sess st = { .peer = peer };
 	char buf[4096], pts[64];
+	uint8_t fbuf[sizeof(buf) + CSI_SCAN_SLACK];
+	long probe_end = 0;
 	int master, hold, sfd;
 	sigset_t sigs;
 	pid_t pid;
@@ -318,6 +403,12 @@ static void session(int sk, const char *peer, char **command)
 		_exit(1);
 	}
 	ioctl(master, TIOCSWINSZ, &ws);
+	st.master = master;
+	/* Ask the terminal its size, and for resize reports; the replies come in with the input. */
+	if (winsize_enabled && write_all(sk, WINSIZE_QUERY, sizeof(WINSIZE_QUERY) - 1) == 0) {
+		st.probing = 1;
+		probe_end = now_ms() + PROBE_MS;
+	}
 
 	/*
 	 * Keep the pty slave open ourselves. Without it the master reports a hangup (and reads fail
@@ -351,11 +442,26 @@ static void session(int sk, const char *peer, char **command)
 			{ .fd = sfd, .events = POLLIN },
 		};
 		ssize_t n;
+		long now = now_ms();
+		int timeout = -1, r;
 
-		if (poll(p, 3, -1) < 0) {
+		if (st.probing && now >= probe_end)
+			st.probing = 0;	/* no (complete) reply: a client that isn't a terminal */
+		if (st.probing)
+			timeout = (int)(probe_end - now);
+		if (in_scan.len && (timeout < 0 || timeout > FLUSH_MS))
+			timeout = FLUSH_MS;
+		r = poll(p, 3, timeout);
+		if (r < 0) {
 			if (errno == EINTR)
 				continue;
 			break;
+		}
+		if (r == 0) {
+			n = csi_flush(&in_scan, fbuf);	/* e.g. the Escape key on its own */
+			if (n && write_all(master, fbuf, n) < 0)
+				break;
+			continue;
 		}
 
 		if (p[2].revents) {
@@ -371,6 +477,8 @@ static void session(int sk, const char *peer, char **command)
 				fcntl(master, F_SETFL, O_NONBLOCK);
 				while ((n = read(master, buf, sizeof(buf))) > 0)
 					write_all(sk, buf, n);
+				if (winsize_enabled)
+					write_all(sk, "\033[?2048l", 8);
 				if (WIFSIGNALED(status))
 					logmsg("%s: session ended (signal %d)", peer, WTERMSIG(status));
 				else
@@ -386,16 +494,26 @@ static void session(int sk, const char *peer, char **command)
 				logmsg("%s: disconnected", peer);
 				break;
 			}
-			if (write_all(master, buf, n) < 0)
+			if (winsize_enabled)
+				n = csi_feed(&in_scan, (uint8_t *)buf, n, fbuf, input_csi, &st);
+			else
+				memcpy(fbuf, buf, n);
+			if (n && write_all(master, fbuf, n) < 0)
 				break;
 		}
 
 		if (p[1].revents & POLLIN) {
 			n = read(master, buf, sizeof(buf));
 			if (n > 0) {
+				if (winsize_enabled)
+					csi_feed(&out_scan, (uint8_t *)buf, n, fbuf, output_csi, &st);
 				if (write_all(sk, buf, n) < 0) {
 					logmsg("%s: write: %s", peer, strerror(errno));
 					break;
+				}
+				if (st.reenable) {
+					st.reenable = 0;
+					write_all(sk, "\033[?2048h", 8);
 				}
 				continue;
 			}
@@ -414,6 +532,8 @@ static void session(int sk, const char *peer, char **command)
 	}
 
 	/* Link gone or told to stop: hang up the session. */
+	if (winsize_enabled)
+		write_all(sk, "\033[?2048l", 8);	/* fails harmlessly if the link is gone */
 	kill(-pid, SIGHUP);
 	kill(pid, SIGHUP);
 	_exit(0);
@@ -473,6 +593,8 @@ static void usage(FILE *f)
 		"                        /var/lib/bluetooth)\n"
 		"      --no-connectable  don't manage the adapter's connectable setting\n"
 		"      --no-sdp          don't publish a Serial Port SDP record\n"
+		"      --no-winsize      don't ask the client's terminal for its size (for clients\n"
+		"                        that aren't terminals)\n"
 		"  command               run for each session on a pty (its stdin, stdout and\n"
 		"                        controlling tty); {pty} becomes the pty name, e.g. pts/3\n"
 		"                        (default: /sbin/agetty --noissue {pty} 115200 xterm-256color)\n",
@@ -489,6 +611,7 @@ static int serve(int argc, char **argv)
 		{ "storage", required_argument, NULL, 's' },
 		{ "no-connectable", no_argument, NULL, 'C' },
 		{ "no-sdp", no_argument, NULL, 'S' },
+		{ "no-winsize", no_argument, NULL, 'W' },
 		{ "help", no_argument, NULL, 'h' },
 		{ NULL, 0, NULL, 0 }
 	};
@@ -524,6 +647,9 @@ static int serve(int argc, char **argv)
 			break;
 		case 'S':
 			sdp = 0;
+			break;
+		case 'W':
+			winsize_enabled = 0;
 			break;
 		case 'h':
 			usage(stdout);
@@ -838,6 +964,48 @@ static int resolve(const char *who, char address[18], int *channel)
 	return -1;
 }
 
+/* ---- client side of the terminal size (see term.h) ---- */
+
+struct cterm {
+	int sk;
+	int mode_2048;
+};
+
+/* Our terminal's size, as a CSI 8 (reply to CSI 18 t) or CSI 48 (mode 2048) report. */
+static void send_size(int sk, int report)
+{
+	struct winsize ws;
+	char msg[64];
+	int n;
+
+	if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) < 0 || !ws.ws_row || !ws.ws_col)
+		return;
+	if (report == 48)
+		n = snprintf(msg, sizeof(msg), "\033[48;%u;%u;%u;%ut", ws.ws_row, ws.ws_col, ws.ws_ypixel,
+			     ws.ws_xpixel);
+	else
+		n = snprintf(msg, sizeof(msg), "\033[8;%u;%ut", ws.ws_row, ws.ws_col);
+	write_all(sk, msg, n);
+}
+
+/* Sequences from the server: we answer the size query and do mode 2048 ourselves. */
+static int client_csi(void *ud, const struct csi *c)
+{
+	struct cterm *t = ud;
+
+	if (!c->priv && !c->inter && c->final == 't' && c->nparam == 1 && c->param[0] == 18) {
+		send_size(t->sk, 8);
+		return 1;
+	}
+	if (c->priv == '?' && (c->final == 'h' || c->final == 'l') && csi_has_param(c, 2048)) {
+		t->mode_2048 = c->final == 'h';
+		if (t->mode_2048)
+			send_size(t->sk, 48);
+		return c->nparam == 1;	/* combined with other modes: let the terminal have those */
+	}
+	return 0;
+}
+
 /* An encrypted RFCOMM connection from SRC (all zeroes: the kernel picks the adapter). fd, or -errno. */
 static int rc_connect(const bdaddr_t *src, const struct sockaddr_rc *addr)
 {
@@ -907,8 +1075,12 @@ static int adapter_address(const char *adapter, char out[18])
 static int client(const char *who, int channel_arg, const char *adapter)
 {
 	struct sockaddr_rc addr;
-	int sk = -1, at_line_start = 1, tilde = 0, received = 0, channel = DEFAULT_CHANNEL, i, n = 0;
+	int sk = -1, at_line_start = 1, tilde = 0, received = 0, channel = DEFAULT_CHANNEL, i, n = 0, wfd;
 	char buf[4096], address[18], from[4][18];
+	uint8_t obuf[sizeof(buf) + CSI_SCAN_SLACK];
+	struct csi_scan scan = { .hold = 1 };
+	struct cterm term = { 0 };
+	sigset_t winch;
 
 	if (channel_arg > 0)
 		channel = channel_arg;
@@ -981,17 +1153,37 @@ static int client(const char *who, int channel_arg, const char *adapter)
 	signal(SIGPIPE, SIG_IGN);
 	write_all(sk, "\r", 1);
 
+	/* Window size changes, for mode 2048. */
+	sigemptyset(&winch);
+	sigaddset(&winch, SIGWINCH);
+	sigprocmask(SIG_BLOCK, &winch, NULL);
+	wfd = signalfd(-1, &winch, SFD_CLOEXEC);
+	term.sk = sk;
+
 	for (;;) {
-		struct pollfd p[2] = {
+		struct pollfd p[3] = {
 			{ .fd = STDIN_FILENO, .events = POLLIN },
 			{ .fd = sk, .events = POLLIN },
+			{ .fd = wfd, .events = POLLIN },
 		};
 		ssize_t n;
+		int r = poll(p, wfd >= 0 ? 3 : 2, scan.len ? FLUSH_MS : -1);
 
-		if (poll(p, 2, -1) < 0) {
+		if (r < 0) {
 			if (errno == EINTR)
 				continue;
 			break;
+		}
+		if (r == 0) {	/* an unfinished escape sequence: it wasn't one of ours */
+			n = csi_flush(&scan, obuf);
+			write_all(STDOUT_FILENO, obuf, n);
+			continue;
+		}
+		if (wfd >= 0 && p[2].revents) {
+			struct signalfd_siginfo si;
+
+			if (read(wfd, &si, sizeof(si)) == sizeof(si) && term.mode_2048)
+				send_size(sk, 48);
 		}
 		if (p[1].revents) {
 			n = read(sk, buf, sizeof(buf));
@@ -1004,7 +1196,8 @@ static int client(const char *who, int channel_arg, const char *adapter)
 				return received ? 0 : 1;
 			}
 			received = 1;
-			write_all(STDOUT_FILENO, buf, n);
+			n = csi_feed(&scan, (uint8_t *)buf, n, obuf, client_csi, &term);
+			write_all(STDOUT_FILENO, obuf, n);
 		}
 		if (p[0].revents) {
 			char out[2 * sizeof(buf)];

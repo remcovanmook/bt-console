@@ -213,7 +213,10 @@ The header of [`macos/btconsole.swift`](macos/btconsole.swift) lists what macOS 
 
 **Others:** anything that speaks the Serial Port Profile should work: Android serial-terminal apps, or a Windows Bluetooth COM port. These are untested.
 
-**Window size:** sessions start at 80×24. Run `stty rows N cols M`, or `resize` from xterm, after logging in.
+**Window size:** the server asks the client's terminal for its size when a session starts, and for resize reports after that, with escape sequences terminals already know (see [DESIGN.md](DESIGN.md#window-size)).
+- **The btconsole clients** (Linux and macOS) answer for the terminal, so the size is right from the login prompt and follows the window live, in any terminal app.
+- **Other clients** (`screen /dev/rfcomm0`, a serial app): most terminals still report their size at the start, and kitty, foot, ghostty and other terminals with "mode 2048" follow resizes too. Otherwise the session stays at 80×24: run `stty rows N cols M`, or `resize` from xterm.
+- **A client that isn't a terminal** (a script reading the console) sees the queries as escape codes in its input. `btconsole serve --no-winsize` turns them off.
 
 ## Security
 

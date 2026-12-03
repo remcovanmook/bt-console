@@ -64,10 +64,24 @@ A headless box has no display or keyboard, so it can't do passkey or numeric-com
 
 **Requirements:** no `CONFIG_BT_RFCOMM_TTY`, no `/dev/rfcommN`, and no BlueZ deprecated tools at runtime. `sdptool` isn't needed, and neither is libbluetooth: btconsole sends bluetoothd a fixed, pre-encoded record over its local SDP socket, and gets the socket definitions from `src/bt.h`.
 
+## Window size
+
+RFCOMM is a plain byte stream, and its out-of-band signals (modem status, port settings) carry no window size and can't be set from a Linux RFCOMM socket. SSH and telnet have their own messages for it; a serial line has none. So the size goes in-band, with escape sequences terminals already use, rather than a protocol of our own:
+
+| Server sends | Answer | Used for |
+|---|---|---|
+| `CSI 18 t` | `CSI 8 ; rows ; cols t` | the size at session start (xterm, iTerm2, VTE, kitty, …) |
+| `ESC 7`, `CSI 999;999 H`, `CSI 6 n`, `ESC 8` | `CSI row ; col R` | the same, for terminals that only report the cursor (as xterm's `resize` does) |
+| `CSI ? 2048 h` | `CSI 48 ; rows ; cols ; ypx ; xpx t` on every resize | live resizing ("in-band resize notifications", kitty, foot, ghostty, contour) |
+
+- **Server:** sends the three at session start, right after the pty is made. In the input it recognises the replies and sets the pty size with `TIOCSWINSZ`; the kernel sends `SIGWINCH` to the foreground program. Replies to its own query are taken out of the input, as are mode 2048 reports unless a program in the session turned mode 2048 on itself (it watches the session's output for that, and turns it back on if a program turns it off). A `CSI 8 … t` reply to a program's own query is passed through, and applied. The cursor reply is only taken during the first 3 s, since `CSI 1 ; 2 R` is also Shift+F3 in xterm. When the session ends it sends `CSI ? 2048 l`.
+- **Clients:** the btconsole clients answer `CSI 18 t` themselves from their own `TIOCGWINSZ`, and on `CSI ? 2048 h` send a report straight away and on every `SIGWINCH`. They take both out of the output, so the terminal neither answers twice nor gets left in mode 2048 after a dropped link. The cursor query goes through to the terminal, which answers it.
+- **Escape key:** an unfinished sequence is held back at most 30 ms (on the server for the input, in the clients for the output), so a lone `ESC` isn't delayed noticeably.
+- **Compatibility:** an older client passes the queries to its terminal, which answers or ignores them. An older server never sends them, so a newer client never sends size reports to it.
+
 ## Possible later work
 
 - **No `--compat`:** register the SDP record through `bluetoothd`'s D-Bus `ProfileManager1` instead. `bluetoothd` would then also own the RFCOMM listener and hand over connected sockets.
-- **Window size:** pass the client's window size, which needs an in-band escape. RFCOMM has no such signal.
 - **Respawn:** optionally restart the getty after logout instead of disconnecting.
 
 ## Names instead of addresses

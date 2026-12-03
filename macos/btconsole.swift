@@ -16,16 +16,93 @@
 //  3. a strong reference to the channel until it opens.
 // Bluetooth access (TCC) needs NSBluetoothAlwaysUsageDescription, so Info.plist is linked into the binary.
 // macOS asks once per terminal app that runs it. Build: make (see Makefile). BTCONSOLE_DEBUG=1 traces.
+//
+// Terminal size (as in src/term.h): the server asks with CSI 18 t and turns on CSI ? 2048 h. We answer the
+// first and send the resize reports ourselves, so the size reaches the server whatever the terminal supports.
 import Foundation
 import IOBluetooth
 
 setvbuf(stdout, nil, _IONBF, 0)
+
+// CSI sequences (ESC [ params final) in the server's output, kept back until complete so ours can be removed.
+struct CSI { var priv: UInt8 = 0; var inter = false; var params: [Int] = []; var final: UInt8 = 0 }
+
+final class CSIScanner {
+    var buf: [UInt8] = []
+    let onSequence: (CSI) -> Bool   // true: swallow it
+
+    init(_ f: @escaping (CSI) -> Bool) { onSequence = f }
+
+    func feed(_ input: [UInt8]) -> [UInt8] {
+        var out: [UInt8] = []
+        out.reserveCapacity(input.count + buf.count)
+        var i = 0
+        while i < input.count {
+            let b = input[i]
+            if buf.isEmpty {
+                if b == 0x1b { buf.append(b) } else { out.append(b) }
+            } else if buf.count == 1 {
+                guard b == UInt8(ascii: "[") else { out += buf; buf = []; continue }   // this byte again
+                buf.append(b)
+            } else if b >= 0x20 && b <= 0x3f {
+                if buf.count == 40 { out += buf; buf = []; out.append(b) } else { buf.append(b) }
+            } else if b >= 0x40 && b <= 0x7e {
+                if !onSequence(parse(final: b)) { out += buf; out.append(b) }
+                buf = []
+            } else {
+                out += buf; buf = []; continue   // not a sequence after all; this byte again
+            }
+            i += 1
+        }
+        return out
+    }
+
+    func flush() -> [UInt8] { defer { buf = [] }; return buf }
+
+    private func parse(final: UInt8) -> CSI {
+        var c = CSI(), i = 2, cur = -1
+        c.final = final
+        if i < buf.count && buf[i] >= 0x3c && buf[i] <= 0x3f { c.priv = buf[i]; i += 1 }
+        while i < buf.count {
+            let x = buf[i]
+            if x >= 0x30 && x <= 0x39 { cur = min(max(cur, 0) * 10 + Int(x - 0x30), 99999) }
+            else if x == 0x3b || x == 0x3a { c.params.append(max(cur, 0)); cur = -1 }
+            else if x >= 0x20 && x <= 0x2f { c.inter = true }
+            i += 1
+        }
+        if cur >= 0 { c.params.append(cur) }
+        return c
+    }
+}
+
+// Our terminal's size as a CSI 8 (reply to CSI 18 t) or CSI 48 (mode 2048) report.
+func sizeReport(_ kind: Int) -> [UInt8]? {
+    var ws = winsize()
+    guard ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0, ws.ws_row > 0, ws.ws_col > 0 else { return nil }
+    let s = kind == 48 ? "\u{1b}[48;\(ws.ws_row);\(ws.ws_col);\(ws.ws_ypixel);\(ws.ws_xpixel)t"
+                       : "\u{1b}[8;\(ws.ws_row);\(ws.ws_col)t"
+    return Array(s.utf8)
+}
 
 final class Console: NSObject, IOBluetoothRFCOMMChannelDelegate {
     var channel: IOBluetoothRFCOMMChannel?
     let probe: Bool
     var received = Data()
     var gotData = false
+    var mode2048 = false
+    var flushGeneration = 0
+    lazy var scanner = CSIScanner { [unowned self] c in
+        if c.priv == 0 && !c.inter && c.final == UInt8(ascii: "t") && c.params == [18] {
+            if let r = sizeReport(8) { DispatchQueue.main.async { self.send(r) } }
+            return true
+        }
+        if c.priv == UInt8(ascii: "?") && (c.final == UInt8(ascii: "h") || c.final == UInt8(ascii: "l")) && c.params.contains(2048) {
+            self.mode2048 = c.final == UInt8(ascii: "h")
+            if self.mode2048, let r = sizeReport(48) { DispatchQueue.main.async { self.send(r) } }
+            return c.params.count == 1   // combined with other modes: let the terminal have those
+        }
+        return false
+    }
 
     init(probe: Bool) { self.probe = probe }
     var onOpen: ((IOReturn, IOBluetoothRFCOMMChannel?) -> Void)?
@@ -41,7 +118,16 @@ final class Console: NSObject, IOBluetoothRFCOMMChannelDelegate {
     func rfcommChannelData(_ rfcommChannel: IOBluetoothRFCOMMChannel!, data dataPointer: UnsafeMutableRawPointer!, length dataLength: Int) {
         let d = Data(bytes: dataPointer, count: dataLength)
         gotData = true
-        if probe { received.append(d) } else { FileHandle.standardOutput.write(d) }
+        if probe { received.append(d); return }
+        let out = scanner.feed([UInt8](d))
+        if !out.isEmpty { FileHandle.standardOutput.write(Data(out)) }
+        if !scanner.buf.isEmpty {   // unfinished: if nothing follows soon, it wasn't one of ours (e.g. a lone ESC)
+            flushGeneration += 1
+            let gen = flushGeneration
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
+                if gen == self.flushGeneration { let b = self.scanner.flush(); if !b.isEmpty { FileHandle.standardOutput.write(Data(b)) } }
+            }
+        }
     }
 
     func rfcommChannelClosed(_ rfcommChannel: IOBluetoothRFCOMMChannel!) {
@@ -67,6 +153,7 @@ final class Console: NSObject, IOBluetoothRFCOMMChannelDelegate {
     }
 }
 
+var winchSource: DispatchSourceSignal?   // window size changes, for mode 2048
 var savedTermios = termios()
 var termiosSaved = false
 func restoreTerminal() { if termiosSaved { tcsetattr(STDIN_FILENO, TCSANOW, &savedTermios) } }
@@ -199,6 +286,10 @@ func start(_ opened: IOBluetoothRFCOMMChannel) {
         tcsetattr(STDIN_FILENO, TCSANOW, &raw)
     }
     console.send([13])
+    signal(SIGWINCH, SIG_IGN)
+    winchSource = DispatchSource.makeSignalSource(signal: SIGWINCH, queue: .main)
+    winchSource?.setEventHandler { if console.mode2048, let r = sizeReport(48) { console.send(r) } }
+    winchSource?.resume()
     Thread {
         var atLineStart = true, sawTilde = false
         var b: UInt8 = 0
