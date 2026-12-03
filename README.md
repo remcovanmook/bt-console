@@ -74,6 +74,8 @@ See `btconsole --help` and `btconsole pairing --help`.
 
 **Building elsewhere:** the binary links only libc and `libsystemd.so.0` (only libc with `DBUS=0`), so a build from one board runs on another with the same distribution and architecture.
 
+**Static binaries:** `tools/cross-build.sh` builds btconsole without D-Bus (`DBUS=0`: server and client, no pairing mode, `devices` or name lookup) as static musl binaries of about 90–140 KB, for x86_64, i386, aarch64, armv7, armv6 (Raspberry Pi 1/Zero), riscv64, mips, mipsel and ppc64le. They need nothing at runtime but the kernel's Bluetooth support and bluetoothd. It cross-compiles with zig (`pip install ziglang`, then `ZIG="python3 -m ziglang" tools/cross-build.sh`); the binaries land in `dist/`.
+
 **Check it:** `journalctl -u btconsole` should show:
 
 ```

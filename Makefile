@@ -4,15 +4,16 @@ SYSCONFDIR ?= /etc
 UNITDIR   ?= $(SYSCONFDIR)/systemd/system
 VERSION   ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo 0.1)
 CFLAGS    ?= -O2 -g
-CFLAGS    += -Wall -Wextra -Wno-unused-parameter -DVERSION='"$(VERSION)"'
+# "override": these stay when CFLAGS is given on the command line (make CFLAGS=-Os).
+override CFLAGS += -Wall -Wextra -Wno-unused-parameter -DVERSION='"$(VERSION)"'
 # D-Bus features (pairing mode, btconsole devices, connecting by a paired device's name) use
 # sd-bus (libsystemd-dev / systemd-devel). DBUS=0 builds without them.
 DBUS      ?= 1
 SRCS      := src/btconsole.c src/enrol.c src/sha512crypt.c src/term.c
 ifeq ($(DBUS),1)
 SRCS      += src/pairing.c src/devices.c
-CFLAGS    += -DHAVE_SDBUS $(shell pkg-config --cflags libsystemd 2>/dev/null)
-LDLIBS    += $(shell pkg-config --libs libsystemd 2>/dev/null || echo -lsystemd)
+override CFLAGS += -DHAVE_SDBUS $(shell pkg-config --cflags libsystemd 2>/dev/null)
+override LDLIBS += $(shell pkg-config --libs libsystemd 2>/dev/null || echo -lsystemd)
 endif
 
 all: btconsole

@@ -1,3 +1,4 @@
 /btconsole
 /macos/btconsole
 *.tmp
+dist/
