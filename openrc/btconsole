@@ -1,0 +1,17 @@
+#!/sbin/openrc-run
+# btconsole on OpenRC (Alpine, Gentoo, Artix, ...): /etc/init.d/btconsole, settings in
+# /etc/conf.d/btconsole.
+#   rc-update add btconsole default; rc-service btconsole start
+
+description="Bluetooth serial console (btconsole)"
+command="${BTCONSOLE:-/usr/local/bin/btconsole}"
+command_args="serve ${BTCONSOLE_OPTS}"
+supervisor=supervise-daemon
+respawn_delay=5
+output_logger="logger -t btconsole"
+error_logger="logger -t btconsole"
+
+depend() {
+	need bluetooth
+	after dbus
+}

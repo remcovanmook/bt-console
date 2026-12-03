@@ -149,6 +149,8 @@ static int sock_write(int sk, const char *s)
 }
 
 /* A line from the client, echoing '*'. -1 on disconnect or timeout. */
+static int seen_input;	/* this process is one session */
+
 static int read_line(int sk, char *buf, size_t len)
 {
 	size_t n = 0;
@@ -163,6 +165,8 @@ static int read_line(int sk, char *buf, size_t len)
 			return -1;
 		if (read(sk, &c, 1) != 1)
 			return -1;
+		if (!seen_input++ && c == '\r')
+			continue;	/* the client's wake-up CR on connecting (see session()) */
 		if (c == '\r' || c == '\n') {
 			buf[n] = 0;
 			sock_write(sk, "\r\n");

@@ -11,16 +11,19 @@ permissions:
   contents: read
 
 jobs:
-  # Static musl binaries without D-Bus (DBUS=0): the server and the client, nothing but the kernel
-  # needed at runtime. One runner cross-compiles them all with zig.
+  # Static musl binaries with every feature: basu (sd-bus without systemd) is built per target and
+  # linked in. Nothing but the kernel and bluetoothd needed at runtime. One runner cross-compiles
+  # them all with zig.
   static:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0    # for git describe
-      - name: zig
-        run: python3 -m venv /tmp/zig && /tmp/zig/bin/pip install -q ziglang==0.13.0
+      - name: zig, meson, ninja
+        run: |
+          sudo apt-get update && sudo apt-get install -y meson ninja-build
+          python3 -m venv /tmp/zig && /tmp/zig/bin/pip install -q ziglang==0.13.0
       - name: build (tools/cross-build.sh has the target list)
         run: ZIG="/tmp/zig/bin/python -m ziglang" WERROR=1 tools/cross-build.sh
       - name: smoke test (x86_64, i386)
@@ -38,6 +41,14 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libsystemd-dev pkg-config
       - run: make CFLAGS="-O2 -Werror"
       - run: make clean && make DBUS=0 CFLAGS="-O2 -Werror"
+      - name: DBUS=basu against a system basu
+        run: |
+          sudo apt-get install -y meson ninja-build
+          git -c advice.detachedHead=false clone -q --depth 1 --branch v0.2.1 https://git.sr.ht/~emersion/basu /tmp/basu
+          meson setup /tmp/basu/build /tmp/basu -Dlibcap=disabled -Daudit=disabled --prefix /tmp/basu/inst --libdir lib
+          ninja -C /tmp/basu/build install
+          make clean && PKG_CONFIG_PATH=/tmp/basu/inst/lib/pkgconfig make DBUS=basu CFLAGS="-O2 -Werror" LDFLAGS=-Wl,-rpath,/tmp/basu/inst/lib
+          ./btconsole --version
 
   macos:
     runs-on: macos-15

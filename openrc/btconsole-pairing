@@ -1,0 +1,21 @@
+#!/sbin/openrc-run
+# Pairing mode on a button held down: /etc/init.d/btconsole-pairing, with BTCONSOLE_PAIRING_OPTS
+# in /etc/conf.d/btconsole-pairing, e.g.
+#   BTCONSOLE_PAIRING_OPTS="--button /dev/input/by-path/platform-gpio-keys-event:KEY_RESTART"
+# Find the button with: btconsole pairing --list-buttons
+
+description="Bluetooth pairing mode on a button press (btconsole)"
+command="${BTCONSOLE:-/usr/local/bin/btconsole}"
+command_args="pairing ${BTCONSOLE_PAIRING_OPTS}"
+supervisor=supervise-daemon
+respawn_delay=10
+output_logger="logger -t btconsole"
+error_logger="logger -t btconsole"
+
+depend() {
+	need bluetooth dbus
+}
+
+start_pre() {
+	[ -n "$BTCONSOLE_PAIRING_OPTS" ] || { eerror "set BTCONSOLE_PAIRING_OPTS in /etc/conf.d/btconsole-pairing"; return 1; }
+}

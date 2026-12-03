@@ -1,0 +1,13 @@
+#!/bin/sh
+# Pairing mode on an OpenWrt button: hold it for 3 to 10 seconds and release.
+# Buttons handled by gpio-button-hotplug run /etc/rc.button/<name> with ACTION (pressed or
+# released) and SEEN (seconds held). Install as /etc/rc.button/BUTTON for a button that has no
+# other use, or add the "released" case to an existing script, e.g. /etc/rc.button/wps (whose
+# own action is a press shorter than 3 s). The names: logread -f while pressing it.
+
+[ "$ACTION" = released ] || exit 0
+if [ "$SEEN" -ge 3 ] && [ "$SEEN" -lt 10 ]; then
+	logger -t btconsole "button $BUTTON held ${SEEN}s: pairing mode"
+	/usr/bin/btconsole pairing --now 2>&1 | logger -t btconsole &
+fi
+exit 0

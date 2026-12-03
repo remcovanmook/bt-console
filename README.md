@@ -43,9 +43,9 @@ It also:
 - **BlueZ** (`bluetoothd`) at runtime. No BlueZ library: btconsole talks to the kernel's Bluetooth sockets directly.
 - **To build:**
   - a C compiler, nothing else for the core
-  - for `btconsole pairing`: libsystemd (`libsystemd-dev`, `systemd-devel`). It's also used by `btconsole devices` and for connecting by a paired device's name. `make DBUS=0` builds without it.
-- **systemd** for the units; `btconsole serve` itself doesn't need it.
-- **`agetty`** (util-linux) for the default session command.
+  - for `btconsole pairing`: sd-bus, from libsystemd (`libsystemd-dev`, `systemd-devel`) or, on systems without systemd (OpenWrt, Alpine, Void, Gentoo with OpenRC), from [basu](https://git.sr.ht/~emersion/basu) with `make DBUS=basu`. It's also used by `btconsole devices` and for connecting by a paired device's name. `make DBUS=0` builds without it.
+- **An init system** to run it: systemd, OpenWrt's procd or OpenRC; `make install` picks the one it finds. `btconsole serve` itself needs none of them.
+- **A getty or login** for the default session command, the first one installed of: `agetty` (util-linux; Debian, Ubuntu, Raspberry Pi OS, Armbian, Fedora), OpenWrt's `/usr/libexec/login.sh`, busybox `getty` (Alpine), `/bin/login`. On OpenWrt, login.sh does what the serial console does: a root shell without a password unless `uci set system.@system[0].ttylogin=1` (with a root password set). Any other command can be given after `--`.
 
 ## Server setup
 
@@ -74,7 +74,20 @@ See `btconsole --help` and `btconsole pairing --help`.
 
 **Building elsewhere:** the binary links only libc and `libsystemd.so.0` (only libc with `DBUS=0`), so a build from one board runs on another with the same distribution and architecture.
 
-**Static binaries:** `tools/cross-build.sh` builds btconsole without D-Bus (`DBUS=0`: server and client, no pairing mode, `devices` or name lookup) as static musl binaries of about 90–140 KB, for x86_64, i386, aarch64, armv7, armv6 (Raspberry Pi 1/Zero), riscv64, mips, mipsel and ppc64le. They need nothing at runtime but the kernel's Bluetooth support and bluetoothd. It cross-compiles with zig (`pip install ziglang`, then `ZIG="python3 -m ziglang" tools/cross-build.sh`); the binaries land in `dist/`.
+**Static binaries:** `tools/cross-build.sh` builds static musl binaries with every feature for x86_64, i386, aarch64, armv7, armv6 (Raspberry Pi 1/Zero), riscv64, mips, mipsel and ppc64le, 290–440 KB each. They need nothing at runtime but the kernel's Bluetooth support and bluetoothd (with its D-Bus system bus), so one binary per architecture runs on Debian, Ubuntu, Raspberry Pi OS, Armbian, Alpine and OpenWrt alike, whatever their libc or init. It cross-compiles with zig (`pip install ziglang`, then `ZIG="python3 -m ziglang" tools/cross-build.sh`) and builds [basu](https://git.sr.ht/~emersion/basu) (sd-bus without systemd, LGPL-2.1, fetched at v0.2.1; needs meson and ninja) for each target to link in; `DBUS=0` leaves it out (no pairing mode, `devices` or name lookup, about 90–140 KB). The binaries land in `dist/`.
+
+**OpenWrt** (procd), with a static binary from `dist/` copied to `/usr/bin/btconsole`, or `make install` (it installs to `/usr/bin` there):
+
+```bash
+opkg update && opkg install kmod-bluetooth bluez-daemon dbus
+cp openwrt/btconsole.init /etc/init.d/btconsole
+cp openwrt/btconsole.config /etc/config/btconsole    # options: uci set btconsole.main.opts='--adapter hci0'
+/etc/init.d/btconsole enable && /etc/init.d/btconsole start
+```
+
+Sessions run OpenWrt's `/usr/libexec/login.sh`, as the serial console does: a root shell, unless `uci set system.@system[0].ttylogin=1` (with a root password set). Router buttons are usually handled by `gpio-button-hotplug` rather than being input devices: `openwrt/btconsole.button` opens pairing mode from `/etc/rc.button/` on a 3–10 s hold.
+
+**Alpine and other OpenRC systems:** `make install` (or `make install-openrc`) installs `/etc/init.d/btconsole`, `btconsole-pairing` and `/etc/conf.d/btconsole`; then `rc-update add btconsole default && rc-service btconsole start`. Needs the `bluez` package (its `bluetooth` service) and `dbus`. Sessions run busybox `getty`.
 
 **Check it:** `journalctl -u btconsole` should show:
 

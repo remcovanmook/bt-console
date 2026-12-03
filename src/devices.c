@@ -20,7 +20,7 @@
 #include <strings.h>
 #include <unistd.h>
 
-#include <systemd/sd-bus.h>
+#include "sdbus.h"
 
 #include "devices.h"
 #include "enrol.h"

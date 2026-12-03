@@ -59,9 +59,29 @@
 #define DEFAULT_CHANNEL 22
 #define DEFAULT_MAX_SESSIONS 4
 
-static const char *default_command[] = {
-	"/sbin/agetty", "--noissue", "{pty}", "115200", "xterm-256color", NULL
+/*
+ * The default session command: the first of these that's installed, so the same binary does the
+ * usual thing on Debian-likes (util-linux agetty), OpenWrt (login.sh: a login or a root shell, as
+ * system.@system[0].ttylogin says for its serial console), Alpine and other busybox systems.
+ */
+static const char *const default_commands[][6] = {
+	{ "/sbin/agetty", "--noissue", "{pty}", "115200", "xterm-256color", NULL },
+	{ "/usr/sbin/agetty", "--noissue", "{pty}", "115200", "xterm-256color", NULL },
+	{ "/usr/bin/agetty", "--noissue", "{pty}", "115200", "xterm-256color", NULL },
+	{ "/usr/libexec/login.sh", NULL },
+	{ "/sbin/getty", "-i", "115200", "{pty}", "xterm-256color", NULL },
+	{ "/bin/login", NULL },
 };
+
+static char **default_command(void)
+{
+	size_t i;
+
+	for (i = 0; i < sizeof(default_commands) / sizeof(default_commands[0]); i++)
+		if (access(default_commands[i][0], X_OK) == 0)
+			return (char **)default_commands[i];
+	return NULL;
+}
 
 static void logmsg(const char *fmt, ...)
 {
@@ -281,6 +301,8 @@ static void exec_command(char **command, const char *pty_path)
 	sigprocmask(SIG_SETMASK, &none, NULL);
 	signal(SIGPIPE, SIG_DFL);
 	setsid();
+	/* for commands that don't set it themselves, as a getty does (login.sh, a shell) */
+	setenv("TERM", "xterm-256color", 0);
 	/*
 	 * Give the command the pty as its controlling terminal and stdio, so any command works
 	 * (a shell, picocom on a UART, ...). A getty given {pty} opens it again itself.
@@ -386,14 +408,17 @@ static void session(int sk, const char *peer, char **command)
 	char buf[4096], pts[64];
 	uint8_t fbuf[sizeof(buf) + CSI_SCAN_SLACK];
 	long probe_end = 0;
-	int master, hold, sfd;
+	int master, hold, sfd, first_input = 1;
 	sigset_t sigs;
 	pid_t pid;
 
 	/* With an enrolment passkey set, a paired device enters it once before its first login. */
-	if (enrol_required() && !enrol_check(peer) && enrol_session(sk, peer) < 0) {
-		shutdown(sk, SHUT_RDWR);
-		_exit(0);
+	if (enrol_required() && !enrol_check(peer)) {
+		if (enrol_session(sk, peer) < 0) {
+			shutdown(sk, SHUT_RDWR);
+			_exit(0);
+		}
+		first_input = 0;	/* the passkey prompt had the client's first byte */
 	}
 
 	master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
@@ -498,6 +523,17 @@ static void session(int sk, const char *peer, char **command)
 				n = csi_feed(&in_scan, (uint8_t *)buf, n, fbuf, input_csi, &st);
 			else
 				memcpy(fbuf, buf, n);
+			/*
+			 * The clients send a CR on connecting, to wake a getty that's already waiting
+			 * (rfcomm watch, a serial getty). The command here has only just started: a
+			 * getty flushes it, but login(1) would take it as an empty user name, and a
+			 * shell would print a second prompt.
+			 */
+			if (n && first_input) {
+				first_input = 0;
+				if (fbuf[0] == '\r')
+					memmove(fbuf, fbuf + 1, --n);
+			}
 			if (n && write_all(master, fbuf, n) < 0)
 				break;
 		}
@@ -597,7 +633,9 @@ static void usage(FILE *f)
 		"                        that aren't terminals)\n"
 		"  command               run for each session on a pty (its stdin, stdout and\n"
 		"                        controlling tty); {pty} becomes the pty name, e.g. pts/3\n"
-		"                        (default: /sbin/agetty --noissue {pty} 115200 xterm-256color)\n",
+		"                        (default: agetty --noissue {pty} 115200 xterm-256color;\n"
+		"                        without agetty: /usr/libexec/login.sh (OpenWrt), busybox\n"
+		"                        getty, or /bin/login)\n",
 		DEFAULT_CHANNEL, DEFAULT_MAX_SESSIONS);
 }
 
@@ -618,7 +656,7 @@ static int serve(int argc, char **argv)
 	int channel = DEFAULT_CHANNEL, max_sessions = DEFAULT_MAX_SESSIONS, sessions = 0;
 	int insecure = 0, connectable = 1, sdp = 1, opt, sk, mfd = -1, sfd;
 	uint16_t index = 0;
-	char **command = (char **)default_command;
+	char **command = NULL;
 	const char *storage = "/var/lib/bluetooth";
 	struct sockaddr_rc addr;
 	struct bt_security sec;
@@ -661,6 +699,10 @@ static int serve(int argc, char **argv)
 	}
 	if (optind < argc)
 		command = argv + optind;
+	else if (!(command = default_command())) {
+		logmsg("no agetty, getty or login found: give the session command after --");
+		return 1;
+	}
 	if (channel < 1 || channel > 30 || max_sessions < 1) {
 		usage(stderr);
 		return 2;
@@ -707,8 +749,8 @@ static int serve(int argc, char **argv)
 	if (sdp)
 		sdp_fd = sdp_publish(channel);
 
-	logmsg("btconsole " VERSION ": listening on RFCOMM channel %d%s", channel,
-	       insecure ? " (insecure)" : "");
+	logmsg("btconsole " VERSION ": listening on RFCOMM channel %d%s, sessions run %s", channel,
+	       insecure ? " (insecure)" : "", command[0]);
 
 	for (;;) {
 		struct pollfd p[3] = {

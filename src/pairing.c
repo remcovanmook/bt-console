@@ -26,30 +26,49 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/epoll.h>
+#include <poll.h>
 #include <sys/ioctl.h>
+#include <sys/signalfd.h>
+#include <time.h>
 #include <unistd.h>
 
-#include <systemd/sd-bus.h>
-#include <systemd/sd-event.h>
+#include "sdbus.h"
 
 #define AGENT_PATH "/org/btconsole/agent"
 
+/*
+ * One poll() loop for the bus, the button and the signals, with the two timers as deadlines:
+ * no sd-event, so this builds against basu as well as libsystemd.
+ */
 struct pairing {
-	sd_event *ev;
 	sd_bus *bus;
+	int quit, exit_code;
 	char adapter[64];		/* /org/bluez/hciN */
 	unsigned window;		/* seconds */
 	unsigned hold_ms;
 	int once;
 	int open;
 	char *bluez_owner;		/* unique bus name of bluetoothd */
-	sd_event_source *window_timer, *hold_timer;
+	uint64_t window_end, hold_end;	/* CLOCK_MONOTONIC µs; 0: not running */
 	int button_fd, key;		/* key -1: any key on the device */
 	char led[PATH_MAX];		/* /sys/class/leds/NAME, or "" */
 	char led_trigger[64];
 	char led_brightness[16];
 };
+
+static uint64_t now_us(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
+static void quit(struct pairing *p, int code)
+{
+	p->quit = 1;
+	p->exit_code = code;
+}
 
 static void plog(const char *fmt, ...)
 {
@@ -245,43 +264,39 @@ static void close_window(struct pairing *p, const char *why)
 	set_prop(p, "Discoverable", "b", 0);
 	set_prop(p, "Pairable", "b", 0);
 	bluez_call(p, "/org/bluez", "org.bluez.AgentManager1", "UnregisterAgent", "o", AGENT_PATH);
-	p->window_timer = sd_event_source_disable_unref(p->window_timer);
+	p->window_end = 0;
 	led_restore(p);
 	plog("closed (%s)", why);
 	if (p->once)
-		sd_event_exit(p->ev, 0);
-}
-
-static int on_window_end(sd_event_source *s, uint64_t usec, void *ud)
-{
-	close_window(ud, "timeout");
-	return 0;
+		quit(p, 0);
 }
 
 static void open_window(struct pairing *p)
 {
-	sd_bus_creds *c = NULL;
+	sd_bus_message *reply = NULL;
 	const char *owner;
 
 	if (p->open)
 		return;
 	free(p->bluez_owner);
 	p->bluez_owner = NULL;
-	if (sd_bus_get_name_creds(p->bus, "org.bluez", SD_BUS_CREDS_UNIQUE_NAME, &c) >= 0 &&
-	    sd_bus_creds_get_unique_name(c, &owner) >= 0)
+	/* bluetoothd's unique bus name: agent calls from anyone else are refused */
+	if (sd_bus_call_method(p->bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+			       "GetNameOwner", NULL, &reply, "s", "org.bluez") >= 0 &&
+	    sd_bus_message_read(reply, "s", &owner) >= 0)
 		p->bluez_owner = strdup(owner);
-	sd_bus_creds_unref(c);
+	sd_bus_message_unref(reply);
 	if (!p->bluez_owner) {
 		plog("bluetoothd isn't running");
 		if (p->once)
-			sd_event_exit(p->ev, 1);
+			quit(p, 1);
 		return;
 	}
 
 	if (bluez_call(p, "/org/bluez", "org.bluez.AgentManager1", "RegisterAgent", "os",
 		       AGENT_PATH, "NoInputNoOutput") < 0) {
 		if (p->once)
-			sd_event_exit(p->ev, 1);
+			quit(p, 1);
 		return;
 	}
 	bluez_call(p, "/org/bluez", "org.bluez.AgentManager1", "RequestDefaultAgent", "o", AGENT_PATH);
@@ -291,11 +306,10 @@ static void open_window(struct pairing *p)
 	if (set_prop(p, "Pairable", "b", 1) < 0 || set_prop(p, "Discoverable", "b", 1) < 0) {
 		close_window(p, "adapter refused");
 		if (p->once)
-			sd_event_exit(p->ev, 1);
+			quit(p, 1);
 		return;
 	}
-	sd_event_add_time_relative(p->ev, &p->window_timer, CLOCK_MONOTONIC,
-				   (uint64_t)p->window * 1000000, 0, on_window_end, p);
+	p->window_end = now_us() + (uint64_t)p->window * 1000000;
 	led_blink(p);
 	plog("open for %us: pair from the other device now", p->window);
 }
@@ -340,40 +354,89 @@ static int on_props_changed(sd_bus_message *m, void *ud, sd_bus_error *err)
 
 /* ---- the button ---- */
 
-static int on_hold(sd_event_source *s, uint64_t usec, void *ud)
+static void on_button(struct pairing *p, int fd)
 {
-	struct pairing *p = ud;
-
-	p->hold_timer = sd_event_source_disable_unref(p->hold_timer);
-	plog("button held for %u ms", p->hold_ms);
-	open_window(p);
-	return 0;
-}
-
-static int on_button(sd_event_source *s, int fd, uint32_t revents, void *ud)
-{
-	struct pairing *p = ud;
 	struct input_event ie[16];
 	ssize_t n;
 	size_t i;
 
 	n = read(fd, ie, sizeof(ie));
 	if (n < 0 && errno == EAGAIN)
-		return 0;
+		return;
 	if (n <= 0) {
 		plog("button device: %s", n < 0 ? strerror(errno) : "gone");
-		return sd_event_exit(p->ev, 1);
+		quit(p, 1);
+		return;
 	}
 	for (i = 0; i < n / sizeof(ie[0]); i++) {
 		if (ie[i].type != EV_KEY || (p->key >= 0 && ie[i].code != p->key))
 			continue;
-		if (ie[i].value == 1 && !p->hold_timer)
-			sd_event_add_time_relative(p->ev, &p->hold_timer, CLOCK_MONOTONIC,
-						   (uint64_t)p->hold_ms * 1000, 0, on_hold, p);
+		if (ie[i].value == 1 && !p->hold_end)
+			p->hold_end = now_us() + (uint64_t)p->hold_ms * 1000;
 		else if (ie[i].value == 0)
-			p->hold_timer = sd_event_source_disable_unref(p->hold_timer);
+			p->hold_end = 0;
 	}
-	return 0;
+}
+
+static void run(struct pairing *p, int sfd)
+{
+	while (!p->quit) {
+		struct pollfd fds[3] = {
+			{ .fd = sd_bus_get_fd(p->bus) },
+			{ .fd = sfd, .events = POLLIN },
+			{ .fd = p->button_fd, .events = POLLIN },
+		};
+		uint64_t now, until = UINT64_MAX, t;
+		int r, timeout;
+
+		/* Handle everything the bus has queued first; poll only when it's idle. */
+		r = sd_bus_process(p->bus, NULL);
+		if (r < 0) {
+			plog("system bus: %s", strerror(-r));
+			quit(p, 1);
+			break;
+		}
+		if (r > 0)
+			continue;
+
+		now = now_us();
+		if (p->window_end && now >= p->window_end)
+			close_window(p, "timeout");
+		if (p->hold_end && now >= p->hold_end) {
+			p->hold_end = 0;
+			plog("button held for %u ms", p->hold_ms);
+			open_window(p);
+		}
+		if (p->quit)
+			break;
+
+		if (p->window_end)
+			until = p->window_end;
+		if (p->hold_end && p->hold_end < until)
+			until = p->hold_end;
+		if (sd_bus_get_timeout(p->bus, &t) >= 0 && t < until)
+			until = t;	/* absolute, CLOCK_MONOTONIC */
+		if (until == UINT64_MAX)
+			timeout = -1;
+		else if (until <= now)
+			timeout = 0;
+		else
+			timeout = (until - now) / 1000 >= INT_MAX ? INT_MAX : (int)((until - now + 999) / 1000);
+		r = sd_bus_get_events(p->bus);
+		fds[0].events = r > 0 ? r : POLLIN;
+		if (poll(fds, p->button_fd >= 0 ? 3 : 2, timeout) < 0 && errno != EINTR) {
+			plog("poll: %s", strerror(errno));
+			quit(p, 1);
+		}
+		if (fds[1].revents) {
+			struct signalfd_siginfo si;
+
+			if (read(sfd, &si, sizeof(si)) == sizeof(si))
+				quit(p, 0);
+		}
+		if (p->button_fd >= 0 && fds[2].revents)
+			on_button(p, p->button_fd);
+	}
 }
 
 static const struct {
@@ -515,7 +578,7 @@ int pairing_main(int argc, char **argv)
 	struct pairing p = { .window = 120, .hold_ms = 3000, .button_fd = -1, .key = -1 };
 	const char *adapter = "hci0";
 	char *button = NULL, *colon = NULL, keydesc[32] = "";
-	int grab = 1, opt, r;
+	int grab = 1, opt, r, sfd;
 	sigset_t sigs;
 
 	while ((opt = getopt_long(argc, argv, "b:w:l:i:h", opts, NULL)) != -1) {
@@ -582,22 +645,17 @@ int pairing_main(int argc, char **argv)
 	sigaddset(&sigs, SIGTERM);
 	sigaddset(&sigs, SIGINT);
 	sigprocmask(SIG_BLOCK, &sigs, NULL);
+	sfd = signalfd(-1, &sigs, SFD_CLOEXEC);
 
-	r = sd_event_default(&p.ev);
-	if (r >= 0)
-		r = sd_bus_open_system(&p.bus);
+	r = sd_bus_open_system(&p.bus);
 	if (r < 0) {
 		plog("system bus: %s", strerror(-r));
 		return 1;
 	}
-	sd_bus_attach_event(p.bus, p.ev, 0);
-	sd_event_add_signal(p.ev, NULL, SIGTERM, NULL, NULL);
-	sd_event_add_signal(p.ev, NULL, SIGINT, NULL, NULL);
 	sd_bus_add_object_vtable(p.bus, NULL, AGENT_PATH, "org.bluez.Agent1", agent_vtable, &p);
 	sd_bus_match_signal(p.bus, NULL, "org.bluez", NULL, "org.freedesktop.DBus.Properties",
 			    "PropertiesChanged", on_props_changed, &p);
 	if (p.button_fd >= 0) {
-		sd_event_add_io(p.ev, NULL, p.button_fd, EPOLLIN, on_button, &p);
 		if (p.key >= 0)
 			snprintf(keydesc, sizeof(keydesc), " key %s",
 				 key_name(p.key) ? key_name(p.key) : colon + 1);
@@ -606,9 +664,8 @@ int pairing_main(int argc, char **argv)
 	if (p.once)
 		open_window(&p);
 
-	r = sd_event_loop(p.ev);
+	run(&p, sfd);
 	close_window(&p, "stopping");
 	sd_bus_flush_close_unref(p.bus);
-	sd_event_unref(p.ev);
-	return r < 0 ? 1 : r;
+	return p.exit_code;
 }

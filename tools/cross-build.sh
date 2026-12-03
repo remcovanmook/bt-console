@@ -1,49 +1,126 @@
 #!/bin/sh
-# Static musl builds of btconsole (DBUS=0: server and client, nothing but the kernel needed at
-# runtime) for many architectures, cross-compiled with zig. Binaries land in dist/.
+# Static musl builds of btconsole for many architectures, cross-compiled with zig. Binaries land
+# in dist/. They need nothing at runtime but the kernel's Bluetooth support and bluetoothd.
 #
-#   tools/cross-build.sh [NAME ...]     default: all of them
+#   tools/cross-build.sh [NAME ...]      default: all of them
 #   ZIG="python3 -m ziglang" tools/cross-build.sh aarch64
 #
-# ZIG is the zig command (default: zig). "pip install ziglang" provides one as "python3 -m ziglang".
+#   ZIG     the zig command (default: zig); "pip install ziglang" provides "python3 -m ziglang"
+#   DBUS    basu (default): every feature, with basu (sd-bus without systemd) linked in statically,
+#           built here from BASU_SRC (fetched at BASU_TAG if missing). Needs meson and ninja.
+#           0: no D-Bus features (no pairing mode, btconsole devices or name lookup), half the size.
 set -eu
 
 ZIG=${ZIG:-zig}
+DBUS=${DBUS:-basu}
 VERSION=${VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo 0.1)}
+BASU_URL=${BASU_URL:-https://git.sr.ht/~emersion/basu}
+BASU_TAG=${BASU_TAG:-v0.2.1}
 
-# name  zig target  extra flags
+# name     zig target              meson cpu_family/endian   extra flags
 TARGETS='
-x86_64   x86_64-linux-musl
-i386     x86-linux-musl
-aarch64  aarch64-linux-musl
-armv7    arm-linux-musleabihf   -mcpu=generic+v7a
-armv6    arm-linux-musleabihf   -mcpu=arm1176jzf_s
-riscv64  riscv64-linux-musl
-mips     mips-linux-musl        -mcpu=mips32r2 -msoft-float
-mipsel   mipsel-linux-musl      -mcpu=mips32r2 -msoft-float
-ppc64le  powerpc64le-linux-musl
+x86_64   x86_64-linux-musl        x86_64/little
+i386     x86-linux-musl           x86/little
+aarch64  aarch64-linux-musl       aarch64/little
+armv7    arm-linux-musleabihf     arm/little       -mcpu=generic+v7a
+armv6    arm-linux-musleabihf     arm/little       -mcpu=arm1176jzf_s
+riscv64  riscv64-linux-musl       riscv64/little
+mips     mips-linux-musl          mips/big         -mcpu=mips32r2 -msoft-float
+mipsel   mipsel-linux-musl        mips/little      -mcpu=mips32r2 -msoft-float
+ppc64le  powerpc64le-linux-musl   ppc64/little
 '
 
 cd "$(dirname "$0")/.."
-mkdir -p dist
+TOP=$(pwd)
+BASU_SRC=${BASU_SRC:-$TOP/build/basu-src}
+mkdir -p dist build
+
+# "a b c" -> ['a', 'b', 'c'] for a meson cross file
+meson_list() {
+	printf '['
+	sep=
+	for w in "$@"; do
+		printf "%s'%s'" "$sep" "$w"
+		sep=', '
+	done
+	printf ']'
+}
+
+# build/NAME/cc: "zig cc" for one target, with two fixes for meson (1.3) and zig (0.13):
+#  - meson's linker check: answered as LLD, which zig links with ("zig ld" isn't recognised);
+#  - preprocessor-only runs (-E, e.g. meson's compiler probe): zig hands those to clang without
+#    translating its target and -mcpu names, which clang then rejects. They run for the same
+#    architecture without -mcpu (and x86 as x86_64 -m32): preprocessing doesn't depend on the CPU
+#    model. Compiling and linking always use the exact target and flags.
+make_cc() {
+	name=$1 target=$2
+	shift 2
+	case $target in
+	x86-*) probe="x86_64-${target#x86-} -m32" ;;
+	*) probe=$target ;;
+	esac
+	cat > "build/$name/cc" <<-EOF
+	#!/bin/sh
+	for a; do
+		case "\$a" in
+		-Wl,--version) echo "LLD 18.1.6 (compatible with GNU linkers)"; exit 0 ;;
+		-E) exec $ZIG cc -target $probe "\$@" ;;
+		esac
+	done
+	exec $ZIG cc -target $target $* "\$@"
+	EOF
+	chmod +x "build/$name/cc"
+}
+
+# Static libbasu for one target, into build/NAME/prefix.
+build_basu() {
+	name=$1 family=${2%/*} endian=${2#*/}
+	prefix=$TOP/build/$name/prefix
+	[ -f "$prefix/lib/libbasu.a" ] && return 0
+	if [ ! -d "$BASU_SRC" ]; then
+		git -c advice.detachedHead=false clone -q --depth 1 --branch "$BASU_TAG" "$BASU_URL" "$BASU_SRC"
+	fi
+	# shellcheck disable=SC2086
+	cat > "build/$name/cross.ini" <<-EOF
+	[binaries]
+	c = '$TOP/build/$name/cc'
+	ar = $(meson_list $ZIG ar)
+	[host_machine]
+	system = 'linux'
+	cpu_family = '$family'
+	cpu = '$family'
+	endian = '$endian'
+	EOF
+	rm -rf "build/$name/basu"
+	meson setup "build/$name/basu" "$BASU_SRC" --cross-file "build/$name/cross.ini" \
+		--prefix "$prefix" --libdir lib -Ddefault_library=static -Dbuildtype=minsize \
+		-Dlibcap=disabled -Daudit=disabled > "build/$name/basu.log" 2>&1 &&
+	ninja -C "build/$name/basu" install >> "build/$name/basu.log" 2>&1 ||
+		{ echo "$name: basu build failed; see build/$name/basu.log" >&2; return 1; }
+}
+
 want=" ${*:-all} "
-failed=
-echo "$TARGETS" | while read -r name target flags; do
+rm -f build/failed
+echo "$TARGETS" | while read -r name target meson flags; do
 	[ -n "$name" ] || continue
 	case "$want" in *" all "* | *" $name "*) ;; *) continue ;; esac
+	mkdir -p "build/$name"
 	out=dist/btconsole-linux-$name
-	make -s clean
-	if make -s DBUS=0 VERSION="$VERSION" CC="$ZIG cc -target $target $flags" \
+	# shellcheck disable=SC2086
+	make_cc "$name" "$target" $flags
+	if { [ "$DBUS" != basu ] || build_basu "$name" "$meson"; } &&
+	   make -s clean &&
+	   PKG_CONFIG_LIBDIR=$TOP/build/$name/prefix/lib/pkgconfig \
+	   make -s DBUS="$DBUS" VERSION="$VERSION" CC="$TOP/build/$name/cc" \
 		CFLAGS="-Os ${WERROR:+-Werror}" LDFLAGS="-static -s" >/dev/null; then
 		mv btconsole "$out"
 		printf '%-9s %8s bytes  %s\n' "$name" "$(wc -c < "$out")" "$target $flags"
 	else
 		echo "$name: FAILED ($target $flags)" >&2
-		echo "$name" >> dist/.failed
+		echo "$name" >> build/failed
 	fi
 done
 make -s clean
-if [ -s dist/.failed ]; then
-	rm -f dist/.failed
+if [ -s build/failed ]; then
 	exit 1
 fi

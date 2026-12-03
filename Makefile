@@ -6,8 +6,10 @@ VERSION   ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo 0.
 CFLAGS    ?= -O2 -g
 # "override": these stay when CFLAGS is given on the command line (make CFLAGS=-Os).
 override CFLAGS += -Wall -Wextra -Wno-unused-parameter -DVERSION='"$(VERSION)"'
-# D-Bus features (pairing mode, btconsole devices, connecting by a paired device's name) use
-# sd-bus (libsystemd-dev / systemd-devel). DBUS=0 builds without them.
+# D-Bus features (pairing mode, btconsole devices, connecting by a paired device's name) use sd-bus:
+#   DBUS=1     from libsystemd (libsystemd-dev / systemd-devel), the default
+#   DBUS=basu  from basu, sd-bus without systemd (OpenWrt, Alpine, static builds; found by pkg-config)
+#   DBUS=0     without them
 DBUS      ?= 1
 SRCS      := src/btconsole.c src/enrol.c src/sha512crypt.c src/term.c
 ifeq ($(DBUS),1)
@@ -15,14 +17,26 @@ SRCS      += src/pairing.c src/devices.c
 override CFLAGS += -DHAVE_SDBUS $(shell pkg-config --cflags libsystemd 2>/dev/null)
 override LDLIBS += $(shell pkg-config --libs libsystemd 2>/dev/null || echo -lsystemd)
 endif
+ifeq ($(DBUS),basu)
+SRCS      += src/pairing.c src/devices.c
+override CFLAGS += -DHAVE_SDBUS -DHAVE_BASU $(shell pkg-config --cflags basu 2>/dev/null)
+override LDLIBS += $(shell pkg-config --libs --static basu 2>/dev/null || echo -lbasu)
+endif
 
 all: btconsole
 
-btconsole: $(SRCS) src/bt.h src/devices.h src/enrol.h src/sha512crypt.h src/term.h
+btconsole: $(SRCS) src/bt.h src/devices.h src/enrol.h src/sdbus.h src/sha512crypt.h src/term.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $(SRCS) $(LDLIBS)
 
-install: btconsole
+# The init system's service files: systemd, procd (OpenWrt) or openrc (Alpine, Gentoo, ...).
+INIT      ?= $(shell if [ -f /etc/rc.common ]; then echo procd; elif [ -x /sbin/openrc-run ]; then echo openrc; else echo systemd; fi)
+
+install: btconsole install-$(INIT)
+
+install-bin: btconsole
 	install -D -m 755 btconsole $(DESTDIR)$(PREFIX)/bin/btconsole
+
+install-systemd: install-bin
 	sed 's|@PREFIX@|$(PREFIX)|g' systemd/btconsole.service > btconsole.service.tmp
 	install -D -m 644 btconsole.service.tmp $(DESTDIR)$(UNITDIR)/btconsole.service
 	sed 's|@PREFIX@|$(PREFIX)|g' systemd/btconsole-pairing.service > btconsole.service.tmp
@@ -32,16 +46,34 @@ install: btconsole
 	@echo "Pairing by button: set BTCONSOLE_PAIRING_OPTS in /etc/default/btconsole, then enable btconsole-pairing"
 	@echo "For the SDP record (macOS clients): make install-sdp"
 
+# OpenWrt keeps its programs in /usr/bin.
+install-procd: PREFIX = /usr
+install-procd: install-bin
+	install -D -m 755 openwrt/btconsole.init $(DESTDIR)/etc/init.d/btconsole
+	[ -e $(DESTDIR)/etc/config/btconsole ] || install -D -m 644 openwrt/btconsole.config $(DESTDIR)/etc/config/btconsole
+	@echo "Next: /etc/init.d/btconsole enable && /etc/init.d/btconsole start"
+	@echo "Pairing by button: openwrt/btconsole.button (gpio-button-hotplug) or pairing_opts in /etc/config/btconsole"
+
+install-openrc: install-bin
+	sed 's|/usr/local/bin/btconsole|$(PREFIX)/bin/btconsole|' openrc/btconsole > btconsole.service.tmp
+	install -D -m 755 btconsole.service.tmp $(DESTDIR)$(SYSCONFDIR)/init.d/btconsole
+	sed 's|/usr/local/bin/btconsole|$(PREFIX)/bin/btconsole|' openrc/btconsole-pairing > btconsole.service.tmp
+	install -D -m 755 btconsole.service.tmp $(DESTDIR)$(SYSCONFDIR)/init.d/btconsole-pairing
+	rm -f btconsole.service.tmp
+	[ -e $(DESTDIR)$(SYSCONFDIR)/conf.d/btconsole ] || install -D -m 644 openrc/btconsole.confd $(DESTDIR)$(SYSCONFDIR)/conf.d/btconsole
+	@echo "Next: rc-update add btconsole default && rc-service btconsole start"
+
 # bluetoothd --compat opens the local SDP socket btconsole publishes its Serial Port record on.
 install-sdp:
 	install -D -m 644 systemd/bluetooth-compat.conf $(DESTDIR)$(UNITDIR)/bluetooth.service.d/btconsole-compat.conf
 	@echo "Next: systemctl daemon-reload && systemctl restart bluetooth"
 
 uninstall:
-	rm -f $(DESTDIR)$(PREFIX)/bin/btconsole
+	rm -f $(DESTDIR)$(PREFIX)/bin/btconsole $(DESTDIR)/usr/bin/btconsole
 	rm -f $(DESTDIR)$(UNITDIR)/btconsole.service $(DESTDIR)$(UNITDIR)/btconsole-pairing.service $(DESTDIR)$(UNITDIR)/bluetooth.service.d/btconsole-compat.conf
+	rm -f $(DESTDIR)/etc/init.d/btconsole $(DESTDIR)/etc/init.d/btconsole-pairing
 
 clean:
 	rm -f btconsole btconsole.service.tmp
 
-.PHONY: all install install-sdp uninstall clean
+.PHONY: all install install-bin install-systemd install-procd install-openrc install-sdp uninstall clean

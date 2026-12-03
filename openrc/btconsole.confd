@@ -1,0 +1,2 @@
+# /etc/conf.d/btconsole: btconsole serve options, e.g. "--channel 22 --adapter hci0"
+BTCONSOLE_OPTS=""
