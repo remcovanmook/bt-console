@@ -141,7 +141,7 @@ nanopi login:
 - **Wrong passkeys are slow:** 3 tries per connection, 3 s apart, and each attempt is logged.
 - **Only a hash is stored:** SHA-512-crypt in `/etc/btconsole/passkey`. The enrolled devices are in `/var/lib/btconsole/enrolled`.
 - **Enrol a device without the passkey:** `btconsole devices enrol NAME`. `btconsole devices remove` drops an enrolment along with the pairing.
-- **Its limit:** it stops a stranger who pairs during the window. It doesn't stop an attacker who sat in the middle of the pairing itself, because they can read the passkey as you type it. Use a passphrase rather than a short code.
+- **What it's for:** a stranger who pairs during the window. A stranger can keep reconnecting and guessing, so use a passphrase rather than a short code. (An attacker who got into the middle of the pairing itself already has the link, passkey or not.)
 
 [docs/SECURITY.md](docs/SECURITY.md) covers the details: known Bluetooth attacks, range, and what "trusted" means.
 
