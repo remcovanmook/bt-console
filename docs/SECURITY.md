@@ -1,6 +1,6 @@
 # Security
 
-A Bluetooth console is a convenience for getting at a box when its network is down. **Don't rely on it as your only safeguard, and don't use it where you wouldn't put a login prompt on a serial port someone else could plug into.** What protects it:
+A serial port gives a login prompt to anyone who can plug into it. btconsole gives one only to devices that paired while you had pairing mode open, over an encrypted link. Outside pairing mode the box doesn't show up in scans and accepts no new pairings (bluetoothd's defaults; btconsole doesn't change them). What protects it:
 
 1. **Bonding:** only devices with a stored link key get a session. `btconsole devices` lists them; `btconsole devices remove` revokes one.
 2. **The enrolment passkey,** if you set one: a newly paired device must know it before it gets a login prompt.

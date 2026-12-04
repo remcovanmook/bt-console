@@ -11,7 +11,7 @@ nanopi login:
 
 The server runs on Linux. The client runs on Linux, macOS and Windows.
 
-**Read [Security](#security) before you use this.** A Bluetooth console is a convenience, not a strong protection.
+Only devices you've paired get a prompt, and the link is encrypted. [Security](#security) says what that covers and what it doesn't.
 
 ## Install
 
@@ -110,11 +110,13 @@ $ sudo btconsole devices
 
 ## Security
 
-A Bluetooth console is for getting at a box when its network is down. **Don't use it where you wouldn't put a login prompt on a serial port someone else could plug into.**
+Compare it with a serial console: a serial port gives a login prompt to anyone who can plug into it. btconsole gives one only to devices you've paired, over an encrypted link.
 
-- **What protects it:** only paired devices get a session, the link is encrypted, an optional enrolment passkey adds a second gate, and the login password is the last one.
-- **Pairing mode is the weak moment:** anyone in range can pair while it's open. The link is encrypted, so recording the pairing gives a listener nothing, but nothing authenticates it: an attacker who actively sits in the middle while you pair can get the key. Keep it short, pair in a quiet place, and check `btconsole devices` afterwards.
-- **Keep the kernel and the controller's firmware current**, and use strong passwords.
+- **Closed by default:** outside pairing mode the box doesn't show up in scans and accepts no new pairings. A device needs a bond made while pairing mode was open, which takes an administrator or someone pressing the box's button.
+- **Encrypted:** the keys come from the pairing, so recording the pairing or the session gives a listener nothing.
+- **Then the password:** every session starts at the system's own `login:`. An optional [enrolment passkey](#enrolment-passkey) adds a gate before it.
+- **The weak moment is pairing:** the box has no screen to confirm a code on, so the pairing itself isn't authenticated. An attacker in radio range who actively interferes during the 2 minutes you open could get in the middle. Open pairing mode when you mean to pair, and check `btconsole devices` afterwards.
+- **Bluetooth is code that radio can reach:** keep the kernel and the controller's firmware current.
 
 ### Enrolment passkey
 
