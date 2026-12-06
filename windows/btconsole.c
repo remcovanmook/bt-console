@@ -580,9 +580,198 @@ static const char *wsa_text(int e)
 static void usage(FILE *f)
 {
 	fprintf(f, "usage: btconsole NAME|ADDRESS [channel]    connect (\"~.\" at the start of a line quits)\n"
+		   "       btconsole ping [-c N] NAME|ADDRESS [channel]   is the console there? (no login)\n"
 		   "       btconsole --list                    known hosts and paired devices\n"
 		   "       btconsole --version\n"
 		   "The default channel is %d. Pair this computer with the server first.\n", DEFAULT_CHANNEL);
+}
+
+/* ---- btconsole ping (see ping_check in src/btconsole.c) ---- */
+
+#define PING_MARKER	"\033]btconsole;ping\007"
+#define PING_REPLY_MS	3000
+
+/* Is the box there at all? An SDP query for Serial Port records; 0 and the count, or -WSA error. */
+static int sdp_ping(const char *address, int *records)
+{
+	static GUID spp = { 0x00001101, 0x0000, 0x1000, { 0x80, 0x00, 0x00, 0x80, 0x5f, 0x9b, 0x34, 0xfb } };
+	char ctx[24], buf[2048];
+	WSAQUERYSETA qs;
+	HANDLE h;
+	DWORD len;
+	int n = 0;
+
+	memset(&qs, 0, sizeof(qs));
+	qs.dwSize = sizeof(qs);
+	qs.dwNameSpace = NS_BTH;
+	qs.lpServiceClassId = &spp;
+	snprintf(ctx, sizeof(ctx), "(%s)", address);
+	qs.lpszContext = ctx;
+	/* LUP_FLUSHCACHE: ask the device now, not Windows' cache of an earlier query */
+	if (WSALookupServiceBeginA(&qs, LUP_FLUSHCACHE | LUP_RETURN_NAME, &h) == SOCKET_ERROR)
+		return -WSAGetLastError();
+	for (;;) {
+		len = sizeof(buf);
+		if (WSALookupServiceNextA(h, LUP_RETURN_NAME, &len, (WSAQUERYSETA *)buf) == SOCKET_ERROR)
+			break;
+		n++;
+	}
+	WSALookupServiceEnd(h);
+	*records = n;
+	return 0;
+}
+
+static void describe_pong(const char *line, char *out, size_t len)
+{
+	char host[128] = "?", version[64] = "?", up[32] = "?";
+	long uptime = -1;
+	int sessions = -1;
+	const char *p;
+
+	if ((p = strstr(line, "host=")))
+		sscanf(p + 5, "%127s", host);
+	if (strstr(line, "enrolled=no")) {
+		snprintf(out, len, "host %s (this computer isn't enrolled: it gets a passkey prompt first)", host);
+		return;
+	}
+	if ((p = strstr(line, "version=")))
+		sscanf(p + 8, "%63s", version);
+	if ((p = strstr(line, "uptime=")))
+		uptime = strtol(p + 7, NULL, 10);
+	if ((p = strstr(line, "sessions=")))
+		sessions = atoi(p + 9);
+	if (uptime >= 86400)
+		snprintf(up, sizeof(up), "%ldd %ldh", uptime / 86400, uptime % 86400 / 3600);
+	else if (uptime >= 3600)
+		snprintf(up, sizeof(up), "%ldh %ldm", uptime / 3600, uptime % 3600 / 60);
+	else if (uptime >= 0)
+		snprintf(up, sizeof(up), "%ldm", uptime / 60);
+	snprintf(out, len, "host %s, btconsole %s, up %s, %d session%s open", host, version, up, sessions,
+		 sessions == 1 ? "" : "s");
+}
+
+/* One round: 1 for a pong. Prints one line; *connect_ms is set on a pong. */
+static int ping_once(const char *who, const char *address, int channel, long *connect_ms)
+{
+	SOCKADDR_BTH addr;
+	ULONG on = TRUE;
+	ULONGLONG t0, t1;
+	char line[512], desc[512], *pong;
+	int len = 0, e, records;
+	SOCKET s;
+
+	s = socket(AF_BTH, SOCK_STREAM, BTHPROTO_RFCOMM);
+	if (s == INVALID_SOCKET) {
+		printf("btconsole: no Bluetooth socket: %s\n", wsa_text(WSAGetLastError()));
+		return 0;
+	}
+	setsockopt(s, SOL_RFCOMM, SO_BTH_ENCRYPT, (const char *)&on, sizeof(on));
+	memset(&addr, 0, sizeof(addr));
+	addr.addressFamily = AF_BTH;
+	addr.btAddr = parse_address(address);
+	addr.port = channel;
+	t0 = GetTickCount64();
+	if (connect(s, (struct sockaddr *)&addr, sizeof(addr)) == SOCKET_ERROR) {
+		e = WSAGetLastError();
+		closesocket(s);
+		t1 = GetTickCount64();
+		if (sdp_ping(address, &records) == 0)
+			printf("%s (%s): the box answers (SDP in %llu ms, %d Serial Port record%s), but channel %d doesn't: %s\n",
+			       who, address, GetTickCount64() - t1, records, records == 1 ? "" : "s", channel, wsa_text(e));
+		else
+			printf("no answer from %s (%s): %s\n", who, address, wsa_text(e));
+		return 0;
+	}
+	t1 = GetTickCount64();
+	printf("connected to %s (%s) channel %d in %llu ms\n", who, address, channel, t1 - t0);
+	send(s, PING_MARKER, sizeof(PING_MARKER) - 1, 0);
+	line[0] = 0;
+	while (GetTickCount64() - t1 < PING_REPLY_MS && len < (int)sizeof(line) - 1) {
+		fd_set rd;
+		struct timeval tv = { 0, 100000 };
+		int n;
+
+		FD_ZERO(&rd);
+		FD_SET(s, &rd);
+		if (select(0, &rd, NULL, NULL, &tv) <= 0)
+			continue;
+		n = recv(s, line + len, (int)sizeof(line) - 1 - len, 0);
+		if (n <= 0)
+			break;
+		len += n;
+		line[len] = 0;
+		if ((pong = strstr(line, "btconsole-pong")) && strchr(pong, '\n')) {
+			ULONGLONG t2 = GetTickCount64();
+
+			closesocket(s);
+			describe_pong(pong, desc, sizeof(desc));
+			printf("  pong in %llu ms: %s\n", t2 - t1, desc);
+			*connect_ms = (long)(t1 - t0);
+			return 1;
+		}
+		if (strstr(line, "too many sessions"))
+			break;
+	}
+	closesocket(s);
+	if (strstr(line, "too many sessions"))
+		printf("  btconsole answers, but all its sessions are in use\n");
+	else
+		printf("  no pong within %d s: an older btconsole, or another service on that channel\n",
+		       PING_REPLY_MS / 1000);
+	return 0;
+}
+
+static int ping_main(int argc, char **argv)
+{
+	WSADATA wsa;
+	char address[18];
+	int count = 1, channel = DEFAULT_CHANNEL, channel_arg = 0, i = 1, pongs = 0;
+	long ms, min = -1, max = 0, sum = 0;
+
+	if (i + 1 < argc && !strcmp(argv[i], "-c")) {
+		count = atoi(argv[i + 1]);
+		i += 2;
+	}
+	if (i >= argc || argv[i][0] == '-' || count < 1 || argc > i + 2) {
+		fprintf(stderr, "usage: btconsole ping [-c COUNT] NAME|ADDRESS [channel]\n");
+		return 2;
+	}
+	if (i + 1 < argc) {
+		channel_arg = atoi(argv[i + 1]);
+		if (channel_arg < 1 || channel_arg > 30) {
+			fprintf(stderr, "btconsole: channel must be 1-30\n");
+			return 2;
+		}
+		channel = channel_arg;
+	}
+	if (resolve(argv[i], address, &channel) < 0)
+		return 2;
+	if (channel_arg)
+		channel = channel_arg;
+	if (WSAStartup(MAKEWORD(2, 2), &wsa)) {
+		fprintf(stderr, "btconsole: Winsock didn't start\n");
+		return 1;
+	}
+	setvbuf(stdout, NULL, _IONBF, 0);
+	for (int k = 0; k < count; k++) {
+		if (k)
+			Sleep(1000);
+		if (ping_once(argv[i], address, channel, &ms)) {
+			pongs++;
+			sum += ms;
+			if (min < 0 || ms < min)
+				min = ms;
+			if (ms > max)
+				max = ms;
+		}
+	}
+	if (count > 1) {
+		printf("%d pings, %d pongs", count, pongs);
+		if (pongs)
+			printf(", connect min/avg/max %ld/%ld/%ld ms", min, sum / pongs, max);
+		printf("\n");
+	}
+	return pongs ? 0 : 1;
 }
 
 int main(int argc, char **argv)
@@ -606,6 +795,8 @@ int main(int argc, char **argv)
 	}
 	if (!strcmp(argv[1], "--list") || !strcmp(argv[1], "-l"))
 		return list_hosts();
+	if (!strcmp(argv[1], "ping"))
+		return ping_main(argc - 1, argv + 1);
 	if (argv[1][0] == '-' || argc > 3) {
 		usage(stderr);
 		return 2;

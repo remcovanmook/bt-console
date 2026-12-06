@@ -3,6 +3,7 @@
 //
 //   btconsole NAME|ADDRESS [channel]          interactive; "~." at the start of a line quits
 //   btconsole --probe NAME|ADDRESS [channel]  send one CR, print what comes back for 8 s, exit
+//   btconsole ping [-c N] NAME|ADDRESS [channel]  is the console there? (no login; see src/btconsole.c)
 //   btconsole --list                          ~/.btconsole/hosts and the Mac's paired devices
 //   btconsole --version
 //
@@ -11,7 +12,8 @@
 //
 // Why not /dev/cu.<name>: on macOS 26 the serial port node of a paired device never opens a channel.
 // This opens it directly through IOBluetooth. What macOS 26 needs for that, found by trial:
-//  1. an SDP query of the device from this process first (the server's Serial Port record helps);
+//  1. an SDP query of the device from this process first (the server's Serial Port record helps); on a
+//     first connection its callback may never come, see startSDP;
 //  2. openRFCOMMChannelAsync issued from the running run loop, not inside the SDP callback
 //     (openRFCOMMChannelSync fails at once with 0xe00002bc);
 //  3. a strong reference to the channel until it opens.
@@ -106,6 +108,9 @@ final class Console: NSObject, IOBluetoothRFCOMMChannelDelegate {
     }
 
     init(probe: Bool) { self.probe = probe }
+    var ping = false
+    var onData: (() -> Void)?
+    var onClosed: (() -> Void)?
     var onOpen: ((IOReturn, IOBluetoothRFCOMMChannel?) -> Void)?
     var pending: IOBluetoothRFCOMMChannel?   // strong reference while the async open runs (else ARC frees it)
 
@@ -113,13 +118,13 @@ final class Console: NSObject, IOBluetoothRFCOMMChannelDelegate {
     @objc func sdpQueryComplete(_ device: IOBluetoothDevice!, status: IOReturn) { onSDP?(status) }
 
     func rfcommChannelOpenComplete(_ rfcommChannel: IOBluetoothRFCOMMChannel!, status error: IOReturn) {
-        onOpen?(error, error == kIOReturnSuccess ? rfcommChannel : nil)
+        onOpen?(error, rfcommChannel)   // the channel on failure too: Opener needs to know which attempt failed
     }
 
     func rfcommChannelData(_ rfcommChannel: IOBluetoothRFCOMMChannel!, data dataPointer: UnsafeMutableRawPointer!, length dataLength: Int) {
         let d = Data(bytes: dataPointer, count: dataLength)
         gotData = true
-        if probe { received.append(d); return }
+        if probe || ping { received.append(d); onData?(); return }
         let out = scanner.feed([UInt8](d))
         if !out.isEmpty { FileHandle.standardOutput.write(Data(out)) }
         if !scanner.buf.isEmpty {   // unfinished: if nothing follows soon, it wasn't one of ours (e.g. a lone ESC)
@@ -132,6 +137,7 @@ final class Console: NSObject, IOBluetoothRFCOMMChannelDelegate {
     }
 
     func rfcommChannelClosed(_ rfcommChannel: IOBluetoothRFCOMMChannel!) {
+        if ping { onClosed?(); return }
         restoreTerminal()
         if !probe { FileHandle.standardError.write("\r\n[btconsole] channel closed\r\n".data(using: .utf8)!) }
         if !gotData {
@@ -233,8 +239,14 @@ if args.first == "--list" || args.first == "-l" {
 }
 let probe = args.first == "--probe"
 if probe { args.removeFirst() }
-guard let who = args.first else {
-    fail("usage: btconsole [--probe] NAME|ADDRESS [channel]\n       btconsole --list")
+let pingMode = args.first == "ping"
+var pingCount = 1
+if pingMode {
+    args.removeFirst()
+    if args.first == "-c", args.count > 1, let n = Int(args[1]), n > 0 { pingCount = n; args.removeFirst(2) }
+}
+guard let who = args.first, !who.hasPrefix("-") else {
+    fail("usage: btconsole [--probe] NAME|ADDRESS [channel]\n       btconsole ping [-c N] NAME|ADDRESS [channel]\n       btconsole --list")
 }
 let channelArg = args.count > 1 ? Int(args[1]) : nil
 var channel = channelArg ?? 22
@@ -272,7 +284,211 @@ guard let device = IOBluetoothDevice(addressString: address.replacingOccurrences
 let console = Console(probe: probe)
 let verbose = ProcessInfo.processInfo.environment["BTCONSOLE_DEBUG"] != nil
 func dbg(_ m: String) { if verbose { FileHandle.standardError.write("[btconsole] \(m)\r\n".data(using: .utf8)!) } }
+
+var opener: Opener?   // the open in progress (the IOBluetooth callbacks don't keep it alive)
+
+// The SDP query, with a watchdog. On a first connection macOS can run the query on the wire (btmon on the
+// server shows it complete in under a second) and never call sdpQueryComplete: it seems to merge ours with its
+// own lookup of a newly connected device. So while waiting, check the device: if its service records were
+// updated after we asked, the query is done; if the link has been up for 1.5 s with no answer, ask again
+// (a query on a link that is already up answers at once). Gives up after 15 s.
+var sdpGeneration = 0
+func startSDP() {
+    sdpGeneration += 1
+    let gen = sdpGeneration, asked = Date()
+    var queries = 0, connectedSince: Date?, lastQuery = asked
+    func query() {
+        queries += 1; lastQuery = Date()
+        let q = device.performSDPQuery(console)
+        dbg(String(format: "performSDPQuery (query %d): 0x%08x", queries, q))
+        if q != kIOReturnSuccess { console.onSDP?(q) }
+    }
+    query()
+    Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { t in
+        guard gen == sdpGeneration, console.onSDP != nil else { t.invalidate(); return }
+        let now = Date()
+        if let u = device.getLastServicesUpdate(), u >= asked {
+            dbg("SDP: no callback, but the device's services were updated: carrying on")
+            t.invalidate(); console.onSDP?(kIOReturnSuccess); return
+        }
+        if device.isConnected() {
+            if connectedSince == nil { connectedSince = now; dbg("SDP: link up, no answer yet") }
+        } else { connectedSince = nil }
+        if let c = connectedSince, now.timeIntervalSince(c) >= 1.5, now.timeIntervalSince(lastQuery) >= 1.5, queries < 3 {
+            dbg("SDP: no answer 1.5 s after the link came up: asking again")
+            query()
+        } else if now.timeIntervalSince(asked) >= 15 {
+            t.invalidate(); console.onSDP?(kIOReturnTimeout)
+        }
+    }
+}
+
+// Opening the RFCOMM channel, retrying only when that is safe: after the open fails outright, or after the
+// link drops. Never on a timer: a retry while the first open is still being set up (about 1.2 s on a first
+// connection) left macOS reporting the open on a channel object that carried nothing, and the first write
+// blocked the run loop for good. A stall before the open was the SDP callback (see startSDP), not the open.
+final class Opener: NSObject {
+    let device: IOBluetoothDevice, channelID: BluetoothRFCOMMChannelID
+    let announce: Bool   // say so on stderr when retrying (sessions; ping only reports the total time)
+    let maxAttempts = 4
+    var attempts = 0, finished = false
+    var tries: [IOBluetoothRFCOMMChannel] = []
+    var notes: [IOBluetoothUserNotification] = []
+    var done: (IOReturn, IOBluetoothRFCOMMChannel?) -> Void = { _, _ in }
+
+    init(_ device: IOBluetoothDevice, _ channelID: BluetoothRFCOMMChannelID, announce: Bool) {
+        self.device = device; self.channelID = channelID; self.announce = announce
+    }
+
+    func start(_ done: @escaping (IOReturn, IOBluetoothRFCOMMChannel?) -> Void) {
+        self.done = done
+        console.onOpen = { [unowned self] status, ch in self.completed(status, ch) }
+        if let n = device.register(forDisconnectNotification: self, selector: #selector(linkDropped(_:device:))) { notes.append(n) }
+        attempt()
+    }
+
+    func attempt() {
+        attempts += 1
+        var ch: IOBluetoothRFCOMMChannel?
+        let st = device.openRFCOMMChannelAsync(&ch, withChannelID: channelID, delegate: console)
+        dbg(String(format: "openRFCOMMChannelAsync(channel %d), attempt %d: 0x%08x", Int(channelID), attempts, st))
+        if let ch = ch { tries.append(ch); console.pending = ch }
+        if st != kIOReturnSuccess { completed(st, ch) }
+    }
+
+    func retry(_ why: String) {
+        guard !finished else { return }
+        guard attempts < maxAttempts else {
+            finish(kIOReturnTimeout, nil); return
+        }
+        dbg("retrying: \(why)")
+        if announce { FileHandle.standardError.write("[btconsole] \(why); trying again\r\n".data(using: .utf8)!) }
+        attempt()
+    }
+
+    @objc func linkDropped(_ note: IOBluetoothUserNotification, device: IOBluetoothDevice) {
+        guard !finished else { return }
+        dbg("link dropped")
+        retry("the link dropped")
+    }
+
+    func completed(_ status: IOReturn, _ ch: IOBluetoothRFCOMMChannel?) {
+        guard !finished else { return }   // a superseded attempt reporting late: the same channel, leave it
+        dbg(String(format: "open complete: 0x%08x", status))
+        if status == kIOReturnSuccess, let ch = ch { finish(status, ch); return }
+        if let ch = ch, ch !== tries.last { return }   // an attempt we already gave up on
+        guard attempts < maxAttempts else { finish(status, nil); return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [self] in
+            retry(String(format: "the open failed (0x%08x)", status))
+        }
+    }
+
+    func finish(_ status: IOReturn, _ ch: IOBluetoothRFCOMMChannel?) {
+        finished = true
+        notes.forEach { $0.unregister() }; notes = []
+        tries = []
+        console.pending = nil
+        done(status, ch)
+    }
+}
 dbg("device \(device.addressString ?? "?") name=\(device.name ?? "?") paired=\(device.isPaired()) connected=\(device.isConnected())")
+
+// "btconsole ping": SDP query (is the box there?), open the channel, send the ping marker, wait for the
+// pong line. The server answers it without starting a login (see ping_check in src/btconsole.c).
+if pingMode {
+    let marker: [UInt8] = Array("\u{1b}]btconsole;ping\u{07}".utf8)
+    var round = 0, pongs = 0
+    var connects: [Int] = []
+    func ms(_ since: Date) -> Int { Int(Date().timeIntervalSince(since) * 1000) }
+    func describe(_ line: String) -> String {
+        var kv: [String: String] = [:]
+        for f in line.split(separator: " ") { let p = f.split(separator: "=", maxSplits: 1); if p.count == 2 { kv[String(p[0])] = String(p[1]) } }
+        let host = kv["host"] ?? "?"
+        if kv["enrolled"] == "no" { return "host \(host) (this Mac isn't enrolled: it gets a passkey prompt first)" }
+        var up = "?"
+        if let u = Int(kv["uptime"] ?? ""), u >= 0 {
+            up = u >= 86400 ? "\(u / 86400)d \(u % 86400 / 3600)h" : u >= 3600 ? "\(u / 3600)h \(u % 3600 / 60)m" : "\(u / 60)m"
+        }
+        let n = Int(kv["sessions"] ?? "") ?? -1
+        return "host \(host), btconsole \(kv["version"] ?? "?"), up \(up), \(n) session\(n == 1 ? "" : "s") open"
+    }
+    func pingRound() {
+        round += 1
+        let mine = round
+        var done = false
+        func finish(_ ok: Bool, _ line: String) {
+            guard !done, mine == round else { return }
+            done = true
+            print(line)
+            if ok { pongs += 1 }
+            console.channel?.close(); console.channel = nil
+            if round < pingCount {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { pingRound() }
+            } else {
+                if pingCount > 1 {
+                    var s = "\(pingCount) pings, \(pongs) pongs"
+                    if !connects.isEmpty { s += ", connect min/avg/max \(connects.min()!)/\(connects.reduce(0, +) / connects.count)/\(connects.max()!) ms" }
+                    print(s)
+                }
+                exit(pongs > 0 ? 0 : 1)
+            }
+        }
+        let t0 = Date()
+        var sdpMs = 0, t1 = Date(), t2 = Date()
+        console.received = Data()
+        func opened(_ status: IOReturn, _ opened: IOBluetoothRFCOMMChannel?) {
+            t2 = Date()
+            guard status == kIOReturnSuccess, let opened = opened else {
+                finish(false, String(format: "%@ (%@): the box answers (SDP in %d ms), but channel %d doesn't open: 0x%08x", who, address, sdpMs, Int(channelID), status))
+                return
+            }
+            console.channel = opened
+            print("connected to \(who) (\(address)) channel \(channelID) in \(Int(t2.timeIntervalSince(t1) * 1000)) ms (SDP \(sdpMs) ms)")
+            console.send(marker)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                let got = String(decoding: console.received, as: UTF8.self)
+                finish(false, got.contains("too many sessions")
+                    ? "  btconsole answers, but all its sessions are in use"
+                    : "  no pong within 3 s: an older btconsole, or another service on that channel")
+            }
+        }
+        console.onSDP = { status in
+            console.onSDP = nil
+            sdpMs = ms(t0)
+            guard status == kIOReturnSuccess else {
+                finish(false, String(format: "no answer from %@ (%@): SDP query failed: 0x%08x (out of range, switched off, or not connectable)", who, address, status))
+                return
+            }
+            // as for a session: not from inside the IOBluetooth callback
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                t1 = Date()
+                opener = Opener(device, channelID, announce: false)
+                opener!.start(opened)
+            }
+        }
+        console.onData = {
+            // bytes, not String: Swift counts "\r\n" as one Character, so a search for "\n" misses it
+            let got = [UInt8](console.received), tag = Array("btconsole-pong".utf8)
+            guard got.count >= tag.count,
+                  let start = (0...(got.count - tag.count)).first(where: { Array(got[$0..<($0 + tag.count)]) == tag }),
+                  let nl = got[start...].firstIndex(of: 10) else { return }
+            let line = String(decoding: got[start..<nl], as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            let connect = Int(t2.timeIntervalSince(t1) * 1000)
+            connects.append(connect)
+            finish(true, "  pong in \(ms(t2)) ms: \(describe(line))")
+        }
+        console.onClosed = {
+            console.onData?()   // the pong may have come in with the close
+            if console.channel != nil && !done {
+                finish(false, "  closed without a pong")
+            }
+        }
+        startSDP()
+    }
+    console.ping = true
+    DispatchQueue.main.async { pingRound() }
+    RunLoop.main.run()
+}
 
 // Once the channel is open: probe, or bridge the terminal.
 func start(_ opened: IOBluetoothRFCOMMChannel) {
@@ -336,34 +552,24 @@ func start(_ opened: IOBluetoothRFCOMMChannel) {
 
 // Open asynchronously, from the running run loop. On macOS 26 openRFCOMMChannelSync called before the run loop
 // runs fails at once with kIOReturnError (0xe00002bc) without ever reaching bluetoothd; the async open works.
-console.onOpen = { status, opened in
-    dbg(String(format: "open complete: 0x%08x", status))
-    guard status == kIOReturnSuccess, let opened = opened else {
-        FileHandle.standardError.write(String(format: "btconsole: open RFCOMM channel %d on %@ failed: 0x%08x\n",
-                                              Int(channelID), address, status).data(using: .utf8)!)
-        exit(1)
-    }
-    start(opened)
-}
 // Query the device's services first: on macOS 26 an RFCOMM open only completes after an SDP query in this process.
-func openChannel() {
-    var ch: IOBluetoothRFCOMMChannel?
-    let status = device.openRFCOMMChannelAsync(&ch, withChannelID: channelID, delegate: console)
-    console.pending = ch
-    dbg(String(format: "openRFCOMMChannelAsync(channel %d): 0x%08x", Int(channelID), status))
-    if status != kIOReturnSuccess { console.onOpen?(status, nil) }
-}
 console.onSDP = { status in
     dbg(String(format: "SDP query complete: 0x%08x", status))
     console.onSDP = nil
     // Not from inside the IOBluetooth callback: an open issued there is accepted but never sent.
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { openChannel() }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+        opener = Opener(device, channelID, announce: !probe)
+        opener!.start { status, opened in
+            guard status == kIOReturnSuccess, let opened = opened else {
+                FileHandle.standardError.write(String(format: "btconsole: open RFCOMM channel %d on %@ failed: 0x%08x\n",
+                                                      Int(channelID), address, status).data(using: .utf8)!)
+                exit(1)
+            }
+            start(opened)
+        }
+    }
 }
-DispatchQueue.main.async {
-    let q = device.performSDPQuery(console)
-    dbg(String(format: "performSDPQuery: 0x%08x", q))
-    if q != kIOReturnSuccess { console.onSDP?(q) }
-}
+DispatchQueue.main.async { startSDP() }
 DispatchQueue.main.asyncAfter(deadline: .now() + 30) {
     if console.channel == nil { FileHandle.standardError.write("btconsole: no RFCOMM connection within 30 s\n".data(using: .utf8)!); exit(1) }
 }

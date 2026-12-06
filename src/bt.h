@@ -16,6 +16,7 @@
 #ifndef AF_BLUETOOTH
 #define AF_BLUETOOTH		31
 #endif
+#define BTPROTO_L2CAP		0
 #define BTPROTO_HCI		1
 #define BTPROTO_RFCOMM		3
 
@@ -42,6 +43,14 @@ struct sockaddr_rc {
 	sa_family_t rc_family;
 	bdaddr_t rc_bdaddr;
 	uint8_t rc_channel;
+};
+
+struct sockaddr_l2 {
+	sa_family_t l2_family;
+	unsigned short l2_psm;		/* little-endian */
+	bdaddr_t l2_bdaddr;
+	unsigned short l2_cid;
+	uint8_t l2_bdaddr_type;
 };
 
 struct sockaddr_hci {

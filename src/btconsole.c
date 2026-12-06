@@ -21,6 +21,7 @@
  */
 #define _GNU_SOURCE
 #include <ctype.h>
+#include <endian.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
@@ -36,6 +37,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/signalfd.h>
+#include <sys/sysinfo.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -400,20 +402,105 @@ static int output_csi(void *ud, const struct csi *c)
 	return 0;
 }
 
-static void session(int sk, const char *peer, char **command)
+/*
+ * "btconsole ping": a client that sends PING_MARKER first gets one pong line and no session.
+ * Every client sends its first byte (a CR) as soon as it connects, so waiting for that byte costs
+ * them nothing; only something that sends nothing waits PING_WAIT_MS before its login prompt.
+ * What isn't a ping is handed back in PRE for the session to use as its first input. (Not
+ * MSG_PEEK: after a peek on RFCOMM, a read can block for good once the client hangs up.)
+ */
+#define PING_MARKER	"\033]btconsole;ping\007"
+#define PING_WAIT_MS	300
+
+static int ping_check(int sk, const char *peer, int sessions, char *pre, size_t prelen, ssize_t *npre)
+{
+	static const char marker[] = PING_MARKER;
+	const size_t mlen = sizeof(marker) - 1;
+	char host[256] = "?", msg[512];
+	long end = now_ms() + PING_WAIT_MS;
+	struct sysinfo si;
+	size_t have = 0;
+	int len;
+
+	*npre = 0;
+	for (;;) {
+		struct pollfd p = { .fd = sk, .events = POLLIN };
+		long left = end - now_ms();
+		ssize_t n;
+
+		if (left <= 0 || poll(&p, 1, left) <= 0)
+			break;
+		n = recv(sk, pre + have, prelen - have, MSG_DONTWAIT);
+		if (n == 0)
+			break;			/* gone: the session's own read sees that */
+		if (n < 0) {
+			if (errno == EAGAIN || errno == EINTR)
+				continue;
+			break;
+		}
+		have += n;
+		if (memcmp(pre, marker, have < mlen ? have : mlen))
+			break;			/* not a ping */
+		if (have >= mlen)
+			goto pong;
+	}
+	*npre = have;
+	return 0;
+
+pong:
+	gethostname(host, sizeof(host) - 1);
+	if (enrol_required() && !enrol_check(peer)) {
+		/* paired, but hasn't entered the enrolment passkey: no more than its name */
+		len = snprintf(msg, sizeof(msg), "\r\nbtconsole-pong host=%s enrolled=no\r\n", host);
+	} else {
+		if (sysinfo(&si) < 0)
+			si.uptime = -1;
+		len = snprintf(msg, sizeof(msg), "\r\nbtconsole-pong host=%s version=%s uptime=%ld sessions=%d\r\n",
+			       host, VERSION, (long)si.uptime, sessions);
+	}
+	write_all(sk, msg, len);
+	logmsg("%s: ping", peer);
+	/*
+	 * Let the client hang up first: closing straight after the write can overtake the data
+	 * (IOBluetooth on macOS reports the close and drops what was still on its way).
+	 */
+	{
+		struct pollfd p = { .fd = sk, .events = POLLIN };
+		long until = now_ms() + 2000;
+		char junk[64];
+
+		while (now_ms() < until && poll(&p, 1, (int)(until - now_ms())) > 0) {
+			ssize_t n = recv(sk, junk, sizeof(junk), MSG_DONTWAIT);
+
+			if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR) ||
+			    (n < 0 && (p.revents & (POLLHUP | POLLERR))))
+				break;
+		}
+	}
+	return 1;
+}
+
+static void session(int sk, const char *peer, char **command, int sessions)
 {
 	struct winsize ws = { .ws_row = 24, .ws_col = 80 };
 	struct csi_scan in_scan = { .hold = 1 }, out_scan = { .hold = 0 };
 	struct sess st = { .peer = peer };
-	char buf[4096], pts[64];
+	char buf[4096], pts[64], pre[256];
+	ssize_t npre = 0;
 	uint8_t fbuf[sizeof(buf) + CSI_SCAN_SLACK];
 	long probe_end = 0;
 	int master, hold, sfd, first_input = 1;
 	sigset_t sigs;
 	pid_t pid;
 
+	if (ping_check(sk, peer, sessions, pre, sizeof(pre), &npre)) {
+		shutdown(sk, SHUT_RDWR);
+		_exit(0);
+	}
+
 	/* With an enrolment passkey set, a paired device enters it once before its first login. */
 	if (enrol_required() && !enrol_check(peer)) {
+		npre = 0;		/* the client's wake-up CR; the prompt would skip it anyway */
 		if (enrol_session(sk, peer) < 0) {
 			shutdown(sk, SHUT_RDWR);
 			_exit(0);
@@ -476,13 +563,15 @@ static void session(int sk, const char *peer, char **command)
 			timeout = (int)(probe_end - now);
 		if (in_scan.len && (timeout < 0 || timeout > FLUSH_MS))
 			timeout = FLUSH_MS;
+		if (npre)
+			timeout = 0;	/* the bytes ping_check read come first */
 		r = poll(p, 3, timeout);
 		if (r < 0) {
 			if (errno == EINTR)
 				continue;
 			break;
 		}
-		if (r == 0) {
+		if (r == 0 && !npre) {
 			n = csi_flush(&in_scan, fbuf);	/* e.g. the Escape key on its own */
 			if (n && write_all(master, fbuf, n) < 0)
 				break;
@@ -513,8 +602,21 @@ static void session(int sk, const char *peer, char **command)
 			}
 		}
 
-		if (p[0].revents) {
-			n = read(sk, buf, sizeof(buf));
+		if (p[0].revents || npre) {
+			if (npre) {
+				memcpy(buf, pre, npre);
+				n = npre;
+				npre = 0;
+			} else {
+				/*
+				 * Not a blocking read: after the client hangs up, RFCOMM can report
+				 * POLLHUP with nothing to read and no end-of-file either.
+				 */
+				n = recv(sk, buf, sizeof(buf), MSG_DONTWAIT);
+				if (n < 0 && (errno == EAGAIN || errno == EINTR) &&
+				    !(p[0].revents & (POLLHUP | POLLERR)))
+					continue;
+			}
 			if (n <= 0) {
 				logmsg("%s: disconnected", peer);
 				break;
@@ -610,6 +712,7 @@ static void usage(FILE *f)
 		"btconsole " VERSION ": a login console over Bluetooth RFCOMM\n"
 		"\n"
 		"usage: btconsole [-i hciN] NAME|ADDRESS [channel]   connect to a console\n"
+		"       btconsole ping [-c N] [-i hciN] NAME|ADDRESS [channel]   is the console there?\n"
 		"       btconsole --list                       known hosts and paired devices\n"
 		"       btconsole serve [options] [-- command ...]   run the server (below)\n"
 		"       btconsole pairing [options]            pairing mode (btconsole pairing --help)\n"
@@ -826,7 +929,7 @@ static int serve(int argc, char **argv)
 				close(sfd);
 				if (mfd >= 0)
 					close(mfd);
-				session(nsk, peer, command);
+				session(nsk, peer, command, sessions);
 			}
 			if (pid > 0) {
 				for (i = 0; kids[i]; i++)
@@ -1131,6 +1234,279 @@ static int adapter_address(const char *adapter, char out[18])
 	return 0;
 }
 
+/*
+ * Which local adapter(s) to connect from: -i, else the one(s) paired with the server, else let
+ * the kernel pick (it takes the newest adapter, so with two plugged in say which). Count, or -1.
+ */
+static int pick_sources(const char *adapter, const char *address, char from[4][18])
+{
+	int n = 0;
+
+	if (adapter) {
+		if (adapter_address(adapter, from[n++]) < 0) {
+			fprintf(stderr, "btconsole: no adapter %s\n", adapter);
+			return -1;
+		}
+	}
+#ifdef HAVE_SDBUS
+	else {
+		n = dbus_paired_adapters(address, from, 4);
+	}
+#endif
+	if (!n)
+		snprintf(from[n++], 18, "00:00:00:00:00:00");
+	return n;
+}
+
+/* ---- btconsole ping ---- */
+
+#define PING_REPLY_MS	3000	/* how long to wait for the pong once connected */
+#define SDP_MS		5000
+
+/*
+ * Is the box there at all? An SDP ServiceSearch for Serial Port records (L2CAP PSM 1, no root
+ * needed): bluetoothd answers it whether or not btconsole runs. 0 and the number of records
+ * (-1 for an SDP error reply), or -errno.
+ */
+static int sdp_ping(const bdaddr_t *src, const bdaddr_t *dst, int *records)
+{
+	static const uint8_t req[] = {
+		0x02, 0x00, 0x01, 0x00, 0x08,		/* ServiceSearchRequest, transaction 1, 8 bytes */
+		0x35, 0x03, 0x19, 0x11, 0x01,		/* pattern: UUID16 0x1101 (Serial Port) */
+		0x00, 0x10,				/* at most 16 records */
+		0x00,					/* no continuation */
+	};
+	struct sockaddr_l2 a;
+	struct pollfd p;
+	uint8_t rsp[64];
+	int sk, e;
+	ssize_t n;
+
+	sk = socket(AF_BLUETOOTH, SOCK_SEQPACKET | SOCK_CLOEXEC, BTPROTO_L2CAP);
+	if (sk < 0)
+		return -errno;
+	memset(&a, 0, sizeof(a));
+	a.l2_family = AF_BLUETOOTH;
+	a.l2_bdaddr = *src;
+	if (bacmp(src, &bt_addr_any) && bind(sk, (struct sockaddr *)&a, sizeof(a)) < 0)
+		goto fail;
+	a.l2_bdaddr = *dst;
+	a.l2_psm = htole16(1);	/* SDP */
+	if (connect(sk, (struct sockaddr *)&a, sizeof(a)) < 0 || send(sk, req, sizeof(req), 0) < 0)
+		goto fail;
+	p.fd = sk;
+	p.events = POLLIN;
+	if (poll(&p, 1, SDP_MS) <= 0) {
+		close(sk);
+		return -ETIMEDOUT;
+	}
+	n = recv(sk, rsp, sizeof(rsp), 0);
+	if (n < 0)
+		goto fail;
+	close(sk);
+	*records = n >= 9 && rsp[0] == 0x03 ? (rsp[5] << 8 | rsp[6]) : -1;
+	return 0;
+fail:
+	e = errno;
+	close(sk);
+	return -e;
+}
+
+static void fmt_uptime(long s, char *out, size_t len)
+{
+	if (s < 0)
+		snprintf(out, len, "?");
+	else if (s >= 86400)
+		snprintf(out, len, "%ldd %ldh", s / 86400, s % 86400 / 3600);
+	else if (s >= 3600)
+		snprintf(out, len, "%ldh %ldm", s / 3600, s % 3600 / 60);
+	else
+		snprintf(out, len, "%ldm", s / 60);
+}
+
+/* "btconsole-pong k=v ..." -> a readable description. */
+static void describe_pong(const char *line, char *out, size_t len)
+{
+	char host[128] = "?", version[64] = "", up[32];
+	long uptime = -1;
+	int sessions = -1, enrolled = 1;
+	const char *p;
+
+	if ((p = strstr(line, "host=")))
+		sscanf(p + 5, "%127s", host);
+	if ((p = strstr(line, "version=")))
+		sscanf(p + 8, "%63s", version);
+	if ((p = strstr(line, "uptime=")))
+		uptime = strtol(p + 7, NULL, 10);
+	if ((p = strstr(line, "sessions=")))
+		sessions = atoi(p + 9);
+	if (strstr(line, "enrolled=no"))
+		enrolled = 0;
+	if (!enrolled) {
+		snprintf(out, len, "host %s (this device isn't enrolled: it gets a passkey prompt first)", host);
+		return;
+	}
+	fmt_uptime(uptime, up, sizeof(up));
+	snprintf(out, len, "host %s, btconsole %s, up %s, %d session%s open", host, version, up, sessions,
+		 sessions == 1 ? "" : "s");
+}
+
+/* One round. 1: pong, 0: no pong. Prints one line. */
+static int ping_once(const char *who, const char *address, int channel, char from[4][18], int n,
+		     long *connect_ms)
+{
+	struct sockaddr_rc addr;
+	bdaddr_t src, dst;
+	char line[512], desc[512];
+	size_t len = 0;
+	long t0, t1, end;
+	int sk = -1, i, records = -1, e, r;
+
+	memset(&addr, 0, sizeof(addr));
+	addr.rc_family = AF_BLUETOOTH;
+	addr.rc_channel = channel;
+	str2ba(address, &addr.rc_bdaddr);
+	dst = addr.rc_bdaddr;
+
+	t0 = now_ms();
+	for (i = 0; i < n; i++) {
+		str2ba(from[i], &src);
+		sk = rc_connect(&src, &addr);
+		if (sk >= 0 || (sk != -EHOSTDOWN && sk != -ETIMEDOUT) || i + 1 == n)
+			break;
+	}
+	t1 = now_ms();
+	if (sk >= 0) {
+		printf("connected to %s (%s) channel %d in %ld ms\n", who, address, channel, t1 - t0);
+		write_all(sk, PING_MARKER, sizeof(PING_MARKER) - 1);
+		end = t1 + PING_REPLY_MS;
+		line[0] = 0;
+		for (;;) {
+			struct pollfd p = { .fd = sk, .events = POLLIN };
+			long left = end - now_ms();
+			ssize_t got;
+			char *nl;
+
+			if (left <= 0 || poll(&p, 1, left) <= 0)
+				break;
+			got = read(sk, line + len, sizeof(line) - 1 - len);
+			if (got <= 0)
+				break;
+			len += got;
+			line[len] = 0;
+			if ((nl = strstr(line, "btconsole-pong")) && strchr(nl, '\n')) {
+				long t2 = now_ms();
+
+				close(sk);
+				describe_pong(nl, desc, sizeof(desc));
+				printf("  pong in %ld ms: %s\n", t2 - t1, desc);
+				*connect_ms = t1 - t0;
+				return 1;
+			}
+			if (strstr(line, "too many sessions")) {
+				close(sk);
+				printf("  btconsole answers, but all its sessions are in use\n");
+				return 0;
+			}
+			if (len == sizeof(line) - 1)
+				break;
+		}
+		close(sk);
+		printf("  no pong within %d s: an older btconsole, or another service on that channel\n",
+		       PING_REPLY_MS / 1000);
+		return 0;
+	}
+
+	/* No console: is the box there? */
+	e = -sk;
+	r = sdp_ping(&src, &dst, &records);
+	if (r == 0) {
+		long t2 = now_ms();
+
+		printf("%s (%s): the box answers (SDP in %ld ms", who, address, t2 - t1);
+		if (records >= 0)
+			printf(", %d Serial Port record%s", records, records == 1 ? "" : "s");
+		printf("), but channel %d doesn't: %s", channel, strerror(e));
+		if (e == ECONNREFUSED)
+			printf(" (btconsole isn't running, or listens on another channel)");
+		else if (e == EACCES || e == ECONNRESET)
+			printf(" (not paired with this machine?)");
+		printf("\n");
+	} else {
+		printf("no answer from %s (%s): %s", who, address, strerror(e));
+		if (e == EHOSTDOWN || e == ETIMEDOUT)
+			printf(" (out of range, switched off, or not connectable)");
+		printf("\n");
+	}
+	return 0;
+}
+
+static int ping_main(int argc, char **argv)
+{
+	const char *adapter = NULL;
+	char address[18], from[4][18];
+	int count = 1, channel = DEFAULT_CHANNEL, channel_arg = -1, n, i, pongs = 0, c;
+	long ms, min = -1, max = 0, sum = 0;
+
+	while ((c = getopt(argc, argv, "+c:i:h")) != -1) {
+		switch (c) {
+		case 'c':
+			count = atoi(optarg);
+			break;
+		case 'i':
+			adapter = optarg;
+			break;
+		default:
+			fprintf(c == 'h' ? stdout : stderr,
+				"usage: btconsole ping [-c COUNT] [-i hciN] NAME|ADDRESS [channel]\n"
+				"  connects, asks the console for a pong without starting a login, and says how long\n"
+				"  it took. Without an answer, an SDP query says whether the box itself is there.\n"
+				"  Exit status 0 if any pong came back.\n");
+			return c == 'h' ? 0 : 2;
+		}
+	}
+	if (optind >= argc || count < 1) {
+		fprintf(stderr, "usage: btconsole ping [-c COUNT] [-i hciN] NAME|ADDRESS [channel]\n");
+		return 2;
+	}
+	if (optind + 1 < argc)
+		channel_arg = atoi(argv[optind + 1]);
+	if (channel_arg > 0)
+		channel = channel_arg;
+	if (resolve(argv[optind], address, &channel) < 0)
+		return 2;
+	if (channel_arg > 0)
+		channel = channel_arg;
+	if (channel < 1 || channel > 30) {
+		fprintf(stderr, "btconsole: channel must be 1-30\n");
+		return 2;
+	}
+	n = pick_sources(adapter, address, from);
+	if (n < 0)
+		return 2;
+	setvbuf(stdout, NULL, _IOLBF, 0);
+	signal(SIGPIPE, SIG_IGN);
+	for (i = 0; i < count; i++) {
+		if (i)
+			sleep(1);
+		if (ping_once(argv[optind], address, channel, from, n, &ms)) {
+			pongs++;
+			sum += ms;
+			if (min < 0 || ms < min)
+				min = ms;
+			if (ms > max)
+				max = ms;
+		}
+	}
+	if (count > 1) {
+		printf("%d pings, %d pongs", count, pongs);
+		if (pongs)
+			printf(", connect min/avg/max %ld/%ld/%ld ms", min, sum / pongs, max);
+		printf("\n");
+	}
+	return pongs ? 0 : 1;
+}
+
 static int client(const char *who, int channel_arg, const char *adapter)
 {
 	struct sockaddr_rc addr;
@@ -1157,23 +1533,9 @@ static int client(const char *who, int channel_arg, const char *adapter)
 		return 2;
 	}
 
-	/*
-	 * Which local adapter to connect from: -i, else the one(s) paired with the server, else let
-	 * the kernel pick (it takes the newest adapter, so with two plugged in say which).
-	 */
-	if (adapter) {
-		if (adapter_address(adapter, from[n++]) < 0) {
-			fprintf(stderr, "btconsole: no adapter %s\n", adapter);
-			return 2;
-		}
-	}
-#ifdef HAVE_SDBUS
-	else {
-		n = dbus_paired_adapters(address, from, 4);
-	}
-#endif
-	if (!n)
-		snprintf(from[n++], 18, "00:00:00:00:00:00");
+	n = pick_sources(adapter, address, from);
+	if (n < 0)
+		return 2;
 
 	for (i = 0; i < n; i++) {
 		bdaddr_t src;
@@ -1311,6 +1673,8 @@ int main(int argc, char **argv)
 		return serve(argc - 1, argv + 1);
 	if (!strcmp(argv[1], "--list") || !strcmp(argv[1], "-l"))
 		return list_hosts();
+	if (!strcmp(argv[1], "ping"))
+		return ping_main(argc - 1, argv + 1);
 	if (!strcmp(argv[1], "passkey"))
 		return passkey_main(argc - 1, argv + 1);
 	if (!strcmp(argv[1], "pairing") || !strcmp(argv[1], "devices")) {

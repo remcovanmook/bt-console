@@ -61,9 +61,19 @@ A box without a shell at hand can open pairing mode by [a button](#pairing-by-bu
 ```bash
 btconsole nanopi           # by the box's Bluetooth name, or a unique part of it
 btconsole --list           # the names btconsole knows
+btconsole ping nanopi      # is the console there? -c 5 repeats
 ```
 
 Type `~.` at the start of a line to quit. A name is looked up among the computer's paired devices and saved in `~/.btconsole/hosts` (`%USERPROFILE%\.btconsole\hosts` on Windows), so it keeps working if the box is renamed. That file takes lines of `name address [channel]` too.
+
+**`btconsole ping`** asks the console for a one-line answer without starting a login, and times it:
+
+```
+connected to nanopi (AA:BB:CC:DD:EE:FF) channel 22 in 125 ms
+  pong in 61 ms: host nanopi, btconsole 0.2.0, up 3d 4h, 0 sessions open
+```
+
+If the console doesn't answer, an SDP query says whether the box itself is there ("the box answers, but channel 22 doesn't"). Exit status 0 means a pong came back. A server older than the client connects but doesn't answer; to it, the ping looks like a short session.
 
 **Nothing appears before the connection closes:** the box refused you, usually because this computer isn't paired with it. The box's log says why: `journalctl -u btconsole`, or `logread` on OpenWrt.
 
