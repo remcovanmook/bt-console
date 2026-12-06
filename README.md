@@ -83,12 +83,23 @@ Options for the server go in:
 
 | Init system | File |
 |---|---|
-| systemd, sysvinit | `/etc/default/btconsole`: `BTCONSOLE_OPTS="--channel 3 --adapter hci1"` |
+| systemd, sysvinit | `/etc/default/btconsole`: `BTCONSOLE_OPTS="--idle-timeout 15m"` |
 | OpenRC | `/etc/conf.d/btconsole` |
 | runit | `/etc/sv/btconsole/conf` |
-| OpenWrt | `uci set btconsole.main.opts='--adapter hci0'; uci commit` |
+| OpenWrt | `uci set btconsole.main.opts='--idle-timeout 15m'; uci commit` |
 
-`btconsole --help` lists them. Sessions run the system's usual login: `agetty`, busybox `getty`, or OpenWrt's `login.sh`, which gives a root shell unless `uci set system.@system[0].ttylogin=1`. Any other command can be given after `--`, for example a serial bridge: `btconsole serve --channel 23 -- picocom -b 115200 /dev/ttyUSB0`.
+`btconsole --help` lists them. The ones you're most likely to want:
+
+| Option | Default | What it does |
+|---|---|---|
+| `--adapter hciN` or `--adapter ADDRESS` | every adapter | Only this Bluetooth adapter. By address (`AA:BB:CC:DD:EE:FF`), it follows a USB dongle whatever `hciN` it gets, and the console listens on that adapter only. Without it, every adapter is used, including ones plugged in later. |
+| `--idle-timeout T` | off | Log a session out after `T` with no key pressed (`90`, `15m`, `1h`), with a warning a minute before. Output doesn't count, so a forgotten `top` doesn't keep a session open. |
+| `--first-input-timeout T` | `30s` | Drop a connection that sends no key at all within `T` of connecting, without a warning. `0` turns it off. |
+| `--channel N` | 22 | RFCOMM channel. |
+
+`btconsole pairing` takes `--adapter` too; without it, pairing mode opens on every adapter there is when you press the button.
+
+Sessions run the system's usual login: `agetty`, busybox `getty`, or OpenWrt's `login.sh`, which gives a root shell unless `uci set system.@system[0].ttylogin=1`. Any other command can be given after `--`, for example a serial bridge: `btconsole serve --channel 23 -- picocom -b 115200 /dev/ttyUSB0`.
 
 ### Pairing by button
 
@@ -126,6 +137,7 @@ Compare it with a serial console: a serial port gives a login prompt to anyone w
 - **Encrypted:** the keys come from the pairing, so recording the pairing or the session gives a listener nothing.
 - **Then the password:** every session starts at the system's own `login:`. An optional [enrolment passkey](#enrolment-passkey) adds a gate before it.
 - **The weak moment is pairing:** the box has no screen to confirm a code on, so the pairing itself isn't authenticated. An attacker in radio range who actively interferes during the 2 minutes you open could get in the middle. Open pairing mode when you mean to pair, and check `btconsole devices` afterwards.
+- **A forgotten session stays logged in** until the link drops. Set `--idle-timeout` to log it out after a while without input.
 - **Bluetooth is code that radio can reach:** keep the kernel and the controller's firmware current.
 
 ### Enrolment passkey
