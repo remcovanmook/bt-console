@@ -22,6 +22,7 @@ Here is what that does and doesn't protect against.
   - **Consider keeping `root` out:** for example `pam_access` in `/etc/pam.d/login`. That also covers a real serial console; ssh uses its own PAM service.
 - **Don't mark devices trusted.** `btconsole` doesn't need it, and `btconsole pairing` doesn't do it. A trusted device may use the box's other Bluetooth profiles without asking: audio, or input devices that act as a keyboard on the box. `btconsole devices` shows which devices are trusted; `btconsole devices untrust` takes trust away. Turn off what you don't use with `bluetoothd --noplugin=input,hog,a2dp,avrcp,network` in the `bluetooth.service` drop-in.
 - **`--insecure` admits any device, paired or not, and doesn't require encryption.** Don't use it outside a lab.
+- **A session left logged in stays open** until the link drops or the user logs out. `btconsole serve --idle-timeout 15m` logs a session out after 15 minutes without a key press, with a warning a minute before; a shell's `TMOUT` does the same only at the prompt.
 - **Sessions are visible in the journal** with the peer's address: `journalctl -u btconsole`. Consider stopping the service when you don't need it.
 
 ## Who has access

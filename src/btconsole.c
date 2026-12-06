@@ -113,8 +113,77 @@ static int write_all(int fd, const void *buf, size_t len)
 	return 0;
 }
 
+static long now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000L + ts.tv_nsec / 1000000;
+}
+
+/* ---- which adapters: all, hciN, or an address ---- */
+
+struct adapter_sel {
+	const char *name;	/* as given, or NULL: all adapters */
+	int by_addr;
+	uint16_t index;		/* hciN */
+	bdaddr_t addr;
+};
+
+/* hciN or an address; -1 if it's neither. */
+static int parse_adapter(const char *s, struct adapter_sel *a)
+{
+	unsigned long n;
+	char *end;
+
+	memset(a, 0, sizeof(*a));
+	a->name = s;
+	if (str2ba(s, &a->addr) == 0) {
+		a->by_addr = 1;
+		return 0;
+	}
+	if (strncmp(s, "hci", 3))
+		return -1;
+	n = strtoul(s + 3, &end, 10);
+	if (end == s + 3 || *end || n >= HCI_DEV_NONE)
+		return -1;
+	a->index = n;
+	return 0;
+}
+
+/* The address of adapter hciINDEX, or -1 if there's none. */
+static int index_address(uint16_t index, bdaddr_t *ba)
+{
+	struct hci_dev_info di;
+	int fd, r;
+
+	memset(&di, 0, sizeof(di));
+	di.dev_id = index;
+	fd = socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC, BTPROTO_HCI);
+	if (fd < 0)
+		return -1;
+	r = ioctl(fd, HCIGETDEVINFO, &di);
+	close(fd);
+	if (r < 0)
+		return -1;
+	*ba = di.bdaddr;
+	return 0;
+}
+
+static int adapter_selected(const struct adapter_sel *a, uint16_t index)
+{
+	bdaddr_t ba;
+
+	if (!a->name)
+		return 1;
+	if (!a->by_addr)
+		return index == a->index;
+	return index_address(index, &ba) == 0 && !bacmp(&ba, &a->addr);
+}
+
 /* ---- adapter management (kernel mgmt API) ---- */
 
+#define MGMT_OP_READ_INDEX_LIST	0x0003
 #define MGMT_OP_SET_CONNECTABLE	0x0007
 #define MGMT_EV_CMD_COMPLETE	0x0001
 #define MGMT_EV_CMD_STATUS	0x0002
@@ -162,44 +231,150 @@ static void mgmt_set_connectable(int fd, uint16_t index)
 }
 
 /*
- * bluetoothd doesn't keep the adapter connectable, and it resets when the adapter is powered
- * off or re-added. Watch the settings and turn it back on whenever it goes off.
+ * The kernel answers "busy" while another management command for the adapter is under way, e.g.
+ * bluetoothd's own changes after a power-on or a replug. Try again a second later, a few times.
  */
-static void mgmt_event(int fd, uint16_t index)
+#define MGMT_STATUS_BUSY	0x0a
+#define RETRY_MS		1000
+#define RETRY_MAX		10
+#define RETRY_SLOTS		8
+
+static struct retry {
+	int used;
+	uint16_t index;
+	int tries;
+	long at;		/* now_ms() */
+} retries[RETRY_SLOTS];
+
+static void retry_later(uint16_t index)
+{
+	struct retry *r = NULL;
+	int i;
+
+	for (i = 0; i < RETRY_SLOTS; i++)
+		if (retries[i].used && retries[i].index == index)
+			r = &retries[i];
+	for (i = 0; !r && i < RETRY_SLOTS; i++)
+		if (!retries[i].used)
+			r = &retries[i];
+	if (!r) {
+		logmsg("hci%u: adapter busy, not retrying (too many adapters waiting)", index);
+		return;
+	}
+	if (!r->used) {
+		r->used = 1;
+		r->index = index;
+		r->tries = 0;
+	}
+	if (++r->tries > RETRY_MAX) {
+		logmsg("hci%u: adapter still busy after %d tries, giving up", index, RETRY_MAX);
+		r->used = 0;
+		return;
+	}
+	r->at = now_ms() + RETRY_MS;
+	logmsg("hci%u: adapter busy, trying again in %d s", index, RETRY_MS / 1000);
+}
+
+static void retry_done(uint16_t index)
+{
+	int i;
+
+	for (i = 0; i < RETRY_SLOTS; i++)
+		if (retries[i].used && retries[i].index == index)
+			retries[i].used = 0;
+}
+
+/* Send the retries that are due. The time until the next one, for poll(), or -1. */
+static int retry_run(int fd)
+{
+	long now = now_ms(), next = -1;
+	int i;
+
+	for (i = 0; i < RETRY_SLOTS; i++) {
+		if (!retries[i].used || retries[i].at == LONG_MAX)
+			continue;
+		if (retries[i].at <= now) {
+			retries[i].at = LONG_MAX;	/* until the answer comes */
+			mgmt_set_connectable(fd, retries[i].index);
+		} else if (next < 0 || retries[i].at - now < next) {
+			next = retries[i].at - now;
+		}
+	}
+	return (int)next;
+}
+
+/* Ask for the adapters there are now; the answer comes as an event (mgmt_event). */
+static void mgmt_read_index_list(int fd)
+{
+	struct mgmt_hdr hdr = { htole16(MGMT_OP_READ_INDEX_LIST), htole16(HCI_DEV_NONE), 0 };
+
+	if (write(fd, &hdr, sizeof(hdr)) < 0)
+		logmsg("mgmt: read index list: %s", strerror(errno));
+}
+
+/*
+ * bluetoothd doesn't keep the adapter connectable, and it resets when the adapter is powered
+ * off or re-added. Watch the settings and turn it back on whenever it goes off, on each selected
+ * adapter: the ones there at the start, and any plugged in later.
+ */
+static void mgmt_event(int fd, const struct adapter_sel *sel)
 {
 	uint8_t buf[512];
 	ssize_t n;
 
 	while ((n = read(fd, buf, sizeof(buf))) >= (ssize_t)sizeof(struct mgmt_hdr)) {
 		struct mgmt_hdr *h = (struct mgmt_hdr *)buf;
-		uint16_t ev = le16toh(h->opcode), idx = le16toh(h->index);
+		uint16_t ev = le16toh(h->opcode), idx = le16toh(h->index), op;
 		uint8_t *p = buf + sizeof(*h);
-		size_t plen = n - sizeof(*h);
+		size_t plen = n - sizeof(*h), k, count, found = 0;
 		uint32_t settings;
 
-		if (idx != index)
-			continue;
 		switch (ev) {
 		case MGMT_EV_INDEX_ADDED:
-			mgmt_set_connectable(fd, index);
+			if (adapter_selected(sel, idx))
+				mgmt_set_connectable(fd, idx);
 			break;
 		case MGMT_EV_NEW_SETTINGS:
-			if (plen < 4)
+			if (plen < 4 || !adapter_selected(sel, idx))
 				break;
 			settings = p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
 			if ((settings & MGMT_SETTING_POWERED) && !(settings & MGMT_SETTING_CONNECTABLE)) {
-				logmsg("hci%u: no longer connectable, turning it back on", index);
-				mgmt_set_connectable(fd, index);
+				logmsg("hci%u: no longer connectable, turning it back on", idx);
+				mgmt_set_connectable(fd, idx);
 			}
 			break;
 		case MGMT_EV_CMD_COMPLETE:
 		case MGMT_EV_CMD_STATUS:
-			if (plen < 3 || (p[0] | p[1] << 8) != MGMT_OP_SET_CONNECTABLE)
+			if (plen < 3)
 				break;
+			op = p[0] | p[1] << 8;
+			if (op == MGMT_OP_READ_INDEX_LIST) {
+				count = plen >= 5 && !p[2] ? (size_t)(p[3] | p[4] << 8) : 0;
+				for (k = 0; k < count && 5 + 2 * k + 2 <= plen; k++) {
+					uint16_t ix = p[5 + 2 * k] | p[6 + 2 * k] << 8;
+
+					if (adapter_selected(sel, ix)) {
+						mgmt_set_connectable(fd, ix);
+						found++;
+					}
+				}
+				if (!found && sel->name)
+					logmsg("no adapter %s yet: waiting for it", sel->name);
+				else if (!found)
+					logmsg("no adapter yet: waiting for one");
+				break;
+			}
+			if (op != MGMT_OP_SET_CONNECTABLE)
+				break;
+			if (p[2] == MGMT_STATUS_BUSY) {
+				retry_later(idx);
+				break;
+			}
+			retry_done(idx);
 			if (p[2])
-				logmsg("hci%u: set connectable failed, mgmt status 0x%02x", index, p[2]);
+				logmsg("hci%u: set connectable failed, mgmt status 0x%02x", idx, p[2]);
 			else
-				logmsg("hci%u: connectable", index);
+				logmsg("hci%u: connectable", idx);
 			break;
 		}
 	}
@@ -327,6 +502,21 @@ static void exec_command(char **command, const char *pty_path)
 
 static int winsize_enabled = 1;
 
+/*
+ * --idle-timeout: a session with no input from the client for this long is logged out, with a
+ * warning a minute before. Input, not output: a forgotten "top" or "tail -f" mustn't keep a
+ * logged-in console open for good. 0: off.
+ */
+static long idle_ms;
+#define IDLE_WARN_MS	60000
+
+/*
+ * --first-input-timeout: a connection that hasn't sent a key this long after connecting is
+ * dropped, without a warning; nobody is there to read one. The client's wake-up CR and its
+ * terminal-size replies don't count. 0: off.
+ */
+static long first_input_ms = 30000;
+
 #define WINSIZE_QUERY	"\033[18t" "\0337\033[999;999H\033[6n\0338" "\033[?2048h"
 #define PROBE_MS	3000	/* how long a reply to the start-up query counts as one */
 #define FLUSH_MS	30	/* an unfinished escape sequence from the client waits this long */
@@ -337,14 +527,6 @@ struct sess {
 	int probing, got_report, app_2048, reenable;
 	unsigned short rows, cols;
 };
-
-static long now_ms(void)
-{
-	struct timespec ts;
-
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return ts.tv_sec * 1000L + ts.tv_nsec / 1000000;
-}
 
 static void set_size(struct sess *s, int rows, int cols, int ypx, int xpx, const char *how)
 {
@@ -488,8 +670,8 @@ static void session(int sk, const char *peer, char **command, int sessions)
 	char buf[4096], pts[64], pre[256];
 	ssize_t npre = 0;
 	uint8_t fbuf[sizeof(buf) + CSI_SCAN_SLACK];
-	long probe_end = 0;
-	int master, hold, sfd, first_input = 1;
+	long probe_end = 0, last_input = now_ms(), first_end = first_input_ms ? last_input + first_input_ms : 0;
+	int master, hold, sfd, first_input = 1, warned = 0;
 	sigset_t sigs;
 	pid_t pid;
 
@@ -565,14 +747,48 @@ static void session(int sk, const char *peer, char **command, int sessions)
 			timeout = FLUSH_MS;
 		if (npre)
 			timeout = 0;	/* the bytes ping_check read come first */
+		if (idle_ms) {
+			long warn_at = last_input + idle_ms - IDLE_WARN_MS, end = last_input + idle_ms;
+			long next = !warned && idle_ms >= 2 * IDLE_WARN_MS && warn_at > now ? warn_at : end;
+
+			if (timeout < 0 || next - now < timeout)
+				timeout = next > now ? (int)(next - now) : 0;
+		}
+		if (first_end && (timeout < 0 || first_end - now < timeout))
+			timeout = first_end > now ? (int)(first_end - now) : 0;
 		r = poll(p, 3, timeout);
 		if (r < 0) {
 			if (errno == EINTR)
 				continue;
 			break;
 		}
+		if (first_end && now_ms() >= first_end) {
+			logmsg("%s: no input within %ld s of connecting: dropped", peer, first_input_ms / 1000);
+			break;
+		}
+		if (idle_ms) {
+			static const char bye[] = "\r\n[btconsole] no input: logged out\r\n";
+			char msg[96];
+			int len;
+
+			now = now_ms();
+			if (now >= last_input + idle_ms) {
+				write_all(sk, bye, sizeof(bye) - 1);
+				logmsg("%s: no input for %ld s: logged out", peer, idle_ms / 1000);
+				break;
+			}
+			if (!warned && idle_ms >= 2 * IDLE_WARN_MS && now >= last_input + idle_ms - IDLE_WARN_MS) {
+				warned = 1;
+				len = snprintf(msg, sizeof(msg),
+					       "\r\n[btconsole] no input for %ld min: logging out in 1 min\r\n",
+					       (idle_ms - IDLE_WARN_MS) / 60000);
+				write_all(sk, msg, len);
+			}
+		}
 		if (r == 0 && !npre) {
 			n = csi_flush(&in_scan, fbuf);	/* e.g. the Escape key on its own */
+			if (n)
+				first_end = 0;
 			if (n && write_all(master, fbuf, n) < 0)
 				break;
 			continue;
@@ -621,6 +837,8 @@ static void session(int sk, const char *peer, char **command, int sessions)
 				logmsg("%s: disconnected", peer);
 				break;
 			}
+			last_input = now_ms();
+			warned = 0;
 			if (winsize_enabled)
 				n = csi_feed(&in_scan, (uint8_t *)buf, n, fbuf, input_csi, &st);
 			else
@@ -636,6 +854,8 @@ static void session(int sk, const char *peer, char **command, int sessions)
 				if (fbuf[0] == '\r')
 					memmove(fbuf, fbuf + 1, --n);
 			}
+			if (n)
+				first_end = 0;	/* a key: someone is there */
 			if (n && write_all(master, fbuf, n) < 0)
 				break;
 		}
@@ -706,13 +926,34 @@ static int peer_bonded(int sk, const bdaddr_t *peer, const char *storage)
 	return found;
 }
 
+/* "90", "90s", "15m", "1h" -> milliseconds; -1 if it's none of those, or over 30 days. */
+static long parse_duration_ms(const char *s)
+{
+	unsigned long v;
+	char *end;
+
+	errno = 0;
+	v = strtoul(s, &end, 10);
+	if (end == s || errno || *s == '-')
+		return -1;
+	if (*end == 'h')
+		v *= 3600, end++;
+	else if (*end == 'm')
+		v *= 60, end++;
+	else if (*end == 's')
+		end++;
+	if (*end || v > 30UL * 24 * 3600)
+		return -1;
+	return (long)v * 1000;
+}
+
 static void usage(FILE *f)
 {
 	fprintf(f,
 		"btconsole " VERSION ": a login console over Bluetooth RFCOMM\n"
 		"\n"
-		"usage: btconsole [-i hciN] NAME|ADDRESS [channel]   connect to a console\n"
-		"       btconsole ping [-c N] [-i hciN] NAME|ADDRESS [channel]   is the console there?\n"
+		"usage: btconsole [-i ADAPTER] NAME|ADDRESS [channel]   connect to a console\n"
+		"       btconsole ping [-c N] [-i ADAPTER] NAME|ADDRESS [channel]   is the console there?\n"
 		"       btconsole --list                       known hosts and paired devices\n"
 		"       btconsole serve [options] [-- command ...]   run the server (below)\n"
 		"       btconsole pairing [options]            pairing mode (btconsole pairing --help)\n"
@@ -722,9 +963,12 @@ static void usage(FILE *f)
 		"NAME is a name from ~/.btconsole/hosts (\"name address [channel]\" lines) or of a\n"
 		"device paired with this machine; one found that way is added to the hosts file.\n"
 		"It connects from the adapter paired with that device (-i: from this one).\n"
+		"ADAPTER is hciN or the adapter's address.\n"
 		"\n"
 		"serve options:\n"
-		"  -i, --adapter hciN    adapter to keep connectable (default hci0)\n"
+		"  -i, --adapter ADAPTER only this adapter (default: every adapter, including ones\n"
+		"                        plugged in later). hciN: keep it connectable; an address:\n"
+		"                        that adapter only, whichever hciN it gets\n"
 		"  -c, --channel N       RFCOMM channel (default %d)\n"
 		"  -n, --max-sessions N  concurrent sessions (default %d)\n"
 		"      --insecure        accept any device, paired or not, and unencrypted links\n"
@@ -732,6 +976,12 @@ static void usage(FILE *f)
 		"                        /var/lib/bluetooth)\n"
 		"      --no-connectable  don't manage the adapter's connectable setting\n"
 		"      --no-sdp          don't publish a Serial Port SDP record\n"
+		"      --idle-timeout T  log a session out after T with no input from the client\n"
+		"                        (seconds, or e.g. 15m, 1h; 0 = never, the default). It\n"
+		"                        warns a minute before\n"
+		"      --first-input-timeout T\n"
+		"                        drop a connection that sends no key within T of\n"
+		"                        connecting, without a warning (default 30s; 0 = never)\n"
 		"      --no-winsize      don't ask the client's terminal for its size (for clients\n"
 		"                        that aren't terminals)\n"
 		"  command               run for each session on a pty (its stdin, stdout and\n"
@@ -753,13 +1003,15 @@ static int serve(int argc, char **argv)
 		{ "no-connectable", no_argument, NULL, 'C' },
 		{ "no-sdp", no_argument, NULL, 'S' },
 		{ "no-winsize", no_argument, NULL, 'W' },
+		{ "idle-timeout", required_argument, NULL, 'T' },
+		{ "first-input-timeout", required_argument, NULL, 'F' },
 		{ "help", no_argument, NULL, 'h' },
 		{ NULL, 0, NULL, 0 }
 	};
 	int channel = DEFAULT_CHANNEL, max_sessions = DEFAULT_MAX_SESSIONS, sessions = 0, i;
 	pid_t *kids;	/* the session processes, max_sessions slots, 0 = free */
 	int insecure = 0, connectable = 1, sdp = 1, opt, sk, mfd = -1, sfd;
-	uint16_t index = 0;
+	struct adapter_sel sel = { NULL };	/* all adapters */
 	char **command = NULL;
 	const char *storage = "/var/lib/bluetooth";
 	struct sockaddr_rc addr;
@@ -770,7 +1022,10 @@ static int serve(int argc, char **argv)
 	while ((opt = getopt_long(argc, argv, "+i:c:n:h", opts, NULL)) != -1) {
 		switch (opt) {
 		case 'i':
-			index = atoi(optarg + (strncmp(optarg, "hci", 3) ? 0 : 3));
+			if (parse_adapter(optarg, &sel) < 0) {
+				logmsg("--adapter %s: not hciN or an address", optarg);
+				return 2;
+			}
 			break;
 		case 'c':
 			channel = atoi(optarg);
@@ -789,6 +1044,20 @@ static int serve(int argc, char **argv)
 			break;
 		case 'S':
 			sdp = 0;
+			break;
+		case 'T':
+			idle_ms = parse_duration_ms(optarg);
+			if (idle_ms < 0) {
+				logmsg("--idle-timeout %s: give seconds, or a number with s, m or h", optarg);
+				return 2;
+			}
+			break;
+		case 'F':
+			first_input_ms = parse_duration_ms(optarg);
+			if (first_input_ms < 0) {
+				logmsg("--first-input-timeout %s: give seconds, or a number with s, m or h", optarg);
+				return 2;
+			}
 			break;
 		case 'W':
 			winsize_enabled = 0;
@@ -838,7 +1107,8 @@ static int serve(int argc, char **argv)
 
 	memset(&addr, 0, sizeof(addr));
 	addr.rc_family = AF_BLUETOOTH;
-	addr.rc_bdaddr = bt_addr_any;
+	/* By address: listen on that adapter only. It doesn't have to be there yet. */
+	addr.rc_bdaddr = sel.by_addr ? sel.addr : bt_addr_any;
 	addr.rc_channel = channel;
 	if (bind(sk, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(sk, 4) < 0) {
 		logmsg("RFCOMM channel %d: %s", channel, strerror(errno));
@@ -851,7 +1121,7 @@ static int serve(int argc, char **argv)
 			logmsg("mgmt socket: %s (needs CAP_NET_ADMIN); not managing connectable",
 			       strerror(errno));
 		else
-			mgmt_set_connectable(mfd, index);
+			mgmt_read_index_list(mfd);
 	}
 	if (sdp)
 		sdp_fd = sdp_publish(channel);
@@ -866,12 +1136,14 @@ static int serve(int argc, char **argv)
 			{ .fd = mfd, .events = POLLIN },
 		};
 
-		if (poll(p, mfd >= 0 ? 3 : 2, -1) < 0) {
+		if (poll(p, mfd >= 0 ? 3 : 2, mfd >= 0 ? retry_run(mfd) : -1) < 0) {
 			if (errno == EINTR)
 				continue;
 			logmsg("poll: %s", strerror(errno));
 			break;
 		}
+		if (mfd >= 0)
+			retry_run(mfd);
 
 		if (p[1].revents) {
 			struct signalfd_siginfo si;
@@ -894,7 +1166,7 @@ static int serve(int argc, char **argv)
 		}
 
 		if (mfd >= 0 && p[2].revents)
-			mgmt_event(mfd, index);
+			mgmt_event(mfd, &sel);
 
 		if (p[0].revents) {
 			struct sockaddr_rc raddr;
@@ -1208,29 +1480,11 @@ static int rc_connect(const bdaddr_t *src, const struct sockaddr_rc *addr)
 /* hciN or an adapter's address -> its address. */
 static int adapter_address(const char *adapter, char out[18])
 {
-	struct hci_dev_info di;
-	bdaddr_t ba;
-	char *end;
-	int fd, r;
+	struct adapter_sel a;
 
-	if (str2ba(adapter, &ba) == 0) {
-		ba2str(&ba, out);
-		return 0;
-	}
-	if (strncmp(adapter, "hci", 3))
+	if (parse_adapter(adapter, &a) < 0 || (!a.by_addr && index_address(a.index, &a.addr) < 0))
 		return -1;
-	memset(&di, 0, sizeof(di));
-	di.dev_id = strtoul(adapter + 3, &end, 10);
-	if (end == adapter + 3 || *end)
-		return -1;
-	fd = socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC, BTPROTO_HCI);
-	if (fd < 0)
-		return -1;
-	r = ioctl(fd, HCIGETDEVINFO, &di);
-	close(fd);
-	if (r < 0)
-		return -1;
-	ba2str(&di.bdaddr, out);
+	ba2str(&a.addr, out);
 	return 0;
 }
 

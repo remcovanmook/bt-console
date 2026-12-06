@@ -15,6 +15,7 @@
  * use the box's other Bluetooth profiles (audio, input, ...) without asking.
  */
 #define _GNU_SOURCE
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <dirent.h>
@@ -26,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/signalfd.h>
@@ -35,6 +37,7 @@
 #include "sdbus.h"
 
 #define AGENT_PATH "/org/btconsole/agent"
+#define MAX_ADAPTERS 8
 
 /*
  * One poll() loop for the bus, the button and the signals, with the two timers as deadlines:
@@ -43,7 +46,9 @@
 struct pairing {
 	sd_bus *bus;
 	int quit, exit_code;
-	char adapter[64];		/* /org/bluez/hciN */
+	const char *adapter;		/* -i: hciN or an address; NULL: every adapter */
+	char paths[MAX_ADAPTERS][64];	/* while open: the adapters it's open on, /org/bluez/hciN */
+	int n_paths;
 	unsigned window;		/* seconds */
 	unsigned hold_ms;
 	int once;
@@ -226,14 +231,14 @@ static int bluez_call(struct pairing *p, const char *path, const char *iface, co
 	return r;
 }
 
-static int set_prop(struct pairing *p, const char *name, const char *type, ...)
+static int set_prop(struct pairing *p, const char *path, const char *name, const char *type, ...)
 {
 	sd_bus_error e = SD_BUS_ERROR_NULL;
 	sd_bus_message *m = NULL, *reply = NULL;
 	va_list ap;
 	int r;
 
-	r = sd_bus_message_new_method_call(p->bus, &m, "org.bluez", p->adapter,
+	r = sd_bus_message_new_method_call(p->bus, &m, "org.bluez", path,
 					   "org.freedesktop.DBus.Properties", "Set");
 	if (r >= 0)
 		r = sd_bus_message_append(m, "ss", "org.bluez.Adapter1", name);
@@ -249,20 +254,93 @@ static int set_prop(struct pairing *p, const char *name, const char *type, ...)
 	if (r >= 0)
 		r = sd_bus_call(p->bus, m, 0, &e, &reply);
 	if (r < 0)
-		plog("%s %s: %s", p->adapter, name, e.message ? e.message : strerror(-r));
+		plog("%s %s: %s", path, name, e.message ? e.message : strerror(-r));
 	sd_bus_error_free(&e);
 	sd_bus_message_unref(m);
 	sd_bus_message_unref(reply);
 	return r;
 }
 
+/* Is this BlueZ adapter (object path, Address) the one -i asked for? */
+static int adapter_wanted(const struct pairing *p, const char *path, const char *address)
+{
+	const char *base = strrchr(path, '/');
+
+	if (!p->adapter)
+		return 1;
+	if (strncmp(p->adapter, "hci", 3))
+		return !strcasecmp(address, p->adapter);	/* an address, with colons */
+	return base && !strcmp(base + 1, p->adapter);
+}
+
+/*
+ * The adapters to open pairing mode on, looked up now rather than at startup: adapters come and
+ * go (a USB dongle), and hciN numbers change. Count.
+ */
+static int find_adapters(struct pairing *p)
+{
+	sd_bus_error e = SD_BUS_ERROR_NULL;
+	sd_bus_message *m = NULL;
+	const char *path, *iface, *key, *s;
+	int r;
+
+	p->n_paths = 0;
+	r = sd_bus_call_method(p->bus, "org.bluez", "/", "org.freedesktop.DBus.ObjectManager",
+			       "GetManagedObjects", &e, &m, "");
+	if (r < 0) {
+		plog("GetManagedObjects: %s", e.message ? e.message : strerror(-r));
+		goto out;
+	}
+	if (sd_bus_message_enter_container(m, 'a', "{oa{sa{sv}}}") < 0)
+		goto out;
+	while (sd_bus_message_enter_container(m, 'e', "oa{sa{sv}}") > 0) {
+		char address[18] = "";
+		int is_adapter = 0;
+
+		if (sd_bus_message_read(m, "o", &path) < 0 ||
+		    sd_bus_message_enter_container(m, 'a', "{sa{sv}}") < 0)
+			break;
+		while (sd_bus_message_enter_container(m, 'e', "sa{sv}") > 0) {
+			if (sd_bus_message_read(m, "s", &iface) < 0)
+				break;
+			if (strcmp(iface, "org.bluez.Adapter1")) {
+				sd_bus_message_skip(m, "a{sv}");
+			} else if (sd_bus_message_enter_container(m, 'a', "{sv}") >= 0) {
+				is_adapter = 1;
+				while (sd_bus_message_enter_container(m, 'e', "sv") > 0) {
+					if (sd_bus_message_read(m, "s", &key) >= 0 && !strcmp(key, "Address") &&
+					    sd_bus_message_read(m, "v", "s", &s) >= 0)
+						snprintf(address, sizeof(address), "%s", s);
+					else
+						sd_bus_message_skip(m, "v");
+					sd_bus_message_exit_container(m);
+				}
+				sd_bus_message_exit_container(m);
+			}
+			sd_bus_message_exit_container(m);
+		}
+		sd_bus_message_exit_container(m);
+		sd_bus_message_exit_container(m);
+		if (is_adapter && p->n_paths < MAX_ADAPTERS && adapter_wanted(p, path, address))
+			snprintf(p->paths[p->n_paths++], sizeof(p->paths[0]), "%s", path);
+	}
+out:
+	sd_bus_error_free(&e);
+	sd_bus_message_unref(m);
+	return p->n_paths;
+}
+
 static void close_window(struct pairing *p, const char *why)
 {
+	int i;
+
 	if (!p->open)
 		return;
 	p->open = 0;
-	set_prop(p, "Discoverable", "b", 0);
-	set_prop(p, "Pairable", "b", 0);
+	for (i = 0; i < p->n_paths; i++) {
+		set_prop(p, p->paths[i], "Discoverable", "b", 0);
+		set_prop(p, p->paths[i], "Pairable", "b", 0);
+	}
 	bluez_call(p, "/org/bluez", "org.bluez.AgentManager1", "UnregisterAgent", "o", AGENT_PATH);
 	p->window_end = 0;
 	led_restore(p);
@@ -275,6 +353,8 @@ static void open_window(struct pairing *p)
 {
 	sd_bus_message *reply = NULL;
 	const char *owner;
+
+	int i, n;
 
 	if (p->open)
 		return;
@@ -292,6 +372,15 @@ static void open_window(struct pairing *p)
 			quit(p, 1);
 		return;
 	}
+	if (!find_adapters(p)) {
+		if (p->adapter)
+			plog("no adapter %s", p->adapter);
+		else
+			plog("no Bluetooth adapter");
+		if (p->once)
+			quit(p, 1);
+		return;
+	}
 
 	if (bluez_call(p, "/org/bluez", "org.bluez.AgentManager1", "RegisterAgent", "os",
 		       AGENT_PATH, "NoInputNoOutput") < 0) {
@@ -301,9 +390,23 @@ static void open_window(struct pairing *p)
 	}
 	bluez_call(p, "/org/bluez", "org.bluez.AgentManager1", "RequestDefaultAgent", "o", AGENT_PATH);
 	p->open = 1;
-	set_prop(p, "PairableTimeout", "u", p->window);
-	set_prop(p, "DiscoverableTimeout", "u", p->window);
-	if (set_prop(p, "Pairable", "b", 1) < 0 || set_prop(p, "Discoverable", "b", 1) < 0) {
+	/* Keep the adapters that take it; one that refuses is closed again and dropped. */
+	for (i = n = 0; i < p->n_paths; i++) {
+		const char *path = p->paths[i];
+
+		set_prop(p, path, "PairableTimeout", "u", p->window);
+		set_prop(p, path, "DiscoverableTimeout", "u", p->window);
+		if (set_prop(p, path, "Pairable", "b", 1) < 0 || set_prop(p, path, "Discoverable", "b", 1) < 0) {
+			set_prop(p, path, "Discoverable", "b", 0);
+			set_prop(p, path, "Pairable", "b", 0);
+			continue;
+		}
+		if (n != i)
+			memcpy(p->paths[n], path, sizeof(p->paths[0]));
+		n++;
+	}
+	p->n_paths = n;
+	if (!n) {
 		close_window(p, "adapter refused");
 		if (p->once)
 			quit(p, 1);
@@ -311,7 +414,23 @@ static void open_window(struct pairing *p)
 	}
 	p->window_end = now_us() + (uint64_t)p->window * 1000000;
 	led_blink(p);
-	plog("open for %us: pair from the other device now", p->window);
+	for (i = 0; i < n; i++)
+		plog("open on %s for %us: pair from the other device now", p->paths[i] + strlen("/org/bluez/"),
+		     p->window);
+}
+
+/* Is PATH a device under one of the adapters pairing mode is open on? */
+static int under_open_adapter(const struct pairing *p, const char *path)
+{
+	size_t len;
+	int i;
+
+	for (i = 0; i < p->n_paths; i++) {
+		len = strlen(p->paths[i]);
+		if (!strncmp(path, p->paths[i], len) && !strncmp(path + len, "/dev_", 5))
+			return 1;
+	}
+	return 0;
 }
 
 /* A device's Paired (or Bonded) property turned true while the window is open: done. */
@@ -319,11 +438,9 @@ static int on_props_changed(sd_bus_message *m, void *ud, sd_bus_error *err)
 {
 	struct pairing *p = ud;
 	const char *path = sd_bus_message_get_path(m), *iface, *key;
-	char prefix[80];
 	int paired = 0, v;
 
-	snprintf(prefix, sizeof(prefix), "%s/dev_", p->adapter);
-	if (!p->open || !path || strncmp(path, prefix, strlen(prefix)))
+	if (!p->open || !path || !under_open_adapter(p, path))
 		return 0;
 	if (sd_bus_message_read(m, "s", &iface) < 0 || strcmp(iface, "org.bluez.Device1"))
 		return 0;
@@ -345,7 +462,7 @@ static int on_props_changed(sd_bus_message *m, void *ud, sd_bus_error *err)
 
 		sd_bus_get_property_string(p->bus, "org.bluez", path, "org.bluez.Device1", "Alias",
 					   NULL, &alias);
-		plog("paired with %s (%s)", alias ? alias : "?", path + strlen(prefix));
+		plog("paired with %s (%s)", alias ? alias : "?", strstr(path, "/dev_") + 5);
 		free(alias);
 		close_window(p, "device paired");
 	}
@@ -557,7 +674,8 @@ static void pairing_usage(FILE *f)
 		"      --now               open pairing mode now, once, and exit\n"
 		"  -w, --window SECONDS    how long pairing mode stays open (default 120)\n"
 		"  -l, --led NAME          blink /sys/class/leds/NAME while open\n"
-		"  -i, --adapter hciN      adapter (default hci0)\n"
+		"  -i, --adapter ADAPTER   only this adapter, hciN or its address (default: every\n"
+		"                          adapter there is when pairing mode opens)\n"
 		"      --list-buttons      show input devices and their keys\n");
 }
 
@@ -576,9 +694,8 @@ int pairing_main(int argc, char **argv)
 		{ NULL, 0, NULL, 0 }
 	};
 	struct pairing p = { .window = 120, .hold_ms = 3000, .button_fd = -1, .key = -1 };
-	const char *adapter = "hci0";
-	char *button = NULL, *colon = NULL, keydesc[32] = "";
-	int grab = 1, opt, r, sfd;
+	char adapter[18] = "", *button = NULL, *colon = NULL, keydesc[32] = "", *end;
+	int grab = 1, opt, r, sfd, i;
 	sigset_t sigs;
 
 	while ((opt = getopt_long(argc, argv, "b:w:l:i:h", opts, NULL)) != -1) {
@@ -602,8 +719,26 @@ int pairing_main(int argc, char **argv)
 			snprintf(p.led, sizeof(p.led), "/sys/class/leds/%s", optarg);
 			break;
 		case 'i':
-			adapter = optarg;
+			/* hciN, or an address (colons or dashes; kept with colons, as BlueZ has it) */
+			if (!strncmp(optarg, "hci", 3) && strlen(optarg) < sizeof(adapter)) {
+				strtoul(optarg + 3, &end, 10);
+				if (end == optarg + 3 || *end)
+					goto bad_adapter;
+				strcpy(adapter, optarg);
+				break;
+			}
+			if (strlen(optarg) != 17)
+				goto bad_adapter;
+			for (i = 0; i < 17; i++) {
+				if (i % 3 == 2 ? (optarg[i] != ':' && optarg[i] != '-') : !isxdigit((unsigned char)optarg[i]))
+					goto bad_adapter;
+				adapter[i] = i % 3 == 2 ? ':' : toupper((unsigned char)optarg[i]);
+			}
+			adapter[17] = 0;
 			break;
+		bad_adapter:
+			plog("--adapter %s: not hciN or an address", optarg);
+			return 2;
 		case 'L':
 			return list_buttons();
 		case 'h':
@@ -618,7 +753,7 @@ int pairing_main(int argc, char **argv)
 		pairing_usage(stderr);
 		return 2;
 	}
-	snprintf(p.adapter, sizeof(p.adapter), "/org/bluez/%s", adapter);
+	p.adapter = adapter[0] ? adapter : NULL;
 	if (p.led[0] && access(p.led, W_OK) < 0) {
 		plog("LED %s: %s", p.led, strerror(errno));
 		p.led[0] = 0;
