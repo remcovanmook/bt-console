@@ -28,7 +28,7 @@ override CFLAGS += -DHAVE_SDBUS -DHAVE_BASU $(shell pkg-config --cflags basu 2>/
 override LDLIBS += $(shell pkg-config --libs --static basu 2>/dev/null || echo -lbasu)
 endif
 
-all: btconsole bleconsole
+all: btconsole bleconsole minigatt
 
 HDRS      := $(wildcard src/*.h)
 
@@ -38,6 +38,10 @@ btconsole: $(SRCS) $(HDRS)
 # bleconsole: the same over Bluetooth Low Energy (docs/BLE.md)
 bleconsole: $(BLE_SRCS) $(HDRS) src/ble-profiles.inc
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $(BLE_SRCS) $(LDLIBS)
+
+# minigatt: a stand-in for bluetoothd on a box that is only a console. No D-Bus.
+minigatt: src/minigatt.c $(COMMON) $(HDRS)
+	$(CC) $(CPPFLAGS) $(filter-out -DHAVE_SDBUS -DHAVE_BASU,$(CFLAGS)) $(LDFLAGS) -o $@ src/minigatt.c $(COMMON)
 
 # The init system's service files: systemd, procd (OpenWrt), openrc (Alpine, Gentoo, ...),
 # runit (Void, Artix) or sysvinit (Devuan, ...); found by looking at the running system.
@@ -120,6 +124,6 @@ uninstall:
 	for f in btconsole btconsole-pairing bleconsole; do rm -f $(DESTDIR)$(RUNIT_SVDIR)/$$f/run $(DESTDIR)$(RUNIT_SVDIR)/$$f/log/run; done
 
 clean:
-	rm -f btconsole bleconsole btconsole.service.tmp
+	rm -f btconsole bleconsole minigatt btconsole.service.tmp
 
 .PHONY: all install install-bin install-systemd install-procd install-openrc install-sysvinit install-runit install-sdp uninstall clean
