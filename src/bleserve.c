@@ -68,7 +68,10 @@ struct serve {
 	char dev[128];		/* its device's object path */
 	char peer[18];
 	int in_fd;		/* what the central writes goes in here, to the session's bridge */
+	uint16_t handle;	/* the service's first attribute handle, once bluetoothd has given it one */
 };
+
+static struct serve *serving;	/* for on_registered, which only gets an adapter's state */
 
 /* ---- bluetoothd ---- */
 
@@ -260,17 +263,28 @@ out:
 
 /* ---- registering with bluetoothd ---- */
 
+static void register_app(struct serve *s, struct adapter *a);
+
 static int on_registered(sd_bus_message *m, void *ud, sd_bus_error *err)
 {
 	int *state = ud;	/* an adapter's app or adv */
 	const sd_bus_error *e = sd_bus_message_get_error(m);
-	const char *what = sd_bus_message_get_path(m);
 
-	if (e) {
+	struct serve *s = serving;
+	struct adapter *a = NULL;
+	int i;
+
+	for (i = 0; i < s->n_adapters; i++)
+		if (state == &s->adapters[i].app)
+			a = &s->adapters[i];
+	if (e && a && s->handle) {
+		/* our handles are taken on this adapter: let bluetoothd choose */
+		s->handle = 0;
+		register_app(s, a);
+	} else if (e) {
 		*state = 0;
-		logmsg("bluetoothd refused the %s: %s", what && !strcmp(what, ADV_PATH) ? "advertisement" : "service",
-		       e->message ? e->message : e->name);
-		if (e->message && (strstr(e->message, "flag") || strstr(e->message, "No object")))
+		logmsg("bluetoothd refused the %s: %s", a ? "service" : "advertisement", e->message ? e->message : e->name);
+		if (a && e->message && (strstr(e->message, "flag") || strstr(e->message, "No object")))
 			logmsg("  (the service needs BlueZ 5.62 or later, for its encrypt-notify flag)");
 	} else {
 		*state = 2;
@@ -301,6 +315,14 @@ static void advertise_all(struct serve *s, int on)
 		advertise(s, &s->adapters[i], on);
 }
 
+static void register_app(struct serve *s, struct adapter *a)
+{
+	a->app = 1;
+	if (sd_bus_call_method_async(s->bus, NULL, "org.bluez", a->path, "org.bluez.GattManager1", "RegisterApplication",
+				     on_registered, &a->app, "oa{sv}", APP_PATH, 0) < 0)
+		a->app = 0;
+}
+
 static void add_adapter(struct serve *s, const char *path)
 {
 	const char *base = strrchr(path, '/');
@@ -324,13 +346,33 @@ static void add_adapter(struct serve *s, const char *path)
 	snprintf(a->path, sizeof(a->path), "%s", path);
 	snprintf(a->address, sizeof(a->address), "%s", address);
 	free(address);
-	a->app = 1;
-	if (sd_bus_call_method_async(s->bus, NULL, "org.bluez", path, "org.bluez.GattManager1", "RegisterApplication",
-				     on_registered, &a->app, "oa{sv}", APP_PATH, 0) < 0)
-		a->app = 0;
+	register_app(s, a);
 	if (s->pid <= 0)
 		advertise(s, a, 1);
 	logmsg("%s (%s): offering the console", base ? base + 1 : path, a->address);
+}
+
+/*
+ * bluetoothd keeps a bonded device's subscription (its CCC value) when the device disconnects.
+ * When that device comes back and subscribes, bluetoothd sees no change and doesn't call
+ * AcquireNotify: no session. Taking the service away makes bluetoothd forget the subscriptions
+ * to it, so after every session it is registered anew. bluetoothd would give it new handles each
+ * time, and a client that remembers the old ones (macOS) then writes to nothing: the service's
+ * Handle property asks for the handles it had.
+ */
+static void register_again(struct serve *s)
+{
+	struct adapter *a;
+	int i;
+
+	for (i = 0; i < s->n_adapters; i++) {
+		a = &s->adapters[i];
+		if (a->app != 2)
+			continue;
+		sd_bus_call_method_async(s->bus, NULL, "org.bluez", a->path, "org.bluez.GattManager1",
+					 "UnregisterApplication", NULL, NULL, "o", APP_PATH);
+		register_app(s, a);
+	}
 }
 
 static void remove_adapter(struct serve *s, const char *path)
@@ -430,6 +472,7 @@ static void end_session(struct serve *s, int status, int keep_link)
 	s->pid = 0;
 	if (!keep_link) {
 		disconnect(s, s->dev);	/* as closing an RFCOMM channel would: the client sees the end */
+		register_again(s);
 		advertise_all(s, 1);
 	}
 	s->dev[0] = 0;
@@ -644,10 +687,36 @@ static int get_flags(sd_bus *bus, const char *path, const char *iface, const cha
 			     sd_bus_message_append(reply, "as", 2, "notify", "encrypt-notify");
 }
 
+/* 0: bluetoothd chooses, and then sets this to what it chose. */
+static int get_handle(sd_bus *bus, const char *path, const char *iface, const char *prop, sd_bus_message *reply,
+		      void *ud, sd_bus_error *err)
+{
+	struct serve *s = ud;
+
+	return sd_bus_message_append(reply, "q", s->handle);
+}
+
+static int set_handle(sd_bus *bus, const char *path, const char *iface, const char *prop, sd_bus_message *value,
+		      void *ud, sd_bus_error *err)
+{
+	struct serve *s = ud;
+	uint16_t h;
+	int r;
+
+	if (!from_bluez(s, value))
+		return -EPERM;
+	r = sd_bus_message_read(value, "q", &h);
+	if (r < 0)
+		return r;
+	s->handle = h;
+	return 0;
+}
+
 static const sd_bus_vtable service_vtable[] = {
 	SD_BUS_VTABLE_START(0),
 	SD_BUS_PROPERTY("UUID", "s", get_uuid, 0, SD_BUS_VTABLE_PROPERTY_CONST),
 	SD_BUS_PROPERTY("Primary", "b", get_true, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+	SD_BUS_WRITABLE_PROPERTY("Handle", "q", get_handle, set_handle, 0, 0),
 	SD_BUS_VTABLE_END
 };
 
@@ -780,6 +849,8 @@ int ble_serve(int argc, char **argv)
 		{ NULL, 0, NULL, 0 }
 	};
 	struct serve s = { .storage = "/var/lib/bluetooth", .gap_ms = DEFAULT_GAP_MS, .in_fd = -1 };
+
+	serving = &s;
 	sigset_t sigs;
 	int opt, sfd, r, stop = 0;
 

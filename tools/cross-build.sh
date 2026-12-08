@@ -49,12 +49,14 @@ meson_list() {
 	printf ']'
 }
 
-# build/NAME/cc: "zig cc" for one target, with two fixes for meson (1.3) and zig (0.13):
+# build/NAME/cc: "zig cc" for one target, with fixes for meson (1.3) and zig (0.13 and later):
 #  - meson's linker check: answered as LLD, which zig links with ("zig ld" isn't recognised);
 #  - preprocessor-only runs (-E, e.g. meson's compiler probe): zig hands those to clang without
 #    translating its target and -mcpu names, which clang then rejects. They run for the same
 #    architecture without -mcpu (and x86 as x86_64 -m32): preprocessing doesn't depend on the CPU
 #    model. Compiling and linking always use the exact target and flags.
+#  - preprocessing standard input ("-", basu's errno list): zig 0.17 doesn't find the libc headers
+#    for it, so the input goes through a file.
 make_cc() {
 	name=$1 target=$2
 	shift 2
@@ -64,13 +66,27 @@ make_cc() {
 	esac
 	cat > "build/$name/cc" <<-EOF
 	#!/bin/sh
+	pp= stdin=
 	for a; do
 		case "\$a" in
 		-Wl,--version) echo "LLD 18.1.6 (compatible with GNU linkers)"; exit 0 ;;
-		-E) exec $ZIG cc -target $probe "\$@" ;;
+		-E) pp=1 ;;
+		-) stdin=1 ;;
 		esac
 	done
-	exec $ZIG cc -target $target $* "\$@"
+	[ -n "\$pp" ] || exec $ZIG cc -target $target $* "\$@"
+	[ -n "\$stdin" ] || exec $ZIG cc -target $probe "\$@"
+	tmp=\$(mktemp -d) && cat > "\$tmp/stdin.c" || exit 1
+	n=\$#
+	for a; do
+		[ "\$a" = - ] && a=\$tmp/stdin.c
+		set -- "\$@" "\$a"
+	done
+	shift "\$n"
+	$ZIG cc -target $probe "\$@"
+	rc=\$?
+	rm -rf "\$tmp"
+	exit \$rc
 	EOF
 	chmod +x "build/$name/cc"
 }

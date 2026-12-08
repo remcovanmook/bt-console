@@ -157,6 +157,7 @@ int gatt_connect(const bdaddr_t *src, const char *dst, int random)
 	const char *test = getenv("BLECONSOLE_ATT_SOCKET");
 	struct sockaddr_l2 a;
 	struct bt_security sec = { .level = BT_SECURITY_LOW };
+	struct timeval wait = { .tv_sec = GATT_CONNECT_TIMEOUT };
 	int fd, e;
 
 	if (test) {
@@ -188,8 +189,15 @@ int gatt_connect(const bdaddr_t *src, const char *dst, int random)
 		errno = EINVAL;
 		goto fail;
 	}
-	if (connect(fd, (struct sockaddr *)&a, sizeof(a)) < 0)
+	/* The kernel waits 30 to 45 s for the device's advertisement; nobody at a prompt does. */
+	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &wait, sizeof(wait));
+	if (connect(fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
+		if (errno == EINPROGRESS || errno == EAGAIN)
+			errno = ETIMEDOUT;	/* how a connect that ran into SO_SNDTIMEO ends */
 		goto fail;
+	}
+	wait.tv_sec = 0;
+	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &wait, sizeof(wait));
 	return fd;
 fail:
 	e = errno;

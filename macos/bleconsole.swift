@@ -471,8 +471,17 @@ final class Console: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
 
     func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        guard pendingServices > 0 else { return }
         pendingServices -= 1
         if pendingServices == 0 { choose(p) }
+    }
+
+    // macOS remembers a paired device's services and their handles. When the device says they have
+    // changed (a box whose bluetoothd or bleconsole restarted), what we hold is stale: look again.
+    func peripheral(_ p: CBPeripheral, didModifyServices invalidated: [CBService]) {
+        guard !ready else { return }
+        dbg("its services changed: looking again")
+        p.discoverServices(nil)
     }
 
     // Which service is the serial port: --service; else a profile; else one that looks like one.
@@ -524,6 +533,11 @@ final class Console: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
 
     func peripheral(_ p: CBPeripheral, didUpdateNotificationStateFor c: CBCharacteristic, error: Error?) {
+        if let e = error, (e as? CBATTError)?.code == .invalidHandle {
+            // Seen with a box whose service had moved: macOS looks the services up again but still
+            // writes to where the subscription descriptor used to be, whatever is asked of it.
+            fail("bleconsole: \(targetName!): turning notifications on failed: \(e.localizedDescription)\n  (macOS remembers this device's services wrongly: forget it in System Settings > Bluetooth,\n  or switch Bluetooth off and on, and pair again)", 1)
+        }
         if let e = error {
             fail("bleconsole: \(targetName!): turning notifications on failed: \(e.localizedDescription)\n  (a bleconsole server has to be in pairing mode the first time; its log says why)", 1)
         }

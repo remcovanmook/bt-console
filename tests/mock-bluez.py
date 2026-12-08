@@ -147,6 +147,9 @@ class GattManager(ServiceInterface):
     @method()
     def RegisterApplication(self, path: 'o', options: 'a{sv}'):
         pass
+    @method()
+    def UnregisterApplication(self, path: 'o'):
+        pass
 
 class AdvManager(ServiceInterface):
     def __init__(self, mock):
@@ -204,6 +207,11 @@ class Mock:
         if msg.message_type == MessageType.METHOD_CALL and msg.member in ('RegisterApplication', 'RegisterAdvertisement'):
             asyncio.ensure_future(self.registering(msg))
             return True
+        if msg.message_type == MessageType.METHOD_CALL and msg.member == 'UnregisterApplication':
+            self.subscribed = False     # the service is gone, and the subscriptions to it
+            self.log('app unregistered')
+            self.bus.send(Message.new_method_return(msg))
+            return True
 
     async def registering(self, msg):
         try:
@@ -239,7 +247,15 @@ class Mock:
 
     # --- the ATT side ---
     async def on_subscribe(self, key, on):
-        if self.dongle or not on:
+        if self.dongle:
+            return 0
+        if not on:
+            self.subscribed = False
+            return 0
+        if getattr(self, 'subscribed', False):
+            # as bluetoothd: a bonded device's subscription outlives its connection, and writing
+            # the value it already has changes nothing
+            self.log('subscribed already: no AcquireNotify')
             return 0
         sender, rx, tx = self.app
         r = await self.bus.call(Message(destination=sender, path=tx, interface='org.bluez.GattCharacteristic1',
@@ -252,6 +268,7 @@ class Mock:
         self.notify_fd.setblocking(False)
         self.loop.add_reader(self.notify_fd, self.on_notify)
         self.log('AcquireNotify: mtu %d' % r.body[1])
+        self.subscribed = True
         return 0
 
     def on_notify(self):

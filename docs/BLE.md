@@ -9,13 +9,45 @@ The two fit each other: `bleconsole NAME` connects to a box running `bleconsole 
 
 ## What is and isn't tested
 
-Read this first.
+Read this first. The radio tests were done on 2026-12-08.
 
-- **Tested:** the Linux client and the server, end to end against a mock of bluetoothd and of three kinds of adapter (`tests/ble.sh`, 28 checks, also under ASan and UBSan). The mock stands in for the radio: the ATT protocol, the D-Bus interfaces and the session are real, the L2CAP socket and bluetoothd are not.
-- **Not tested on a radio:** nothing here has run against real hardware yet. That covers the kernel's LE L2CAP socket and pairing, bluetoothd's GATT server and advertising, and every adapter in the table below.
-- **macOS client:** written, not compiled. There was no Mac to build it on.
+- **Tested against a mock:** the Linux client and the server, end to end against a mock of bluetoothd and of three kinds of adapter (`tests/ble.sh`, 28 checks, also under ASan and UBSan). The mock stands in for the radio: the ATT protocol, the D-Bus interfaces and the session are real, the L2CAP socket and bluetoothd are not.
+- **Tested on a radio, server** (BlueZ 5.85 on Ubuntu with an Intel BE200, kernel 7.0):
+  - registering the Nordic UART Service with bluetoothd and advertising it;
+  - a device that isn't bonded is refused, and its client says so;
+  - pairing with `btconsole pairing --now` from Linux (`bleconsole --encrypt`), macOS (the system's dialog) and Android;
+  - sessions from all three: login prompt, user name, `Password:`, `Login incorrect`, the prompt again; the server notices the client leaving and ends the session;
+  - session after session from the same bonded device: six pings and sessions in a row from a Mac, three sessions from a phone. This needed two fixes (below);
+  - one session at a time: while a phone had the console, a Mac's scan didn't show the box and its `ping` found nothing to connect to.
+- **Tested on a radio, Linux client:** `scan`, `scan -a`, connecting by address, `--encrypt`, a session, `ping` with a pong, and giving up after 20 s on a device that isn't there. Only a few connections in all: the adapter it ran on gave out (see below).
+- **Tested on a radio, macOS client** (macOS 26, Apple silicon): it compiles as it is (`cd macos && make`); `scan`, finding a box by name, saving it in the hosts file, pairing, sessions, `ping`, and the server's refusal of an unpaired Mac (`closed without a pong`).
+- **Tested from a phone:** Android (OnePlus 11) with the app Serial Bluetooth Terminal. It shows `78` before the prompt: what is left of the terminal-size query. `bleconsole serve --no-winsize` is for that.
+- **Airconsole:** the macOS client finds a real Airconsole in a scan, names it `airconsole`, connects and writes to it, 20 bytes a packet. Nothing came back, with nothing known to be on its serial port, so the Telnet framing is still unconfirmed (see [below](#airconsole)).
+- **Not tested on a radio yet:** the idle timeout, the enrolment passkey, iOS, `bleconsole serve` on a box without Classic Bluetooth, and the other adapters in the table below. On BlueZ 5.82 (Debian 13) only registering, advertising and refusing were tested, before the two boards it ran on had trouble.
 - **Windows client:** compiles and links for x64 and arm64; never run.
-- **Airconsole:** its protocol comes from reading the vendor's iOS SDK, not from a device (see [below](#airconsole)).
+
+### What the radio tests found
+
+- **Only the first session of a bonded device worked** (fixed). bluetoothd keeps a bonded device's subscription when it disconnects; when the device comes back and subscribes again, bluetoothd sees no change and doesn't ask the server for a notification socket, so no session started. `bleconsole serve` now registers its service anew after every session, which makes bluetoothd forget the subscriptions. The mock behaves like bluetoothd in this now.
+- **The service's handles moved at each registration** (fixed), and macOS remembers a paired device's handles. After one connection that broke off, a Mac kept writing its subscription to where it used to be (`The handle is invalid`), even after looking the services up again, until the box was forgotten on the Mac and paired anew. The service now asks bluetoothd for the handles it had (its `Handle` property), so they stay the same for as long as bluetoothd runs. After a restart of bluetoothd they can differ; the macOS client then says what to do.
+- **A Mac that is paired for btconsole** can't pair for bleconsole with the same adapter. macOS derives a Low Energy key from the classic pairing and uses it; the box has no such key, and macOS gives up with `Peer removed pairing information`. Forget the box in the Mac's Bluetooth settings, then connect during pairing mode.
+- **Pairing again** with a device the box still knows is refused by bluetoothd (`JustWorksRepairing` is `never` by default): the client sees `Encryption is insufficient`. Remove it on the box first (`btconsole devices remove NAME`), then pair during pairing mode.
+- **A phone that isn't paired** and connects outside pairing mode is dropped; Android apps report that as GATT status 19.
+- **`--encrypt` during pairing mode** paired, but that first connection then dropped (`the link dropped`); connecting again worked. Not looked into yet.
+- **The Linux client's connect** had no limit of its own and took up to 45 s to fail; it gives up after 20 s now, as the macOS client does.
+- **A connection right after pairing** was cut off once (`closed without a pong`): the Mac came back while bluetoothd was still busy with the pairing and hadn't yet taken the service's new registration. The next one worked.
+- **Connecting takes 2 to 5 s from a Mac**, and now and then one attempt fails with `Failed to encrypt the connection`; the next one works. Not looked into.
+- **The advertised name** can be shorter than the box's: `NanoPi-R76S` was advertised as `NanoPi-R76`, since the 128-bit service UUID leaves little room in an advertisement. A unique part of the name is enough for `bleconsole NAME`.
+- **A stale advertisement:** once, after the server was stopped while bluetoothd was busy, bluetoothd kept advertising the service with nothing behind it until it was restarted. Seen once, cause unknown.
+
+### Controllers that had trouble
+
+None of this is known to be bleconsole's fault, but it happened while it ran. Try it on a box you can reach another way first.
+
+- **NanoPi R76S** (on-board Realtek on a UART, `hci_uart_h5`, vendor kernel 6.1.118): after one incoming connection that failed, the box was no longer seen in scans although bluetoothd still listed the advertisement as active. When the server stopped and bluetoothd turned the advertisement off (`LE Set Extended Advertising Enable`), the controller reset itself (`hci0: Peer device has reset`, `hardware error 0x00`). The kernel brought it back, and `btconsole serve` kept listening.
+- **BPI-R4** (RTL8851BU USB stick, Wi-Fi and Bluetooth in one, kernel 6.18 with `rtw89_usb`): shortly after pairing mode opened and a Mac connected over LE, the kernel stalled and the watchdog rebooted the box. The saved console log shows `rtw89`'s Bluetooth coexistence code doing a USB transfer from inside `ieee80211_iterate_stations_atomic` (`_run_coex` → `rtw89_tx_time_iter` → `rtw89_usb_ops_read32` → `usb_control_msg`), then RCU stalls. That points at the Wi-Fi driver, with the stick's Wi-Fi side associated at the time, not at bleconsole; it has not been reproduced or confirmed.
+- **A "CSR" USB dongle** (`0a12:0001`, a clone that reports Bluetooth 5.3): as a client it paired and ran a session, then its scanner got stuck and every later connect failed (`LE Set Scan Parameters`: `Command Disallowed`). As a server it can't advertise at all (`LE Set Scan Response Data`: `Command Disallowed`), and bluetoothd then takes 25 s to refuse the service. After bluetoothd was restarted, every connection from it was dropped at once by the other side's kernel (`LE Read Remote Used Features`: `Unsupported Remote Feature`) and the dongle fell off the USB bus and came back each time. Don't judge bleconsole by one of these.
+- **A connect at -85 dBm** (BPI-R4 to NanoPi) failed with `Function not implemented`: that is how the kernel reports an HCI status it has no error number for, most likely the connection failing to establish.
 
 ## Adapters it knows
 
@@ -51,7 +83,7 @@ bleconsole --raw airconsole-4f         # plain bytes, if this is wrong for your 
 
 It takes writes with a response, 20 bytes at a time, and needs no pairing.
 
-This was worked out by disassembling the vendor's iOS SDK (version 1.51), not by watching a device. If it misbehaves, `--raw` and a capture (`btmon`) will tell which part is wrong.
+This was worked out by disassembling the vendor's iOS SDK (version 1.51), not by watching a device. A real one has since been found, recognised and connected to, but without an answer from its serial line. If it misbehaves, `--raw` and a capture (`btmon`) will tell which part is wrong.
 
 ## The client
 
@@ -89,7 +121,7 @@ sudo systemctl enable --now bleconsole     # or: the installer with --ble
 **Pairing** is btconsole's: `sudo btconsole pairing --now` opens pairing mode, `btconsole devices` lists and removes devices, `btconsole passkey` sets the enrolment passkey. Both characteristics need an encrypted link, and a device that isn't bonded is refused. Pair from the client:
 
 - **Linux:** `bleconsole --encrypt NAME` during pairing mode.
-- **macOS, iOS:** connect during pairing mode; the system asks.
+- **macOS, iOS:** connect during pairing mode; the system asks. A Mac that is already paired with the box for btconsole has to forget it first (System Settings → Bluetooth).
 - **Windows:** add the box in Settings during pairing mode.
 
 **From a phone:** any BLE terminal app that knows the Nordic UART Service. Apps that show the terminal-size query as text: `bleconsole serve --no-winsize`.
@@ -113,7 +145,7 @@ What remains: if something else on the box advertises (another GATT service, an 
 bluetoothd ── datagram sockets ── bridge ── stream socket ── session (pty, getty)
 ```
 
-`AcquireNotify` on the TX characteristic starts a session: bluetoothd hands over a socket and the MTU. A bridge process (`src/blebridge.c`) turns the session's byte stream into packets of at most MTU − 3 bytes, 8 ms apart (`--gap`), since bluetoothd drops notifications when its queue is full and doesn't say so. The session itself is btconsole's (`src/session.c`): pty, getty, terminal size, idle timeout, ping, enrolment passkey. When it ends, the device is disconnected and the advertisement returns.
+`AcquireNotify` on the TX characteristic starts a session: bluetoothd hands over a socket and the MTU. A bridge process (`src/blebridge.c`) turns the session's byte stream into packets of at most MTU − 3 bytes, 8 ms apart (`--gap`), since bluetoothd drops notifications when its queue is full and doesn't say so. The session itself is btconsole's (`src/session.c`): pty, getty, terminal size, idle timeout, ping, enrolment passkey. When it ends, the device is disconnected, the service is registered anew with the handles it had (bluetoothd would otherwise remember the device's subscription and not start its next session) and the advertisement returns.
 
 Throughput is a few kB/s at best: enough for a console, slow for `dmesg`.
 

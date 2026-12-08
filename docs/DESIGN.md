@@ -142,7 +142,7 @@ The console over Bluetooth Low Energy is a second binary, `bleconsole`, that sha
 
 ## Tested on
 
-`bleconsole` isn't in this list yet: see [BLE.md](BLE.md#what-is-and-isnt-tested).
+This list is `btconsole`'s. `bleconsole serve` was tested on a radio with BlueZ 5.85 and an Intel BE200 (Ubuntu, kernel 7.0), with pairing and repeated sessions from the Linux client, macOS 26 and an Android phone. The two boards below both had controller or driver trouble with Low Energy: see [BLE.md](BLE.md#what-is-and-isnt-tested).
 
 **Servers:**
 
