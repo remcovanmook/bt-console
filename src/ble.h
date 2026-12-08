@@ -21,6 +21,17 @@
 #define BDADDR_LE_RANDOM	0x02
 #define L2CAP_CID_ATT		4
 
+/*
+ * The console on an L2CAP channel (LE credit-based flow control) instead of the GATT service: a
+ * stream as RFCOMM gives, with flow control, and a session for each connection. bleconsole serve
+ * names its PSM in a characteristic of its service, the UUID Apple defined for that; a client that
+ * finds it opens the channel and leaves the service's notifications alone.
+ */
+#define BLE_PSM_UUID		"abdd3056-28fa-441d-a470-55a75a52553a"
+#define BLE_DEFAULT_PSM		0xc3	/* LE's dynamic PSMs are 0x80 to 0xff */
+/* A channel to PSM of DST, encrypted (which pairs if needed). fd, or -errno. BLECONSOLE_COC_SOCKET: tests/. */
+int ble_channel_connect(const bdaddr_t *src, const char *dst, int random, unsigned psm);
+
 /* ---- UUIDs: 16 bytes, in the order they're written ---- */
 
 /* "6e400001-b5a3-f393-e0a9-e50e24dcca9e", or 4 or 8 hex digits for a Bluetooth SIG one; 0 or -1. */
@@ -47,6 +58,7 @@ struct gatt_want {
 	const char *service, *write, *notify;	/* or these UUIDs, for an adapter we don't know */
 	int raw;				/* plain bytes, even where the profile says Telnet */
 	long baud;				/* for a Telnet adapter: set the serial line to this */
+	int no_channel;				/* use the GATT service even where an L2CAP channel is offered */
 };
 
 struct gatt {
@@ -58,6 +70,8 @@ struct gatt {
 	size_t chunk;		/* most bytes in one write */
 	struct telnet *telnet;	/* NULL: plain bytes */
 	char profile[40];
+	unsigned psm;		/* the device offers the console on this L2CAP channel: nothing was subscribed */
+	int stream;		/* fd is that channel now, a byte stream, not the ATT channel */
 	uint8_t q[8192];	/* what arrived while we waited for an answer to a request */
 	size_t qlen;
 	int att_error;		/* the code of the last ATT error response */

@@ -11,7 +11,7 @@ The two fit each other: `bleconsole NAME` connects to a box running `bleconsole 
 
 Read this first. The radio tests were done on 2026-12-08.
 
-- **Tested against a mock:** the Linux client and the server, end to end against a mock of bluetoothd and of three kinds of adapter (`tests/ble.sh`, 28 checks, also under ASan and UBSan). The mock stands in for the radio: the ATT protocol, the D-Bus interfaces and the session are real, the L2CAP socket and bluetoothd are not.
+- **Tested against a mock:** the Linux client and the server, end to end against a mock of bluetoothd and of three kinds of adapter (`tests/ble.sh`, 42 checks; those for the service also ran under ASan and UBSan, before the channel's were added). For the L2CAP channel a Unix socket stands in. The mock stands in for the radio: the ATT protocol, the D-Bus interfaces and the session are real, the L2CAP socket and bluetoothd are not.
 - **Tested on a radio, server** (BlueZ 5.85 on Ubuntu with an Intel BE200, kernel 7.0):
   - registering the Nordic UART Service with bluetoothd and advertising it;
   - a device that isn't bonded is refused, and its client says so;
@@ -19,6 +19,7 @@ Read this first. The radio tests were done on 2026-12-08.
   - sessions from all three: login prompt, user name, `Password:`, `Login incorrect`, the prompt again; the server notices the client leaving and ends the session;
   - session after session from the same bonded device: six pings and sessions in a row from a Mac, three sessions from a phone. This needed two fixes (below);
   - one session at a time: while a phone had the console, a Mac's scan didn't show the box and its `ping` found nothing to connect to.
+- **Tested on a radio, the L2CAP channel** (same server; macOS 26 client): reading the PSM and opening the channel, `ping`, login sessions, two sessions at once on their own ptys (both from the one Mac), and the service still working next to it with `--no-channel`. An unpaired NanoPi was turned away by the kernel (`Connection refused - insufficient encryption`), and its attempt to pair outside pairing mode failed. Not tested: two different devices in sessions at once, and the Linux client on the channel other than against the mock.
 - **Tested on a radio, Linux client:** `scan`, `scan -a`, connecting by address, `--encrypt`, a session, `ping` with a pong, and giving up after 20 s on a device that isn't there. Only a few connections in all: the adapter it ran on gave out (see below).
 - **Tested on a radio, macOS client** (macOS 26, Apple silicon): it compiles as it is (`cd macos && make`); `scan`, finding a box by name, saving it in the hosts file, pairing, sessions, `ping`, and the server's refusal of an unpaired Mac (`closed without a pong`).
 - **Tested from a phone:** Android (OnePlus 11) with the app Serial Bluetooth Terminal. It shows `78` before the prompt: what is left of the terminal-size query. `bleconsole serve --no-winsize` is for that.
@@ -38,7 +39,7 @@ Read this first. The radio tests were done on 2026-12-08.
 - **A phone that isn't paired** and connects outside pairing mode is dropped; Android apps report that as GATT status 19.
 - **`--encrypt` during pairing mode** paired, but that first connection then dropped (`the link dropped`); connecting again worked. Not looked into yet.
 - **The Linux client's connect** had no limit of its own and took up to 45 s to fail; it gives up after 20 s now, as the macOS client does.
-- **A connection right after pairing** was cut off once (`closed without a pong`): the Mac came back while bluetoothd was still busy with the pairing and hadn't yet taken the service's new registration. The next one worked.
+- **A session through the service that starts within a moment of the last one ending** can be cut off (`closed without a pong`): the device is back before bluetoothd has taken the service's new registration, gets its session from the old one, and loses it when that goes. Seen right after pairing and with two pings in a row; the next one worked. The L2CAP channel has no such moment.
 - **Connecting takes 2 to 5 s from a Mac**, and now and then one attempt fails with `Failed to encrypt the connection`; the next one works. Not looked into.
 - **The advertised name** can be shorter than the box's: `NanoPi-R76S` was advertised as `NanoPi-R76`, since the 128-bit service UUID leaves little room in an advertisement. A unique part of the name is enough for `bleconsole NAME`.
 - **A stale advertisement:** once, after the server was stopped while bluetoothd was busy, bluetoothd kept advertising the service with nothing behind it until it was restarted. Seen once, cause unknown.
@@ -105,6 +106,7 @@ bleconsole ping nanopi          # is a bleconsole server there? (a serial adapte
 | Finding devices | `bleconsole scan`, through bluetoothd | `bleconsole scan` | add the device in Settings first; `bleconsole --list` |
 | A device is known by | address, `public` or `random` | a UUID macOS makes up, valid on that Mac only | address |
 | Packet size | what the two agree on, up to 514 bytes | what macOS agreed on | 20 bytes |
+| A `bleconsole serve` | its L2CAP channel | its L2CAP channel | its service |
 | Hosts file | `name address public\|random [profile]` | `name ID [profile]` | `name address [profile]` |
 
 **Linux.** The connection doesn't go through bluetoothd: `bleconsole` opens the ATT channel itself, as `gatttool` did. That needs no D-Bus for a session (a `DBUS=0` build still connects by address), always uses the LE side of a dual-mode box, and gives writes real backpressure. bluetoothd is only asked for scans and names. A device that wants an encrypted link gets one when it says so; `--encrypt` asks first. A random address that isn't in bluetoothd's cache needs `-r`. `--pace MS` slows pasted text down for adapters that drop it.
@@ -135,7 +137,25 @@ sudo systemctl enable --now bleconsole     # or: the installer with --ble
 
 **Options** go in `BLECONSOLE_OPTS` in `/etc/default/btconsole` (OpenRC: `/etc/conf.d/bleconsole`; OpenWrt: `option ble '1'` and `ble_opts` in `/etc/config/btconsole`). `bleconsole serve --help` lists them.
 
-### One session, and no other central
+### The L2CAP channel: bleconsole's own clients
+
+Next to the service, `bleconsole serve` listens on an L2CAP channel (LE credit-based flow control, PSM `0xc3`; `--psm N` picks another, `--psm 0` turns it off), as `btconsole serve` listens on an RFCOMM channel. It names the PSM in a third characteristic of its service, under the UUID Apple defined for that (`abdd3056-28fa-441d-a470-55a75a52553a`). `bleconsole` on Linux and macOS reads it and opens the channel instead of subscribing; a phone app or the Windows client doesn't know it and uses the service as before.
+
+What the channel gives:
+
+- **a session for each connection**, eight at most, where the service has one;
+- **a stream with flow control** straight into the session: no packets to cut output into, no bridge process, nothing lost when output comes fast;
+- **none of the service's state in bluetoothd:** no subscription that a bonded device's next session trips over, no handles a Mac can remember wrongly;
+- **a quick start:** from a Mac that is paired, 150 to 500 ms to connect, against 2 to 5 s through the service.
+
+The kernel only accepts the channel on an encrypted link, and `bleconsole serve` checks, as for the service, that the device is bonded. `bleconsole --no-channel NAME` uses the service all the same.
+
+The two don't mix: while sessions are open on the channel a session through the service is refused, since it would take the advertisement away and disconnect the other devices; while the service has its session, the channel refuses.
+
+### The service: one session, and no other central
+
+This is about sessions through the GATT service: phone apps, the Windows client, `--no-channel`.
+
 
 Before BlueZ 5.69, bluetoothd's GATT server has one notification stream per characteristic, not per device: every central that subscribed receives what a session prints. From 5.69 on each device gets its own, but a second session still can't be had (see below). `bleconsole serve` therefore:
 
@@ -156,7 +176,7 @@ bluetoothd ── datagram sockets ── bridge ── stream socket ── ses
 
 `AcquireNotify` on the TX characteristic starts a session: bluetoothd hands over a socket and the MTU. A bridge process (`src/blebridge.c`) turns the session's byte stream into packets of at most MTU − 3 bytes, 8 ms apart (`--gap`), since bluetoothd drops notifications when its queue is full and doesn't say so. The session itself is btconsole's (`src/session.c`): pty, getty, terminal size, idle timeout, ping, enrolment passkey. When it ends, the device is disconnected, the service is registered anew with the handles it had, which it keeps in `/var/lib/btconsole/ble-handle` (bluetoothd would otherwise remember the device's subscription and not start its next session) and the advertisement returns.
 
-Throughput is a few kB/s at best: enough for a console, slow for `dmesg`.
+Throughput through the service is a few kB/s at best: enough for a console, slow for `dmesg`. On the L2CAP channel a session is `btconsole`'s without anything in between; a Mac took 1 MB from it at 10.8 kB/s, held back by the few credits macOS hands out.
 
 ## Tests
 

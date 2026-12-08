@@ -55,8 +55,9 @@ class Gatt:
 
 class Att:
     """One ATT client on the Unix socket."""
-    def __init__(self, conn, gatt, on_write, on_subscribe):
+    def __init__(self, conn, gatt, on_write, on_subscribe, on_read=None):
         self.conn, self.gatt, self.on_write, self.on_subscribe = conn, gatt, on_write, on_subscribe
+        self.on_read = on_read
         self.mtu = 23
 
     def err(self, op, handle, code):
@@ -101,6 +102,15 @@ class Att:
                 self.conn.send(bytes([0x05, 1]) + out)
             else:
                 self.err(op, start, 0x0a)
+        elif op == 0x0a:
+            handle = struct.unpack('<H', p[1:3])[0]
+            for decl, props, val, uuid, key in g.chars:
+                if val == handle and props & 0x02 and self.on_read:
+                    v = await self.on_read(key)
+                    if v is not None:
+                        self.conn.send(b'\x0b' + v)
+                        return
+            self.err(op, handle, 0x02)
         elif op in (0x12, 0x52):
             handle, value = struct.unpack('<H', p[1:3])[0], p[3:]
             if handle in g.attrs:
@@ -243,9 +253,26 @@ class Mock:
         tx = [p for p, c in chars.items() if 'notify' in c[1]][0]
         self.log('app registered: service %s, rx %s, tx %s acquired=%s' % (service, chars[rx][1], chars[tx][1], chars[tx][2]))
         self.app = (sender, rx, tx)
-        self.gatt = Gatt(service, [(chars[rx][0], 0x0c, 'rx'), (chars[tx][0], 0x10, 'tx')])
+        table = [(chars[rx][0], 0x0c, 'rx'), (chars[tx][0], 0x10, 'tx')]
+        rd = [p for p, c in chars.items() if 'read' in c[1]]
+        self.psm_path = rd[0] if rd else None
+        if rd:
+            table.append((chars[rd[0]][0], 0x02, 'psm'))
+            self.log('app has a readable characteristic %s %s' % (chars[rd[0]][0], chars[rd[0]][1]))
+        self.gatt = Gatt(service, table)
 
     # --- the ATT side ---
+    async def on_read(self, key):
+        if self.dongle or key != 'psm' or not getattr(self, 'psm_path', None):
+            return None
+        r = await self.bus.call(Message(destination=self.app[0], path=self.psm_path, interface='org.bluez.GattCharacteristic1',
+                                        member='ReadValue', signature='a{sv}', body=[{'device': Variant('o', DEV)}]))
+        if r.message_type != MessageType.METHOD_RETURN:
+            self.log('ReadValue refused: %s' % r.error_name)
+            return None
+        self.log('ReadValue: %s' % bytes(r.body[0]).hex())
+        return bytes(r.body[0])
+
     async def on_subscribe(self, key, on):
         if self.dongle:
             return 0
@@ -341,7 +368,7 @@ class Mock:
             conn.close()
             return
         self.gatt.cccd = {}
-        self.att = Att(conn, self.gatt, self.on_write, self.on_subscribe)
+        self.att = Att(conn, self.gatt, self.on_write, self.on_subscribe, self.on_read)
         self.device.connected = True
         self.log('central connected')
         self.loop.add_reader(conn, self.on_pdu, conn)

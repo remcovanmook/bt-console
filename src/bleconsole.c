@@ -242,6 +242,32 @@ static int open_target(struct target *t, struct gatt *g, int quiet)
 		close(fd);
 		return -1;
 	}
+	if (g->psm) {
+		/* the console on an L2CAP channel: open it on the link the ATT channel holds, then let that go */
+		int c = ble_channel_connect(t->adapter ? &src : NULL, t->host.address, t->host.random, g->psm);
+
+		if (c >= 0) {
+			close(fd);
+			g->fd = c;
+			g->stream = 1;
+			g->qlen = 0;
+		} else {
+			if (!quiet)
+				fprintf(stderr, "[bleconsole] its L2CAP channel (PSM 0x%02x) doesn't open: %s. Using the service\r\n",
+					g->psm, c == -ENOSYS || c == -ECONNABORTED ? "refused; is this device paired with it?" :
+					strerror(-c));
+			t->want.no_channel = 1;
+			g->psm = 0;
+			if (gatt_setup(g, &t->want) < 0) {
+				if (quiet)
+					printf("%s (%s) answers, but: %s\n", t->name, t->host.address, g->err);
+				else
+					fprintf(stderr, "bleconsole: %s: %s\n", t->host.address, g->err);
+				close(fd);
+				return -1;
+			}
+		}
+	}
 	if (t->save) {
 		hosts_add(t->name, t->host.address, t->host.random, g->profile, "found in a scan");
 		t->save = 0;
@@ -276,7 +302,8 @@ static void usage(FILE *f)
 		"      --raw              Airconsole: plain bytes, no Telnet\n"
 		"      --encrypt          ask for an encrypted link first (pairs if needed)\n"
 		"      --pace MS          wait MS after each packet sent, for an adapter that drops pasted text\n"
-		"      --no-cr            don't send a CR on connecting\n");
+		"      --no-cr            don't send a CR on connecting\n"
+		"      --no-channel       a bleconsole server: its GATT service, not its L2CAP channel\n");
 }
 
 static const struct option client_opts[] = {
@@ -291,6 +318,7 @@ static const struct option client_opts[] = {
 	{ "encrypt", no_argument, NULL, 'E' },
 	{ "pace", required_argument, NULL, 'P' },
 	{ "no-cr", no_argument, NULL, 'C' },
+	{ "no-channel", no_argument, NULL, 'L' },
 	{ "count", required_argument, NULL, 'c' },
 	{ "help", no_argument, NULL, 'h' },
 	{ NULL, 0, NULL, 0 }
@@ -323,6 +351,7 @@ static int parse_client(int argc, char **argv, struct target *t, int *count)
 		case 'E': t->encrypt = 1; break;
 		case 'P': t->pace_ms = atoi(optarg); break;
 		case 'C': t->no_cr = 1; break;
+		case 'L': t->want.no_channel = 1; break;
 		case 'c':
 			if (!count)
 				return -1;
@@ -373,8 +402,11 @@ static int client_main(int argc, char **argv)
 		return 2;
 	if (open_target(&t, &g, 0) < 0)
 		return 1;
-	fprintf(stderr, "[bleconsole] connected to %s (%s, %u bytes a packet); ~. to quit\r\n", t.host.address,
-		g.profile, (unsigned)g.chunk);
+	if (g.stream)
+		fprintf(stderr, "[bleconsole] connected to %s (its L2CAP channel); ~. to quit\r\n", t.host.address);
+	else
+		fprintf(stderr, "[bleconsole] connected to %s (%s, %u bytes a packet); ~. to quit\r\n", t.host.address,
+			g.profile, (unsigned)g.chunk);
 	if (!t.no_cr)
 		gatt_send(&g, "\r", 1);
 	io = gatt_console(&g);
@@ -395,7 +427,7 @@ static int ping_once(struct target *t, long *connect_ms)
 	if (open_target(t, &g, 1) < 0)
 		return 0;
 	t1 = now_ms();
-	printf("connected to %s (%s, %s) in %ld ms\n", t->name, t->host.address, g.profile, t1 - t0);
+	printf("connected to %s (%s, %s) in %ld ms\n", t->name, t->host.address, g.stream ? "L2CAP channel" : g.profile, t1 - t0);
 	gatt_send(&g, PING_MARKER, sizeof(PING_MARKER) - 1);
 	end = t1 + PING_REPLY_MS;
 	line[0] = 0;

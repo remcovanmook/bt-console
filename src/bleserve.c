@@ -30,6 +30,7 @@
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -43,7 +44,10 @@
 #define SVC_PATH	APP_PATH "/service0"
 #define RX_PATH		SVC_PATH "/rx"
 #define TX_PATH		SVC_PATH "/tx"
+#define PSM_PATH	SVC_PATH "/psm"
 #define ADV_PATH	"/org/btconsole/bleadv"
+
+#define MAX_CHANNELS	8	/* sessions on L2CAP channels at once */
 
 #define MAX_ADAPTERS	8
 #define DEFAULT_GAP_MS	8
@@ -71,6 +75,12 @@ struct serve {
 	char peer[18];
 	int in_fd;		/* what the central writes goes in here, to the session's bridge */
 	uint16_t handle;	/* the service's first attribute handle, once bluetoothd has given it one */
+	/* the L2CAP channel: a listening socket, and a process for each session on it */
+	unsigned psm;		/* 0: none */
+	int chan_fd;
+	pid_t chan[MAX_CHANNELS];
+	char chan_peer[MAX_CHANNELS][18];
+	int n_chan;
 };
 
 static struct serve *serving;	/* for on_registered, which only gets an adapter's state */
@@ -572,6 +582,13 @@ static int tx_acquire_notify(sd_bus_message *m, void *ud, sd_bus_error *err)
 		kill(s->pid, SIGTERM);
 		reap(s, 1, 1);
 	}
+	if (s->n_chan > 0) {
+		/* a session here would take the advertisement away and drop the other devices */
+		logmsg("%s: refused: %d session%s open on the L2CAP channel", address, s->n_chan, s->n_chan > 1 ? "s" : "");
+		r = sd_bus_reply_method_errorf(m, "org.bluez.Error.NotPermitted", "in use");
+		free(address);
+		return r;
+	}
 	if (s->pid > 0) {
 		logmsg("%s: refused: %s has the console", address, s->peer);
 		r = sd_bus_reply_method_errorf(m, "org.bluez.Error.NotPermitted", "in use");
@@ -688,7 +705,7 @@ static int get_uuid(sd_bus *bus, const char *path, const char *iface, const char
 	uint8_t b[16];
 
 	uuid_parse(!strcmp(path, SVC_PATH) ? s->profile->service : !strcmp(path, RX_PATH) ? s->profile->write :
-		   s->profile->notify, b);
+		   !strcmp(path, PSM_PATH) ? BLE_PSM_UUID : s->profile->notify, b);
 	uuid_str(b, u);
 	return sd_bus_message_append(reply, "s", u);
 }
@@ -717,6 +734,9 @@ static int get_flags(sd_bus *bus, const char *path, const char *iface, const cha
 {
 	struct serve *s = ud;
 
+	if (!strcmp(path, PSM_PATH))
+		return s->insecure ? sd_bus_message_append(reply, "as", 1, "read") :
+				     sd_bus_message_append(reply, "as", 2, "read", "encrypt-read");
 	if (!strcmp(path, RX_PATH))
 		return s->insecure ? sd_bus_message_append(reply, "as", 2, "write", "write-without-response") :
 				     sd_bus_message_append(reply, "as", 3, "write", "write-without-response", "encrypt-write");
@@ -767,6 +787,146 @@ static const sd_bus_vtable rx_vtable[] = {
 	SD_BUS_METHOD("WriteValue", "aya{sv}", "", rx_write_value, 0),
 	SD_BUS_VTABLE_END
 };
+
+/* ---- the L2CAP channel ---- */
+
+/* The PSM, for a client that would rather have a channel than the service: 2 bytes, low first. */
+static int psm_read_value(sd_bus_message *m, void *ud, sd_bus_error *err)
+{
+	struct serve *s = ud;
+	uint8_t v[2] = { s->psm & 0xff, s->psm >> 8 };
+	sd_bus_message *reply = NULL;
+	int r;
+
+	if (!from_bluez(s, m))
+		return sd_bus_reply_method_errorf(m, "org.bluez.Error.NotPermitted", "not bluetoothd");
+	r = sd_bus_message_new_method_return(m, &reply);
+	if (r >= 0)
+		r = sd_bus_message_append_array(reply, 'y', v, sizeof(v));
+	if (r >= 0)
+		r = sd_bus_send(NULL, reply, NULL);
+	sd_bus_message_unref(reply);
+	return r;
+}
+
+static const sd_bus_vtable psm_vtable[] = {
+	SD_BUS_VTABLE_START(0),
+	SD_BUS_PROPERTY("UUID", "s", get_uuid, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+	SD_BUS_PROPERTY("Service", "o", get_service, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+	SD_BUS_PROPERTY("Flags", "as", get_flags, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+	SD_BUS_METHOD("ReadValue", "a{sv}", "ay", psm_read_value, 0),
+	SD_BUS_VTABLE_END
+};
+
+/* Listen as btconsole does for RFCOMM. The kernel sees to it that the link is encrypted. */
+static int chan_listen(struct serve *s)
+{
+	const char *test = getenv("BLECONSOLE_COC_SOCKET");
+	struct bt_security sec = { .level = s->insecure ? BT_SECURITY_LOW : BT_SECURITY_MEDIUM };
+	struct sockaddr_l2 a;
+	int fd;
+
+	if (test) {
+		struct sockaddr_un un = { .sun_family = AF_UNIX };
+
+		snprintf(un.sun_path, sizeof(un.sun_path), "%s", test);
+		unlink(test);
+		fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		if (fd < 0 || bind(fd, (struct sockaddr *)&un, sizeof(un)) < 0 || listen(fd, 4) < 0) {
+			logmsg("%s: %s", test, strerror(errno));
+			if (fd >= 0)
+				close(fd);
+			return -1;
+		}
+		return fd;
+	}
+	fd = socket(AF_BLUETOOTH, SOCK_STREAM | SOCK_CLOEXEC, BTPROTO_L2CAP);
+	if (fd < 0)
+		return -1;
+	memset(&a, 0, sizeof(a));
+	a.l2_family = AF_BLUETOOTH;
+	a.l2_psm = htole16(s->psm);
+	a.l2_bdaddr_type = BDADDR_LE_PUBLIC;
+	/* an adapter named by address: only connections to it. hciN: its address now, if it is there */
+	if (s->want_adapter)
+		bt_adapter_address(s->want_adapter, &a.l2_bdaddr);
+	if (bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0 ||
+	    setsockopt(fd, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec)) < 0 || listen(fd, 4) < 0) {
+		logmsg("L2CAP channel on PSM 0x%02x: %s: the GATT service only", s->psm, strerror(errno));
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+static void chan_accept(struct serve *s)
+{
+	const char *test = getenv("BLECONSOLE_COC_SOCKET");
+	struct sockaddr_l2 peer, local;
+	socklen_t len = sizeof(peer);
+	struct adapter *a = NULL;
+	char who[18], here[18];
+	pid_t pid;
+	int c, i;
+
+	c = accept4(s->chan_fd, test ? NULL : (struct sockaddr *)&peer, test ? NULL : &len, SOCK_CLOEXEC);
+	if (c < 0)
+		return;
+	if (test) {
+		/* the mock's one device, on the first adapter */
+		snprintf(who, sizeof(who), "%s", getenv("BLECONSOLE_COC_PEER") ? getenv("BLECONSOLE_COC_PEER") : "AA:BB:CC:00:00:01");
+		a = s->n_adapters ? &s->adapters[0] : NULL;
+	} else {
+		ba2str(&peer.l2_bdaddr, who);
+		len = sizeof(local);
+		if (getsockname(c, (struct sockaddr *)&local, &len) == 0) {
+			ba2str(&local.l2_bdaddr, here);
+			for (i = 0; i < s->n_adapters; i++)
+				if (!strcasecmp(s->adapters[i].address, here))
+					a = &s->adapters[i];
+		}
+	}
+	if (!a) {
+		logmsg("%s: refused: a channel to an adapter the console isn't offered on", who);
+	} else if (!s->insecure && !bonded(s, a, who)) {
+		logmsg("%s: refused: not paired with this adapter (no stored key)", who);
+	} else if (s->pid != 0) {
+		logmsg("%s: refused: %s has the console, through the GATT service", who, s->peer);
+	} else if (s->n_chan == MAX_CHANNELS) {
+		logmsg("%s: refused: %d sessions open already", who, s->n_chan);
+	} else {
+		pid = fork();
+		if (pid == 0) {
+			close(sd_bus_get_fd(s->bus));	/* not ours: no sd-bus calls in this process */
+			close(s->chan_fd);
+			session(c, who, s->command, s->n_chan);
+		}
+		if (pid > 0) {
+			s->chan[s->n_chan] = pid;
+			snprintf(s->chan_peer[s->n_chan], sizeof(s->chan_peer[0]), "%s", who);
+			s->n_chan++;
+			logmsg("%s: connected on the L2CAP channel (%d session%s)", who, s->n_chan, s->n_chan > 1 ? "s" : "");
+		} else {
+			logmsg("%s: fork: %s", who, strerror(errno));
+		}
+	}
+	close(c);
+}
+
+static void chan_reap(struct serve *s)
+{
+	int i;
+
+	for (i = 0; i < s->n_chan; )
+		if (waitpid(s->chan[i], NULL, WNOHANG) == s->chan[i]) {
+			logmsg("%s: session over", s->chan_peer[i]);
+			s->n_chan--;
+			s->chan[i] = s->chan[s->n_chan];
+			memcpy(s->chan_peer[i], s->chan_peer[s->n_chan], sizeof(s->chan_peer[0]));
+		} else {
+			i++;
+		}
+}
 
 static const sd_bus_vtable tx_vtable[] = {
 	SD_BUS_VTABLE_START(0),
@@ -894,11 +1054,13 @@ static void serve_usage(FILE *f)
 		"                        drop a connection that sends no key within T (default 30s; 0 = never)\n"
 		"      --name NAME       advertise as NAME, not under the adapter's name (so that a\n"
 		"                        client can tell this from the box's classic Bluetooth)\n"
+		"      --psm N           the L2CAP channel bleconsole's own clients use instead of the\n"
+		"                        service: several sessions at once (default 0x%02x; 0: none)\n"
 		"      --no-winsize      don't ask the client's terminal for its size (for terminal apps\n"
 		"                        that show the question as text)\n"
 		"      --gap MS          at least MS between two packets of output (default %d)\n"
 		"  command               run for each session on a pty, as for btconsole serve\n",
-		DEFAULT_GAP_MS);
+		BLE_DEFAULT_PSM, DEFAULT_GAP_MS);
 }
 
 int ble_serve(int argc, char **argv)
@@ -908,6 +1070,7 @@ int ble_serve(int argc, char **argv)
 		{ "insecure", no_argument, NULL, 'I' },
 		{ "storage", required_argument, NULL, 's' },
 		{ "name", required_argument, NULL, 'N' },
+		{ "psm", required_argument, NULL, 'P' },
 		{ "no-winsize", no_argument, NULL, 'W' },
 		{ "idle-timeout", required_argument, NULL, 'T' },
 		{ "first-input-timeout", required_argument, NULL, 'F' },
@@ -915,7 +1078,8 @@ int ble_serve(int argc, char **argv)
 		{ "help", no_argument, NULL, 'h' },
 		{ NULL, 0, NULL, 0 }
 	};
-	struct serve s = { .storage = "/var/lib/bluetooth", .gap_ms = DEFAULT_GAP_MS, .in_fd = -1 };
+	struct serve s = { .storage = "/var/lib/bluetooth", .gap_ms = DEFAULT_GAP_MS, .in_fd = -1,
+			   .psm = BLE_DEFAULT_PSM, .chan_fd = -1 };
 
 	serving = &s;
 	s.handle = load_handle();
@@ -928,6 +1092,13 @@ int ble_serve(int argc, char **argv)
 		case 'I': s.insecure = 1; break;
 		case 's': s.storage = optarg; break;
 		case 'N': s.name = optarg; break;
+		case 'P':
+			s.psm = strtoul(optarg, NULL, 0);
+			if (s.psm && (s.psm < 0x80 || s.psm > 0xff)) {
+				logmsg("--psm %s: 0x80 to 0xff, or 0 for no L2CAP channel", optarg);
+				return 2;
+			}
+			break;
 		case 'W': winsize_enabled = 0; break;
 		case 'T':
 			if ((idle_ms = parse_duration_ms(optarg)) < 0) {
@@ -978,10 +1149,13 @@ int ble_serve(int argc, char **argv)
 		logmsg("system bus: %s", strerror(-r));
 		return 1;
 	}
+	if (s.psm && (s.chan_fd = chan_listen(&s)) < 0)
+		s.psm = 0;	/* and no characteristic that promises one */
 	if (sd_bus_add_object_manager(s.bus, NULL, APP_PATH) < 0 ||
 	    sd_bus_add_object_vtable(s.bus, NULL, SVC_PATH, "org.bluez.GattService1", service_vtable, &s) < 0 ||
 	    sd_bus_add_object_vtable(s.bus, NULL, RX_PATH, "org.bluez.GattCharacteristic1", rx_vtable, &s) < 0 ||
 	    sd_bus_add_object_vtable(s.bus, NULL, TX_PATH, "org.bluez.GattCharacteristic1", tx_vtable, &s) < 0 ||
+	    (s.psm && sd_bus_add_object_vtable(s.bus, NULL, PSM_PATH, "org.bluez.GattCharacteristic1", psm_vtable, &s) < 0) ||
 	    sd_bus_add_object_vtable(s.bus, NULL, ADV_PATH, "org.bluez.LEAdvertisement1",
 				     s.name ? adv_named_vtable : adv_vtable, &s) < 0) {
 		logmsg("D-Bus objects: failed");
@@ -999,12 +1173,15 @@ int ble_serve(int argc, char **argv)
 
 	logmsg("bleconsole " VERSION ": %s%s, sessions run %s", s.profile->what,
 	       s.insecure ? " (insecure)" : "", s.command[0]);
+	if (s.psm)
+		logmsg("L2CAP channel on PSM 0x%02x, for bleconsole's own clients", s.psm);
 	find_adapters(&s);
 
 	while (!stop) {
-		struct pollfd fds[2] = {
+		struct pollfd fds[3] = {
 			{ .fd = sd_bus_get_fd(s.bus) },
 			{ .fd = sfd, .events = POLLIN },
+			{ .fd = s.chan_fd, .events = POLLIN },	/* poll() skips an fd of -1 */
 		};
 		uint64_t t;
 		int timeout = -1;
@@ -1026,10 +1203,14 @@ int ble_serve(int argc, char **argv)
 		}
 		r = sd_bus_get_events(s.bus);
 		fds[0].events = r > 0 ? r : POLLIN;
-		if (poll(fds, 2, timeout) < 0 && errno != EINTR) {
+		if (poll(fds, 3, timeout) < 0) {
+			if (errno == EINTR)
+				continue;
 			logmsg("poll: %s", strerror(errno));
 			break;
 		}
+		if (fds[2].revents)
+			chan_accept(&s);
 		if (fds[1].revents) {
 			struct signalfd_siginfo si;
 
@@ -1037,6 +1218,7 @@ int ble_serve(int argc, char **argv)
 				continue;
 			if (si.ssi_signo == SIGCHLD) {
 				reap(&s, 0, 0);
+				chan_reap(&s);
 			} else {
 				logmsg("signal %d: stopping", si.ssi_signo);
 				stop = 1;
@@ -1048,6 +1230,8 @@ int ble_serve(int argc, char **argv)
 		kill(s.pid, SIGTERM);
 		reap(&s, 1, 0);
 	}
+	for (r = 0; r < s.n_chan; r++)
+		kill(s.chan[r], SIGTERM);
 	advertise_all(&s, 0);
 	sd_bus_flush_close_unref(s.bus);	/* bluetoothd drops the service with our connection */
 	return 0;

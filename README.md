@@ -100,7 +100,7 @@ sudo btconsole pairing --now                 # pairing, devices and the passkey 
 laptop$ bleconsole --encrypt nanopi          # the first time, to pair; then: bleconsole nanopi
 ```
 
-A phone connects with any BLE terminal app that knows the Nordic UART Service. One session at a time. [docs/BLE.md](docs/BLE.md) has the adapters, the differences between the three clients, and how the server works.
+A phone connects with any BLE terminal app that knows the Nordic UART Service, one session at a time. `bleconsole` itself, on Linux and macOS, uses an L2CAP channel the server offers next to it: quicker to connect, and several sessions at once. [docs/BLE.md](docs/BLE.md) has the adapters, the differences between the three clients, and how the server works.
 
 ## Settings
 

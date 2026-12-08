@@ -40,7 +40,7 @@ stop() { kill "$1" 2>/dev/null; wait "$1" 2>/dev/null; }
 
 # ---- the server, and the client against it ----
 mock
-"$BLE" serve --storage "$T/bt" -- /bin/sh >"$T/serve.log" 2>&1 &
+"$BLE" serve --psm 0 --storage "$T/bt" -- /bin/sh >"$T/serve.log" 2>&1 &
 serve=$!
 pids="$pids $serve"
 sleep 1
@@ -82,7 +82,7 @@ c=$!
 sleep 0.3
 stop "$mockpid"; stop "$serve"; wait $c 2>/dev/null
 MOCK_WRITER=/org/bluez/hci0/dev_AA_BB_CC_00_00_02 mock
-"$BLE" serve --storage "$T/bt" -- /bin/sh >"$T/serve.log" 2>&1 &
+"$BLE" serve --psm 0 --storage "$T/bt" -- /bin/sh >"$T/serve.log" 2>&1 &
 serve=$!
 pids="$pids $serve"
 sleep 1
@@ -90,6 +90,53 @@ sleep 1
 check "another device's writes are refused" "$T/mock.log" "WriteValue refused: org.bluez.Error.NotPermitted"
 absent "... and don't reach the session" "$T/out" "in-2"
 stop "$serve"; stop "$mockpid"
+
+# ---- the server's L2CAP channel (a Unix socket stands for it) ----
+export BLECONSOLE_COC_SOCKET="$T/coc"
+mock
+"$BLE" serve --storage "$T/bt" -- /bin/sh >"$T/serve.log" 2>&1 &
+serve=$!
+pids="$pids $serve"
+sleep 1
+check "channel: the server names its PSM" "$T/mock.log" "readable characteristic abdd3056-28fa-441d-a470-55a75a52553a \['read', 'encrypt-read'\]"
+(sleep 1; echo 'echo "sum-$((40 + 2))"'; sleep 1; echo 'seq 1 400 | tr "\n" " "; echo end-of-seq'; sleep 2; echo exit; sleep 1) |
+	"$BLE" AA:BB:CC:00:00:01 >"$T/out" 2>&1
+check "channel: the client reads the PSM" "$T/mock.log" "ReadValue: c300"
+check "channel: connected" "$T/out" "connected to AA:BB:CC:00:00:01 (its L2CAP channel)"
+check "channel: a command's output" "$T/out" "sum-42"
+check "channel: 1.5 kB of output in order" "$T/out" " 398 399 400 end-of-seq"
+check "channel: closed by the server at logout" "$T/out" "connection closed"
+absent "channel: nothing subscribed" "$T/mock.log" "AcquireNotify"
+check "channel: session logged" "$T/serve.log" "AA:BB:CC:00:00:01: session over"
+
+(sleep 3; echo exit; sleep 1) | "$BLE" AA:BB:CC:00:00:01 >"$T/out" 2>&1 &
+c=$!
+sleep 1
+(sleep 1; echo 'echo "two-$((1 + 1))"'; sleep 1; echo exit; sleep 1) | "$BLE" AA:BB:CC:00:00:01 >"$T/out2" 2>&1 &
+c2=$!
+sleep 1
+(sleep 1) | "$BLE" --no-channel AA:BB:CC:00:00:01 >"$T/out3" 2>&1
+wait $c $c2 2>/dev/null
+check "channel: two sessions at once" "$T/serve.log" "connected on the L2CAP channel (2 sessions)"
+check "channel: ... each its own" "$T/out2" "two-2"
+check "channel: the service is refused meanwhile" "$T/serve.log" "refused: 2 sessions open on the L2CAP channel"
+sleep 0.5
+
+"$BLE" ping AA:BB:CC:00:00:01 >"$T/out" 2>&1
+check "channel: ping" "$T/out" "(AA:BB:CC:00:00:01, L2CAP channel)"
+check "channel: pong" "$T/out" "pong in .* ms: host .*, 0 sessions open"
+sleep 0.5
+
+(sleep 1; echo exit; sleep 1) | "$BLE" --no-channel AA:BB:CC:00:00:01 >"$T/out" 2>&1
+check "--no-channel: the service" "$T/out" "connected to AA:BB:CC:00:00:01 (nus, 182 bytes a packet)"
+sleep 0.5
+
+rm "$T/bt/00:11:22:33:44:55/AA:BB:CC:00:00:01/info"
+(sleep 1) | "$BLE" AA:BB:CC:00:00:01 >"$T/out" 2>&1
+check "channel: an unpaired device is refused" "$T/serve.log" "refused: not paired with this adapter"
+printf '[LongTermKey]\nKey=00\n' > "$T/bt/00:11:22:33:44:55/AA:BB:CC:00:00:01/info"
+stop "$serve"; stop "$mockpid"
+unset BLECONSOLE_COC_SOCKET
 
 # ---- serial adapters ----
 mock --dongle hm10
