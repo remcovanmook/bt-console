@@ -15,7 +15,7 @@
  * src/term.h: we answer CSI 18 t and send the CSI 48 reports for mode 2048 ourselves.
  *
  * Build (on any host, with zig): see tools/cross-build.sh, or
- *   zig cc -target x86_64-windows-gnu -Os -s -o btconsole.exe windows/btconsole.c src/term.c -lws2_32
+ *   zig cc -target x86_64-windows-gnu -Os -s -o btconsole.exe windows/btconsole.c windows/wincon.c src/term.c -lws2_32
  */
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -26,56 +26,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../src/term.h"
+#include "wincon.h"
 
 #ifndef VERSION
 #define VERSION "0.1"
 #endif
 #define DEFAULT_CHANNEL 22
-#define FLUSH_MS 30
-
-#ifndef ENABLE_VIRTUAL_TERMINAL_INPUT
-#define ENABLE_VIRTUAL_TERMINAL_INPUT 0x0200
-#endif
-#ifndef ENABLE_VIRTUAL_TERMINAL_PROCESSING
-#define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
-#endif
-#ifndef DISABLE_NEWLINE_AUTO_RETURN
-#define DISABLE_NEWLINE_AUTO_RETURN 0x0008
-#endif
-
 static SOCKET sk = INVALID_SOCKET;
 static CRITICAL_SECTION send_lock;
-static HANDLE hin, hout;
-static DWORD in_mode, out_mode;
-static UINT in_cp, out_cp;
-static int in_console, out_console, console_set;
-static volatile LONG mode_2048;
-static int debug;	/* BTCONSOLE_DEBUG: trace key events and what is typed (passwords too) */
-
-static void restore_console(void)
-{
-	if (!console_set)
-		return;
-	console_set = 0;
-	if (in_console)
-		SetConsoleMode(hin, in_mode);
-	if (out_console)
-		SetConsoleMode(hout, out_mode);
-	SetConsoleCP(in_cp);
-	SetConsoleOutputCP(out_cp);
-}
-
-static void out_bytes(const void *buf, size_t n)
-{
-	DWORD w;
-	const char *p = buf;
-
-	while (n > 0 && WriteFile(hout, p, (DWORD)n, &w, NULL) && w > 0) {
-		p += w;
-		n -= w;
-	}
-}
 
 static int send_all(const void *buf, size_t n)
 {
@@ -95,6 +53,12 @@ static int send_all(const void *buf, size_t n)
 	}
 	LeaveCriticalSection(&send_lock);
 	return r;
+}
+
+/* A Bluetooth socket blocked in select() or recv() doesn't always wake up on shutdown: close it. */
+static void hangup(void)
+{
+	closesocket(sk);
 }
 
 /* ---- %USERPROFILE%\.btconsole\hosts: "name address [channel]", as on Linux and macOS ---- */
@@ -285,17 +249,6 @@ static int paired_devices(struct paired *out, int max)
 	return n;
 }
 
-/* Case-insensitive substring, ASCII only. */
-static int contains(const char *hay, const char *needle)
-{
-	size_t n = strlen(needle);
-
-	for (; *hay; hay++)
-		if (!_strnicmp(hay, needle, n))
-			return 1;
-	return 0;
-}
-
 static int list_hosts(void)
 {
 	struct paired dev[64];
@@ -344,14 +297,14 @@ static int resolve(const char *who, char address[18], int *channel)
 		}
 	if (hits == 0 && strlen(who) >= 3)
 		for (i = 0; i < m; i++)
-			if (contains(dev[i].name, who)) {
+			if (win_contains(dev[i].name, who)) {
 				hit = i;
 				hits++;
 			}
 	if (hits > 1) {
 		fprintf(stderr, "btconsole: \"%s\" matches several paired devices:", who);
 		for (i = 0; i < m; i++)
-			if (contains(dev[i].name, who))
+			if (win_contains(dev[i].name, who))
 				fprintf(stderr, " \"%s\"", dev[i].name);
 		fprintf(stderr, "\n");
 		return -1;
@@ -365,216 +318,6 @@ static int resolve(const char *who, char address[18], int *channel)
 	fprintf(stderr, "btconsole: don't know \"%s\": not an address, not in the hosts file, not a paired device\n"
 		"  (btconsole --list shows what is known)\n", who);
 	return -1;
-}
-
-/* ---- terminal size (src/term.h) ---- */
-
-static void send_size(int report)
-{
-	CONSOLE_SCREEN_BUFFER_INFO bi;
-	char msg[64];
-	int n, rows, cols;
-
-	if (!out_console || !GetConsoleScreenBufferInfo(hout, &bi))
-		return;
-	rows = bi.srWindow.Bottom - bi.srWindow.Top + 1;
-	cols = bi.srWindow.Right - bi.srWindow.Left + 1;
-	if (rows <= 0 || cols <= 0)
-		return;
-	if (report == 48)
-		n = snprintf(msg, sizeof(msg), "\033[48;%d;%d;0;0t", rows, cols);
-	else
-		n = snprintf(msg, sizeof(msg), "\033[8;%d;%dt", rows, cols);
-	send_all(msg, n);
-}
-
-static int client_csi(void *ud, const struct csi *c)
-{
-	(void)ud;
-	if (!c->priv && !c->inter && c->final == 't' && c->nparam == 1 && c->param[0] == 18) {
-		send_size(8);
-		return 1;
-	}
-	if (c->priv == '?' && (c->final == 'h' || c->final == 'l') && csi_has_param(c, 2048)) {
-		InterlockedExchange(&mode_2048, c->final == 'h');
-		if (c->final == 'h')
-			send_size(48);
-		return c->nparam == 1;	/* combined with other modes: let the terminal have those */
-	}
-	return 0;
-}
-
-/* ---- keyboard -> server, with "~." ---- */
-
-static volatile LONG quit_requested;
-
-/* Bytes typed; returns 1 when "~." was typed. */
-static int typed(const char *buf, size_t n)
-{
-	static int at_line_start = 1, tilde;
-	static struct esc_track et;
-	char out[1024 * 2 + 2];
-	size_t o = 0, i;
-
-	if (debug) {
-		fprintf(stderr, "[typed");
-		for (i = 0; i < n; i++)
-			fprintf(stderr, " %02x", (unsigned char)buf[i]);
-		fprintf(stderr, " | line start %d, after ~ %d]\r\n", at_line_start, tilde);
-	}
-
-	for (i = 0; i < n; i++) {
-		char c = buf[i];
-
-		if (tilde) {
-			tilde = 0;
-			at_line_start = 0;
-			if (c == '.') {
-				send_all(out, o);
-				return 1;
-			}
-			if (c != '~')
-				out[o++] = '~';
-		} else if (at_line_start && c == '~' && !et.state) {
-			tilde = 1;
-			continue;
-		}
-		out[o++] = c;
-		if (!esc_track(&et, (uint8_t)c))
-			at_line_start = (c == '\r' || c == '\n');
-		if (o >= sizeof(out) - 2) {
-			send_all(out, o);
-			o = 0;
-		}
-	}
-	if (o)
-		send_all(out, o);
-	return 0;
-}
-
-/*
- * "~." or the end of input: exit from here. Shutting the socket down to wake the main thread
- * isn't enough: a Bluetooth socket blocked in select() or recv() doesn't always wake up.
- */
-static void stop(void)
-{
-	InterlockedExchange(&quit_requested, 1);
-	restore_console();
-	fprintf(stderr, "\r\n[btconsole] closed\r\n");
-	fflush(stderr);
-	closesocket(sk);
-	ExitProcess(0);
-}
-
-static DWORD WINAPI input_thread(void *arg)
-{
-	(void)arg;
-	if (!in_console) {	/* a pipe or file: bytes as they are */
-		char buf[1024];
-		DWORD n;
-
-		while (ReadFile(hin, buf, sizeof(buf), &n, NULL) && n > 0)
-			if (typed(buf, n))
-				break;
-		stop();
-		return 0;
-	}
-	for (;;) {
-		INPUT_RECORD rec[64];
-		char buf[64 * 4 * 8];
-		size_t o = 0;
-		static WCHAR high;	/* first half of a surrogate pair */
-		DWORD n, i;
-
-		if (!ReadConsoleInputW(hin, rec, 64, &n))
-			break;
-		for (i = 0; i < n; i++) {
-			if (rec[i].EventType == WINDOW_BUFFER_SIZE_EVENT) {
-				if (mode_2048)
-					send_size(48);
-				continue;
-			}
-			if (rec[i].EventType != KEY_EVENT)
-				continue;
-			if (debug) {
-				const KEY_EVENT_RECORD *k = &rec[i].Event.KeyEvent;
-
-				fprintf(stderr, "[key %s vk=%02x scan=%02x char=U+%04X repeat=%u ctrl=%04lx]\r\n",
-					k->bKeyDown ? "down" : "up  ", k->wVirtualKeyCode, k->wVirtualScanCode,
-					(unsigned)k->uChar.UnicodeChar, k->wRepeatCount, (unsigned long)k->dwControlKeyState);
-			}
-			if (!rec[i].Event.KeyEvent.bKeyDown)
-				continue;
-			{
-				WCHAR w[2], ch = rec[i].Event.KeyEvent.uChar.UnicodeChar;
-				int len = 0, k, rep = rec[i].Event.KeyEvent.wRepeatCount;
-
-				if (!ch)
-					continue;
-				if (ch >= 0xd800 && ch <= 0xdbff) {
-					high = ch;
-					continue;
-				}
-				if (ch >= 0xdc00 && ch <= 0xdfff) {
-					if (!high)
-						continue;
-					w[len++] = high;
-				}
-				high = 0;
-				w[len++] = ch;
-				if (rep < 1)
-					rep = 1;
-				for (k = 0; k < rep && o + 8 < sizeof(buf); k++)
-					o += WideCharToMultiByte(CP_UTF8, 0, w, len, buf + o, (int)(sizeof(buf) - o), NULL, NULL);
-			}
-		}
-		if (o && typed(buf, o))
-			break;
-	}
-	stop();
-	return 0;
-}
-
-static BOOL WINAPI ctrl_handler(DWORD type)
-{
-	if (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT) {
-		if (type == CTRL_C_EVENT)
-			send_all("\003", 1);	/* when input processing gave it to us as a signal anyway */
-		return TRUE;
-	}
-	restore_console();
-	return FALSE;
-}
-
-static void setup_console(void)
-{
-	hin = GetStdHandle(STD_INPUT_HANDLE);
-	hout = GetStdHandle(STD_OUTPUT_HANDLE);
-	in_console = GetConsoleMode(hin, &in_mode);
-	out_console = GetConsoleMode(hout, &out_mode);
-	in_cp = GetConsoleCP();
-	out_cp = GetConsoleOutputCP();
-	console_set = 1;
-	atexit(restore_console);
-	SetConsoleCtrlHandler(ctrl_handler, TRUE);
-	SetConsoleCP(CP_UTF8);
-	SetConsoleOutputCP(CP_UTF8);
-	if (out_console && !SetConsoleMode(hout, out_mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING |
-					      DISABLE_NEWLINE_AUTO_RETURN))
-		fprintf(stderr, "[btconsole] this console has no VT mode (Windows 10 1809 or later, or Windows Terminal, has)\r\n");
-	if (in_console)
-		SetConsoleMode(hin, ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_WINDOW_INPUT | ENABLE_EXTENDED_FLAGS |
-				    (in_mode & ENABLE_QUICK_EDIT_MODE));
-}
-
-static const char *wsa_text(int e)
-{
-	static char buf[256];
-
-	if (!FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, e, 0, buf, sizeof(buf), NULL))
-		snprintf(buf, sizeof(buf), "error %d", e);
-	buf[strcspn(buf, "\r\n")] = 0;
-	return buf;
 }
 
 static void usage(FILE *f)
@@ -621,35 +364,6 @@ static int sdp_ping(const char *address, int *records)
 	return 0;
 }
 
-static void describe_pong(const char *line, char *out, size_t len)
-{
-	char host[128] = "?", version[64] = "?", up[32] = "?";
-	long uptime = -1;
-	int sessions = -1;
-	const char *p;
-
-	if ((p = strstr(line, "host=")))
-		sscanf(p + 5, "%127s", host);
-	if (strstr(line, "enrolled=no")) {
-		snprintf(out, len, "host %s (this computer isn't enrolled: it gets a passkey prompt first)", host);
-		return;
-	}
-	if ((p = strstr(line, "version=")))
-		sscanf(p + 8, "%63s", version);
-	if ((p = strstr(line, "uptime=")))
-		uptime = strtol(p + 7, NULL, 10);
-	if ((p = strstr(line, "sessions=")))
-		sessions = atoi(p + 9);
-	if (uptime >= 86400)
-		snprintf(up, sizeof(up), "%ldd %ldh", uptime / 86400, uptime % 86400 / 3600);
-	else if (uptime >= 3600)
-		snprintf(up, sizeof(up), "%ldh %ldm", uptime / 3600, uptime % 3600 / 60);
-	else if (uptime >= 0)
-		snprintf(up, sizeof(up), "%ldm", uptime / 60);
-	snprintf(out, len, "host %s, btconsole %s, up %s, %d session%s open", host, version, up, sessions,
-		 sessions == 1 ? "" : "s");
-}
-
 /* One round: 1 for a pong. Prints one line; *connect_ms is set on a pong. */
 static int ping_once(const char *who, const char *address, int channel, long *connect_ms)
 {
@@ -662,7 +376,7 @@ static int ping_once(const char *who, const char *address, int channel, long *co
 
 	s = socket(AF_BTH, SOCK_STREAM, BTHPROTO_RFCOMM);
 	if (s == INVALID_SOCKET) {
-		printf("btconsole: no Bluetooth socket: %s\n", wsa_text(WSAGetLastError()));
+		printf("btconsole: no Bluetooth socket: %s\n", win_error(WSAGetLastError()));
 		return 0;
 	}
 	setsockopt(s, SOL_RFCOMM, SO_BTH_ENCRYPT, (const char *)&on, sizeof(on));
@@ -677,9 +391,9 @@ static int ping_once(const char *who, const char *address, int channel, long *co
 		t1 = GetTickCount64();
 		if (sdp_ping(address, &records) == 0)
 			printf("%s (%s): the box answers (SDP in %llu ms, %d Serial Port record%s), but channel %d doesn't: %s\n",
-			       who, address, GetTickCount64() - t1, records, records == 1 ? "" : "s", channel, wsa_text(e));
+			       who, address, GetTickCount64() - t1, records, records == 1 ? "" : "s", channel, win_error(e));
 		else
-			printf("no answer from %s (%s): %s\n", who, address, wsa_text(e));
+			printf("no answer from %s (%s): %s\n", who, address, win_error(e));
 		return 0;
 	}
 	t1 = GetTickCount64();
@@ -779,11 +493,8 @@ int main(int argc, char **argv)
 	SOCKADDR_BTH addr;
 	WSADATA wsa;
 	char address[18], buf[4096];
-	uint8_t obuf[sizeof(buf) + CSI_SCAN_SLACK];
-	struct csi_scan scan = { .hold = 1 };
 	int channel = DEFAULT_CHANNEL, channel_arg = 0, received = 0, e;
 	ULONG on = TRUE;
-	HANDLE th;
 
 	if (argc < 2 || !strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")) {
 		usage(argc < 2 ? stderr : stdout);
@@ -809,7 +520,7 @@ int main(int argc, char **argv)
 		}
 		channel = channel_arg;
 	}
-	debug = getenv("BTCONSOLE_DEBUG") != NULL;
+	wincon_debug = getenv("BTCONSOLE_DEBUG") != NULL;
 	if (resolve(argv[1], address, &channel) < 0)
 		return 2;
 	if (channel_arg)
@@ -823,7 +534,7 @@ int main(int argc, char **argv)
 	sk = socket(AF_BTH, SOCK_STREAM, BTHPROTO_RFCOMM);
 	if (sk == INVALID_SOCKET) {
 		e = WSAGetLastError();
-		fprintf(stderr, "btconsole: no Bluetooth socket: %s\n  (is Bluetooth on, with an adapter?)\n", wsa_text(e));
+		fprintf(stderr, "btconsole: no Bluetooth socket: %s\n  (is Bluetooth on, with an adapter?)\n", win_error(e));
 		return 1;
 	}
 	/* The server only talks to bonded devices over an encrypted link. */
@@ -834,7 +545,7 @@ int main(int argc, char **argv)
 	addr.port = channel;
 	if (connect(sk, (struct sockaddr *)&addr, sizeof(addr)) == SOCKET_ERROR) {
 		e = WSAGetLastError();
-		fprintf(stderr, "btconsole: connect to %s channel %d: %s\n", address, channel, wsa_text(e));
+		fprintf(stderr, "btconsole: connect to %s channel %d: %s\n", address, channel, win_error(e));
 		if (e == WSAETIMEDOUT || e == WSAEHOSTDOWN || e == WSAEHOSTUNREACH)
 			fprintf(stderr, "  (out of range, or the device isn't connectable)\n");
 		else if (e == WSAECONNREFUSED)
@@ -847,38 +558,37 @@ int main(int argc, char **argv)
 	}
 	fprintf(stderr, "[btconsole] connected to %s channel %d; ~. to quit\r\n", address, channel);
 
-	setup_console();
+	wincon_setup("btconsole", send_all, hangup);
 	send_all("\r", 1);
-	th = CreateThread(NULL, 0, input_thread, NULL, 0, NULL);
-	if (!th) {
+	if (wincon_start_input() < 0) {
 		fprintf(stderr, "btconsole: no input thread\n");
 		return 1;
 	}
 
 	for (;;) {
 		fd_set rd;
-		struct timeval tv = { 0, FLUSH_MS * 1000 };
+		struct timeval tv = { 0, WINCON_FLUSH_MS * 1000 };
 		int r, n;
 
 		FD_ZERO(&rd);
 		FD_SET(sk, &rd);
-		r = select(0, &rd, NULL, NULL, scan.len ? &tv : NULL);
+		r = select(0, &rd, NULL, NULL, wincon_held() ? &tv : NULL);
 		if (r == SOCKET_ERROR)
 			break;
 		if (r == 0) {	/* an unfinished escape sequence: it wasn't one of ours */
-			out_bytes(obuf, csi_flush(&scan, obuf));
+			wincon_flush();
 			continue;
 		}
 		n = recv(sk, buf, sizeof(buf), 0);
 		if (n <= 0)
 			break;
 		received = 1;
-		out_bytes(obuf, csi_feed(&scan, (uint8_t *)buf, n, obuf, client_csi, NULL));
+		wincon_receive(buf, n);
 	}
-	if (quit_requested) {	/* the input thread is exiting the process */
+	if (wincon_quit) {	/* the input thread is exiting the process */
 		Sleep(INFINITE);
 	}
-	restore_console();
+	wincon_restore();
 	fprintf(stderr, "\r\n[btconsole] connection closed\r\n");
 	if (!received)
 		fprintf(stderr, "  (before any output: is this computer paired with the server? Its log says why)\n");

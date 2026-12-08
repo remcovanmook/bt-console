@@ -1,7 +1,11 @@
-# /etc/default/btconsole: options for btconsole (systemd units and sysvinit scripts)
+# /etc/default/btconsole: options for btconsole and bleconsole (systemd units and sysvinit scripts)
 
 # btconsole serve, e.g. "--channel 22 --adapter hci0"; see btconsole --help
 BTCONSOLE_OPTS=""
+
+# bleconsole serve (the console over Bluetooth Low Energy; its service is bleconsole, not enabled
+# by default), e.g. "--adapter hci0 --idle-timeout 30m"; see bleconsole --help
+BLECONSOLE_OPTS=""
 
 # btconsole pairing, for btconsole-pairing: which button opens pairing mode, e.g.
 #   "--button /dev/input/by-path/platform-gpio-keys-event:KEY_RESTART --led blue:wps"

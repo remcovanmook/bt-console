@@ -25,6 +25,16 @@ Here is what that does and doesn't protect against.
 - **A session left logged in stays open** until the link drops or the user logs out. `btconsole serve --idle-timeout 15m` logs a session out after 15 minutes without a key press, with a warning a minute before; a shell's `TMOUT` does the same only at the prompt.
 - **Sessions are visible in the journal** with the peer's address: `journalctl -u btconsole`. Consider stopping the service when you don't need it.
 
+## Bluetooth Low Energy
+
+`bleconsole serve` gives the same console over BLE, to the same bonded devices, with the same enrolment passkey and login. What differs:
+
+- **The box is always visible.** It advertises its name and the Nordic UART Service whenever no session is open; a BLE peripheral can't be found otherwise. Anyone in range can see that it is there and connect to it. Without a bond they get nothing: both characteristics need an encrypted link, and `bleconsole serve` checks the bond itself before it starts a session.
+- **Pairing is still unauthenticated,** as above: LE "just works" pairing, open only during pairing mode. With LE Secure Connections on both sides the key exchange is P-256 and the link AES-CCM; LE legacy pairing, which older devices fall back to, gives a passive eavesdropper of the pairing the key.
+- **bluetoothd's notifications go to every subscribed central,** not to one device. So there is one session at a time, the advertisement is withdrawn while it is open, and any other central connected to the adapter is disconnected when it starts. Input is accepted only from the session's device. A second central can only appear during a session if something else on the box advertises; it would need a bond to read along, and is disconnected when the next session starts. Don't run other connectable LE services on the box.
+- **Bonded devices reconnect by themselves.** Phones do, to any peripheral they are bonded with. A connection that sends no key within 30 seconds is dropped (`--first-input-timeout`).
+- **The client and serial adapters:** most BLE serial adapters, the Airconsole included, take any connection, unencrypted and without pairing. Whoever is in range of the adapter has the console port it is plugged into, and can read a session in the air. That is the adapter's design, not something `bleconsole` can change: keep such an adapter unplugged when it isn't in use.
+
 ## Who has access
 
 On the box:

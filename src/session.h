@@ -1,0 +1,26 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+#ifndef BTCONSOLE_SESSION_H
+#define BTCONSOLE_SESSION_H
+
+/*
+ * A client that sends this first gets one "btconsole-pong ..." line and no session (ping_check in
+ * session.c). The same over RFCOMM and BLE.
+ */
+#define PING_MARKER	"\033]btconsole;ping\007"
+
+/* serve options (see usage) */
+extern int winsize_enabled;
+extern long idle_ms;
+extern long first_input_ms;
+
+/* The first getty or login installed, as an argv with "{pty}" for the pty's name; NULL: none. */
+char **default_command(void);
+
+/*
+ * Run one session on the connected stream socket SK for PEER (its address, for the log and the
+ * enrolment list), with SESSIONS others open. Doesn't return: the process exits with the session.
+ * SIGCHLD, SIGTERM, SIGHUP and SIGINT must be blocked.
+ */
+void session(int sk, const char *peer, char **command, int sessions) __attribute__((noreturn));
+
+#endif

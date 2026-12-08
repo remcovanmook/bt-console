@@ -1,0 +1,82 @@
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          bleconsole
+# Required-Start:    $remote_fs $syslog bluetooth
+# Required-Stop:     $remote_fs $syslog bluetooth
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: Bluetooth Low Energy serial console (bleconsole)
+### END INIT INFO
+# sysvinit (Devuan, Debian without systemd, ...): /etc/init.d/bleconsole, options in
+# /etc/default/btconsole (BLECONSOLE_OPTS), as with the systemd unit.
+#   update-rc.d bleconsole defaults; service bleconsole start
+# Uses start-stop-daemon; output goes to syslog. Nothing restarts it if it dies, unlike
+# under systemd, procd, OpenRC or runit.
+
+NAME=bleconsole
+DAEMON=/usr/local/bin/bleconsole
+PIDFILE=/run/$NAME.pid
+BLECONSOLE_OPTS=
+[ -r /etc/default/btconsole ] && . /etc/default/btconsole
+[ -x "$DAEMON" ] || exit 0
+
+start() {
+	running && return 0
+	# shellcheck disable=SC2086
+	start-stop-daemon --start --quiet --background --make-pidfile --pidfile "$PIDFILE" \
+		--startas /bin/sh -- -c "$DAEMON serve $BLECONSOLE_OPTS 2>&1 | logger -t $NAME"
+}
+
+# start-stop-daemon --background starts a new session: the pidfile holds the sh running the
+# pipeline, with bleconsole, logger and the console sessions' relays in its process group. Stop
+# them all, as systemd does; a session's getty or shell then gets a hangup from its pty.
+alive() {	# a zombie, not yet reaped, doesn't count
+	[ -r "/proc/$1/stat" ] && [ "$(cut -d' ' -f3 "/proc/$1/stat")" != Z ]
+}
+
+running() {
+	[ -r "$PIDFILE" ] && alive "$(cat "$PIDFILE")"
+}
+
+stop() {
+	running || { rm -f "$PIDFILE"; return 0; }
+	pid=$(cat "$PIDFILE")
+	# its process group (start-stop-daemon forks again after setsid, so not always $pid)
+	pgid=$(cut -d' ' -f5 "/proc/$pid/stat" 2>/dev/null)
+	kill -TERM "-${pgid:-$pid}"
+	for _ in 1 2 3 4 5 6 7 8 9 10; do
+		alive "$pid" || break
+		sleep 0.5
+	done
+	alive "$pid" && kill -KILL "-${pgid:-$pid}" && sleep 0.5
+	alive "$pid" && return 1
+	rm -f "$PIDFILE"
+	return 0
+}
+
+case "$1" in
+start)
+	echo "Starting $NAME"
+	start
+	;;
+stop)
+	echo "Stopping $NAME"
+	stop
+	;;
+restart | force-reload)
+	stop
+	start
+	;;
+status)
+	if running; then
+		echo "$NAME is running"
+	else
+		echo "$NAME is not running"
+		exit 3
+	fi
+	;;
+*)
+	echo "Usage: $0 {start|stop|restart|force-reload|status}" >&2
+	exit 3
+	;;
+esac

@@ -6,6 +6,7 @@
 
 - **Kernel:** `CONFIG_BT`, `CONFIG_BT_BREDR`, `CONFIG_BT_RFCOMM`, and the driver for the controller (`CONFIG_BT_HCIBTUSB` for USB dongles, `CONFIG_BT_HCIUART_*` for on-board UART chips). Classic Bluetooth (BR/EDR) is required; BLE-only controllers can't do RFCOMM. `CONFIG_BT_RFCOMM_TTY` isn't needed.
 - **BlueZ:** `bluetoothd`, with the D-Bus system bus. btconsole uses the kernel's Bluetooth sockets directly, and D-Bus only to talk to `bluetoothd` for pairing mode, `btconsole devices` and names.
+- **For `bleconsole serve`:** `CONFIG_BT_LE`, a controller that does Low Energy, and BlueZ 5.62 or later. It doesn't need Classic Bluetooth.
 - **A getty or login** for sessions: the first of `agetty`, OpenWrt's `/usr/libexec/login.sh`, busybox `getty`, `/bin/login`.
 
 ## Building on the box
@@ -22,15 +23,19 @@ sudo make install
 
 A build like this links `libsystemd.so.0`, so it runs on boxes with the same distribution and architecture. The static builds below run anywhere.
 
-**`make install`** puts the binary in `/usr/local/bin` (`/usr/bin` on OpenWrt) and the service files for the init system it finds: systemd, procd (OpenWrt), OpenRC, runit or sysvinit. `make install INIT=runit` picks one. The service files are in `init/`:
+`make` builds both `btconsole` and `bleconsole`. `sh tests/ble.sh` tests bleconsole against a mock of bluetoothd (it needs `dbus-daemon` and python3 with `dbus-next`).
+
+**`make install`** puts the binaries in `/usr/local/bin` (`/usr/bin` on OpenWrt) and the service files for the init system it finds: systemd, procd (OpenWrt), OpenRC, runit or sysvinit. `make install INIT=runit` picks one. The service files are in `init/`:
 
 | Init system | Installs | Then |
 |---|---|---|
-| systemd | `btconsole.service`, `btconsole-pairing.service` | `systemctl enable --now btconsole` |
+| systemd | `btconsole.service`, `btconsole-pairing.service`, `bleconsole.service` | `systemctl enable --now btconsole` |
 | OpenWrt (procd) | `/etc/init.d/btconsole`, `/etc/config/btconsole` | `/etc/init.d/btconsole enable && /etc/init.d/btconsole start` |
 | OpenRC | `/etc/init.d/btconsole`, `btconsole-pairing`, `/etc/conf.d/btconsole` | `rc-update add btconsole default && rc-service btconsole start` |
 | runit | `/etc/sv/btconsole`, `btconsole-pairing` (options in `conf`, logs to syslog) | `ln -s /etc/sv/btconsole /var/service/` |
 | sysvinit | `/etc/init.d/btconsole`, `btconsole-pairing` (`start-stop-daemon`, logs to syslog) | `update-rc.d btconsole defaults && service btconsole start` |
+
+Each also gets a `bleconsole` service (on OpenWrt: `option ble '1'` in `/etc/config/btconsole`), which is installed but not enabled.
 
 **`make install-sdp`** (systemd) adds a `bluetooth.service` drop-in that runs `bluetoothd --compat`, so btconsole can publish its Serial Port record, which macOS clients need. It assumes `bluetoothd` is in `/usr/libexec/bluetooth/` (Arch: `/usr/lib/bluetooth/`). Restart `bluetooth` after it.
 
@@ -43,12 +48,12 @@ pip install ziglang
 ZIG="python3 -m ziglang" tools/cross-build.sh            # all of them, or name some: aarch64 mips
 ```
 
-`tools/cross-build.sh` cross-compiles with zig into `dist/`: static musl binaries for x86_64, i386, aarch64, armv7, armv6, riscv64, mips, mipsel and ppc64le (290–440 KB each), and the Windows client for x86_64 and arm64. For each Linux target it builds basu and links it in; that needs meson, ninja and gperf. `DBUS=0` leaves basu out.
+`tools/cross-build.sh` cross-compiles with zig into `dist/`: static musl binaries of `btconsole` and `bleconsole` for x86_64, i386, aarch64, armv7, armv6, riscv64, mips, mipsel and ppc64le (290–440 KB each), and the Windows clients for x86_64 and arm64. For each Linux target it builds basu and links it in; that needs meson, ninja and gperf. `DBUS=0` leaves basu out.
 
 ## The clients
 
-- **Linux:** the same binary as the server: `make`.
-- **macOS:** `cd macos && make` (Xcode command line tools). `make universal` builds for Apple silicon and Intel.
+- **Linux:** the same binaries as the servers: `make`.
+- **macOS:** `cd macos && make` (Xcode command line tools) builds `btconsole` and `bleconsole`. `make universal` builds for Apple silicon and Intel.
 - **Windows:** `tools/cross-build.sh win-x86_64 win-aarch64`, on any machine with zig.
 
 ## Making a release

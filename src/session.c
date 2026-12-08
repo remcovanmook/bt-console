@@ -1,0 +1,485 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * One console session: the session command (a getty) on a pseudo-terminal, relayed to a connected
+ * stream socket. btconsole serve hands it an RFCOMM socket; bleconsole serve a socket whose other
+ * end is bridged to the GATT characteristics (blebridge.c). See docs/DESIGN.md.
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/signalfd.h>
+#include <sys/socket.h>
+#include <sys/sysinfo.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <unistd.h>
+
+#include "enrol.h"
+#include "session.h"
+#include "term.h"
+#include "util.h"
+
+/*
+ * The default session command: the first of these that's installed, so the same binary does the
+ * usual thing on Debian-likes (util-linux agetty), OpenWrt (login.sh: a login or a root shell, as
+ * system.@system[0].ttylogin says for its serial console), Alpine and other busybox systems.
+ */
+static const char *const default_commands[][6] = {
+	{ "/sbin/agetty", "--noissue", "{pty}", "115200", "xterm-256color", NULL },
+	{ "/usr/sbin/agetty", "--noissue", "{pty}", "115200", "xterm-256color", NULL },
+	{ "/usr/bin/agetty", "--noissue", "{pty}", "115200", "xterm-256color", NULL },
+	{ "/usr/libexec/login.sh", NULL },
+	{ "/sbin/getty", "-i", "115200", "{pty}", "xterm-256color", NULL },
+	{ "/bin/login", NULL },
+};
+
+char **default_command(void)
+{
+	size_t i;
+
+	for (i = 0; i < sizeof(default_commands) / sizeof(default_commands[0]); i++)
+		if (access(default_commands[i][0], X_OK) == 0)
+			return (char **)default_commands[i];
+	return NULL;
+}
+
+/* ---- one console session: getty on a pty, relayed to the RFCOMM socket ---- */
+
+static void exec_command(char **command, const char *pty_path)
+{
+	const char *pty_name = pty_path + strlen("/dev/");
+	char *argv[64];
+	sigset_t none;
+	int i;
+
+	for (i = 0; command[i] && i < 63; i++)
+		argv[i] = strcmp(command[i], "{pty}") ? command[i] : (char *)pty_name;
+	argv[i] = NULL;
+
+	sigemptyset(&none);
+	sigprocmask(SIG_SETMASK, &none, NULL);
+	signal(SIGPIPE, SIG_DFL);
+	setsid();
+	/* for commands that don't set it themselves, as a getty does (login.sh, a shell) */
+	setenv("TERM", "xterm-256color", 0);
+	/*
+	 * Give the command the pty as its controlling terminal and stdio, so any command works
+	 * (a shell, picocom on a UART, ...). A getty given {pty} opens it again itself.
+	 */
+	i = open(pty_path, O_RDWR);
+	if (i >= 0) {
+		ioctl(i, TIOCSCTTY, 0);
+		dup2(i, STDIN_FILENO);
+		dup2(i, STDOUT_FILENO);
+		dup2(i, STDERR_FILENO);
+		if (i > STDERR_FILENO)
+			close(i);
+	}
+	execv(argv[0], argv);
+	logmsg("exec %s: %s", argv[0], strerror(errno));
+	_exit(127);
+}
+
+/* ---- terminal size (see term.h) ---- */
+
+int winsize_enabled = 1;
+
+/*
+ * --idle-timeout: a session with no input from the client for this long is logged out, with a
+ * warning a minute before. Input, not output: a forgotten "top" or "tail -f" mustn't keep a
+ * logged-in console open for good. 0: off.
+ */
+long idle_ms;
+#define IDLE_WARN_MS	60000
+
+/*
+ * --first-input-timeout: a connection that hasn't sent a key this long after connecting is
+ * dropped, without a warning; nobody is there to read one. The client's wake-up CR and its
+ * terminal-size replies don't count. 0: off.
+ */
+long first_input_ms = 30000;
+
+#define WINSIZE_QUERY	"\033[18t" "\0337\033[999;999H\033[6n\0338" "\033[?2048h"
+#define PROBE_MS	3000	/* how long a reply to the start-up query counts as one */
+
+struct sess {
+	int master;
+	const char *peer;
+	int probing, got_report, app_2048, reenable;
+	unsigned short rows, cols;
+};
+
+static void set_size(struct sess *s, int rows, int cols, int ypx, int xpx, const char *how)
+{
+	struct winsize ws = { .ws_row = rows, .ws_col = cols, .ws_xpixel = xpx, .ws_ypixel = ypx };
+
+	if (rows < 2 || cols < 2 || rows > 9999 || cols > 9999)
+		return;
+	if (rows == s->rows && cols == s->cols)
+		return;
+	if (!s->rows)
+		logmsg("%s: terminal %dx%d (%s)", s->peer, cols, rows, how);
+	s->rows = rows;
+	s->cols = cols;
+	ioctl(s->master, TIOCSWINSZ, &ws);	/* the kernel sends SIGWINCH to the foreground */
+}
+
+/* Sequences from the client: size reports are taken out (unless a program asked for them). */
+static int input_csi(void *ud, const struct csi *c)
+{
+	struct sess *s = ud;
+
+	if (c->priv || c->inter)
+		return 0;
+	if (c->final == 't' && c->nparam >= 3 && c->param[0] == 8) {		/* reply to CSI 18 t */
+		set_size(s, c->param[1], c->param[2], 0, 0, "size report");
+		if (s->probing && !s->got_report) {
+			s->got_report = 1;
+			return 1;
+		}
+		return 0;	/* a program in the session asked */
+	}
+	if (c->final == 't' && c->nparam >= 3 && c->param[0] == 48) {		/* mode 2048 */
+		set_size(s, c->param[1], c->param[2], c->nparam > 3 ? c->param[3] : 0,
+			 c->nparam > 4 ? c->param[4] : 0, "resize report");
+		return !s->app_2048;
+	}
+	if (c->final == 'R' && c->nparam == 2 && s->probing) {			/* our cursor query */
+		if (!s->got_report)
+			set_size(s, c->param[0], c->param[1], 0, 0, "cursor position");
+		s->probing = 0;
+		return 1;
+	}
+	return 0;
+}
+
+/* Sequences from the session: notice a program switching mode 2048 itself. */
+static int output_csi(void *ud, const struct csi *c)
+{
+	struct sess *s = ud;
+
+	if (c->priv == '?' && (c->final == 'h' || c->final == 'l') && csi_has_param(c, 2048)) {
+		s->app_2048 = c->final == 'h';
+		s->reenable = c->final == 'l';	/* we still want the reports */
+	}
+	return 0;
+}
+
+/*
+ * "btconsole ping": a client that sends PING_MARKER first gets one pong line and no session.
+ * Every client sends its first byte (a CR) as soon as it connects, so waiting for that byte costs
+ * them nothing; only something that sends nothing waits PING_WAIT_MS before its login prompt.
+ * What isn't a ping is handed back in PRE for the session to use as its first input. (Not
+ * MSG_PEEK: after a peek on RFCOMM, a read can block for good once the client hangs up.)
+ */
+#define PING_WAIT_MS	300
+
+static int ping_check(int sk, const char *peer, int sessions, char *pre, size_t prelen, ssize_t *npre)
+{
+	static const char marker[] = PING_MARKER;
+	const size_t mlen = sizeof(marker) - 1;
+	char host[256] = "?", msg[512];
+	long end = now_ms() + PING_WAIT_MS;
+	struct sysinfo si;
+	size_t have = 0;
+	int len;
+
+	*npre = 0;
+	for (;;) {
+		struct pollfd p = { .fd = sk, .events = POLLIN };
+		long left = end - now_ms();
+		ssize_t n;
+
+		if (left <= 0 || poll(&p, 1, left) <= 0)
+			break;
+		n = recv(sk, pre + have, prelen - have, MSG_DONTWAIT);
+		if (n == 0)
+			break;			/* gone: the session's own read sees that */
+		if (n < 0) {
+			if (errno == EAGAIN || errno == EINTR)
+				continue;
+			break;
+		}
+		have += n;
+		if (memcmp(pre, marker, have < mlen ? have : mlen))
+			break;			/* not a ping */
+		if (have >= mlen)
+			goto pong;
+	}
+	*npre = have;
+	return 0;
+
+pong:
+	gethostname(host, sizeof(host) - 1);
+	if (enrol_required() && !enrol_check(peer)) {
+		/* paired, but hasn't entered the enrolment passkey: no more than its name */
+		len = snprintf(msg, sizeof(msg), "\r\nbtconsole-pong host=%s enrolled=no\r\n", host);
+	} else {
+		if (sysinfo(&si) < 0)
+			si.uptime = -1;
+		len = snprintf(msg, sizeof(msg), "\r\nbtconsole-pong host=%s version=%s uptime=%ld sessions=%d\r\n",
+			       host, VERSION, (long)si.uptime, sessions);
+	}
+	write_all(sk, msg, len);
+	logmsg("%s: ping", peer);
+	/*
+	 * Let the client hang up first: closing straight after the write can overtake the data
+	 * (IOBluetooth on macOS reports the close and drops what was still on its way).
+	 */
+	{
+		struct pollfd p = { .fd = sk, .events = POLLIN };
+		long until = now_ms() + 2000;
+		char junk[64];
+
+		while (now_ms() < until && poll(&p, 1, (int)(until - now_ms())) > 0) {
+			ssize_t n = recv(sk, junk, sizeof(junk), MSG_DONTWAIT);
+
+			if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR) ||
+			    (n < 0 && (p.revents & (POLLHUP | POLLERR))))
+				break;
+		}
+	}
+	return 1;
+}
+
+void session(int sk, const char *peer, char **command, int sessions)
+{
+	struct winsize ws = { .ws_row = 24, .ws_col = 80 };
+	struct csi_scan in_scan = { .hold = 1 }, out_scan = { .hold = 0 };
+	struct sess st = { .peer = peer };
+	char buf[4096], pts[64], pre[256];
+	ssize_t npre = 0;
+	uint8_t fbuf[sizeof(buf) + CSI_SCAN_SLACK];
+	long probe_end = 0, last_input = now_ms(), first_end = first_input_ms ? last_input + first_input_ms : 0;
+	int master, hold, sfd, first_input = 1, warned = 0;
+	sigset_t sigs;
+	pid_t pid;
+
+	if (ping_check(sk, peer, sessions, pre, sizeof(pre), &npre)) {
+		shutdown(sk, SHUT_RDWR);
+		_exit(0);
+	}
+
+	/* With an enrolment passkey set, a paired device enters it once before its first login. */
+	if (enrol_required() && !enrol_check(peer)) {
+		npre = 0;		/* the client's wake-up CR; the prompt would skip it anyway */
+		if (enrol_session(sk, peer) < 0) {
+			shutdown(sk, SHUT_RDWR);
+			_exit(0);
+		}
+		first_input = 0;	/* the passkey prompt had the client's first byte */
+	}
+
+	master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+	if (master < 0 || grantpt(master) < 0 || unlockpt(master) < 0 ||
+	    ptsname_r(master, pts, sizeof(pts))) {
+		logmsg("%s: no pty: %s", peer, strerror(errno));
+		_exit(1);
+	}
+	ioctl(master, TIOCSWINSZ, &ws);
+	st.master = master;
+	/* Ask the terminal its size, and for resize reports; the replies come in with the input. */
+	if (winsize_enabled && write_all(sk, WINSIZE_QUERY, sizeof(WINSIZE_QUERY) - 1) == 0) {
+		st.probing = 1;
+		probe_end = now_ms() + PROBE_MS;
+	}
+
+	/*
+	 * Keep the pty slave open ourselves. Without it the master reports a hangup (and reads fail
+	 * with EIO) whenever nobody has it open, e.g. before the getty opens it. login's vhangup()
+	 * hangs this descriptor up too; it's reopened below.
+	 */
+	hold = open(pts, O_RDWR | O_NOCTTY | O_CLOEXEC);
+
+	pid = fork();
+	if (pid < 0) {
+		logmsg("%s: fork: %s", peer, strerror(errno));
+		_exit(1);
+	}
+	if (pid == 0) {
+		close(sk);
+		exec_command(command, pts);
+	}
+	logmsg("%s: session started on %s (pid %d)", peer, pts, pid);
+
+	sigemptyset(&sigs);
+	sigaddset(&sigs, SIGCHLD);
+	sigaddset(&sigs, SIGTERM);
+	sigaddset(&sigs, SIGHUP);
+	sigaddset(&sigs, SIGINT);
+	sfd = signalfd(-1, &sigs, SFD_CLOEXEC);
+
+	for (;;) {
+		struct pollfd p[3] = {
+			{ .fd = sk, .events = POLLIN },
+			{ .fd = master, .events = POLLIN },
+			{ .fd = sfd, .events = POLLIN },
+		};
+		ssize_t n;
+		long now = now_ms();
+		int timeout = -1, r;
+
+		if (st.probing && now >= probe_end)
+			st.probing = 0;	/* no (complete) reply: a client that isn't a terminal */
+		if (st.probing)
+			timeout = (int)(probe_end - now);
+		if (in_scan.len && (timeout < 0 || timeout > FLUSH_MS))
+			timeout = FLUSH_MS;
+		if (npre)
+			timeout = 0;	/* the bytes ping_check read come first */
+		if (idle_ms) {
+			long warn_at = last_input + idle_ms - IDLE_WARN_MS, end = last_input + idle_ms;
+			long next = !warned && idle_ms >= 2 * IDLE_WARN_MS && warn_at > now ? warn_at : end;
+
+			if (timeout < 0 || next - now < timeout)
+				timeout = next > now ? (int)(next - now) : 0;
+		}
+		if (first_end && (timeout < 0 || first_end - now < timeout))
+			timeout = first_end > now ? (int)(first_end - now) : 0;
+		r = poll(p, 3, timeout);
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		if (first_end && now_ms() >= first_end) {
+			logmsg("%s: no input within %ld s of connecting: dropped", peer, first_input_ms / 1000);
+			break;
+		}
+		if (idle_ms) {
+			char msg[96];
+			int len;
+
+			now = now_ms();
+			if (now >= last_input + idle_ms) {
+				len = snprintf(msg, sizeof(msg), "\r\n[%s] no input: logged out\r\n", prog);
+				write_all(sk, msg, len);
+				logmsg("%s: no input for %ld s: logged out", peer, idle_ms / 1000);
+				break;
+			}
+			if (!warned && idle_ms >= 2 * IDLE_WARN_MS && now >= last_input + idle_ms - IDLE_WARN_MS) {
+				warned = 1;
+				len = snprintf(msg, sizeof(msg),
+					       "\r\n[%s] no input for %ld min: logging out in 1 min\r\n",
+					       prog, (idle_ms - IDLE_WARN_MS) / 60000);
+				write_all(sk, msg, len);
+			}
+		}
+		if (r == 0 && !npre) {
+			n = csi_flush(&in_scan, fbuf);	/* e.g. the Escape key on its own */
+			if (n)
+				first_end = 0;
+			if (n && write_all(master, fbuf, n) < 0)
+				break;
+			continue;
+		}
+
+		if (p[2].revents) {
+			struct signalfd_siginfo si;
+			int status;
+
+			if (read(sfd, &si, sizeof(si)) != sizeof(si))
+				continue;
+			if (si.ssi_signo != SIGCHLD)
+				break;
+			if (waitpid(pid, &status, WNOHANG) == pid) {
+				/* Send what the session printed last, then end. */
+				fcntl(master, F_SETFL, O_NONBLOCK);
+				while ((n = read(master, buf, sizeof(buf))) > 0)
+					write_all(sk, buf, n);
+				if (winsize_enabled)
+					write_all(sk, "\033[?2048l", 8);
+				if (WIFSIGNALED(status))
+					logmsg("%s: session ended (signal %d)", peer, WTERMSIG(status));
+				else
+					logmsg("%s: session ended (exit %d)", peer, WEXITSTATUS(status));
+				shutdown(sk, SHUT_RDWR);
+				_exit(0);
+			}
+		}
+
+		if (p[0].revents || npre) {
+			if (npre) {
+				memcpy(buf, pre, npre);
+				n = npre;
+				npre = 0;
+			} else {
+				/*
+				 * Not a blocking read: after the client hangs up, RFCOMM can report
+				 * POLLHUP with nothing to read and no end-of-file either.
+				 */
+				n = recv(sk, buf, sizeof(buf), MSG_DONTWAIT);
+				if (n < 0 && (errno == EAGAIN || errno == EINTR) &&
+				    !(p[0].revents & (POLLHUP | POLLERR)))
+					continue;
+			}
+			if (n <= 0) {
+				logmsg("%s: disconnected", peer);
+				break;
+			}
+			last_input = now_ms();
+			warned = 0;
+			if (winsize_enabled)
+				n = csi_feed(&in_scan, (uint8_t *)buf, n, fbuf, input_csi, &st);
+			else
+				memcpy(fbuf, buf, n);
+			/*
+			 * The clients send a CR on connecting, to wake a getty that's already waiting
+			 * (rfcomm watch, a serial getty). The command here has only just started: a
+			 * getty flushes it, but login(1) would take it as an empty user name, and a
+			 * shell would print a second prompt.
+			 */
+			if (n && first_input) {
+				first_input = 0;
+				if (fbuf[0] == '\r')
+					memmove(fbuf, fbuf + 1, --n);
+			}
+			if (n)
+				first_end = 0;	/* a key: someone is there */
+			if (n && write_all(master, fbuf, n) < 0)
+				break;
+		}
+
+		if (p[1].revents & POLLIN) {
+			n = read(master, buf, sizeof(buf));
+			if (n > 0) {
+				if (winsize_enabled)
+					csi_feed(&out_scan, (uint8_t *)buf, n, fbuf, output_csi, &st);
+				if (write_all(sk, buf, n) < 0) {
+					logmsg("%s: write: %s", peer, strerror(errno));
+					break;
+				}
+				if (st.reenable) {
+					st.reenable = 0;
+					write_all(sk, "\033[?2048h", 8);
+				}
+				continue;
+			}
+		}
+		if (p[1].revents & (POLLHUP | POLLERR | POLLIN)) {
+			/*
+			 * No one has the slave open: login's vhangup() hung up our descriptor too.
+			 * Reopen it. If that fails (the hangup is still in progress), wait briefly.
+			 */
+			if (hold >= 0)
+				close(hold);
+			hold = open(pts, O_RDWR | O_NOCTTY | O_CLOEXEC);
+			if (hold < 0)
+				usleep(20000);
+		}
+	}
+
+	/* Link gone or told to stop: hang up the session. */
+	if (winsize_enabled)
+		write_all(sk, "\033[?2048l", 8);	/* fails harmlessly if the link is gone */
+	kill(-pid, SIGHUP);
+	kill(pid, SIGHUP);
+	_exit(0);
+}

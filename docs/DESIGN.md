@@ -130,7 +130,19 @@ All three clients connect to RFCOMM channel 22 directly, answer the server's siz
 - **Windows** (`windows/btconsole.c`): Winsock's Bluetooth sockets, so no COM port. It runs the console in its VT modes, so Windows Terminal and the console window (Windows 10 1809 or later) handle what a Linux console sends. `BTCONSOLE_DEBUG=1` traces each key event and what is sent, passwords included.
 - **Other clients:** anything that speaks the Serial Port Profile should work, such as `rfcomm connect hci0 ADDRESS 22` with `screen /dev/rfcomm0`, or Android serial-terminal apps. Most terminals report their size at the start; kitty, foot, ghostty and other terminals with "mode 2048" follow resizes too. Otherwise the session stays at 80×24: run `stty rows N cols M`. A client that isn't a terminal (a script) sees the size queries as escape codes: `btconsole serve --no-winsize` turns them off.
 
+## bleconsole
+
+The console over Bluetooth Low Energy is a second binary, `bleconsole`, that shares the session (`src/session.c`), the client's terminal loop (`src/console.c`) and the device management with btconsole. [BLE.md](BLE.md) describes it. The choices that aren't obvious:
+
+- **A binary of its own,** not `btconsole --ble`: RFCOMM and GATT share nothing below the session, the options differ, and a box with only one kind of controller needs only one of them running.
+- **The Linux client speaks ATT itself** on an L2CAP socket, not through bluetoothd's GATT client. bluetoothd picks the bearer for a dual-mode device by itself (and picks BR/EDR for a box it paired with that way), its write sockets give no backpressure, and a `DBUS=0` build would have no client at all.
+- **The server does go through bluetoothd:** the kernel gives the ATT channel of an incoming LE connection to whoever listens on it, and that is bluetoothd, which also owns pairing and the GATT database every central expects.
+- **The Nordic UART Service** for the server, not a UUID of our own: every BLE terminal app knows it.
+- **Writes arrive as method calls** (`WriteValue`), not through a socket from `AcquireWrite`: a call says which device wrote, a socket doesn't.
+
 ## Tested on
+
+`bleconsole` isn't in this list yet: see [BLE.md](BLE.md#what-is-and-isnt-tested).
 
 **Servers:**
 
