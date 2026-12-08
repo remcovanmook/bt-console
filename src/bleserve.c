@@ -59,6 +59,7 @@ struct serve {
 	const struct ble_profile *profile;
 	const char *want_adapter;	/* -i, or NULL: every adapter */
 	const char *storage;
+	const char *name;		/* --name: advertised instead of the adapter's name */
 	char **command;
 	int insecure, gap_ms;
 	char *bluez_owner;
@@ -810,6 +811,31 @@ static const sd_bus_vtable adv_vtable[] = {
 	SD_BUS_VTABLE_END
 };
 
+/* --name: a name of its own instead of the adapter's. bluetoothd takes one or the other. */
+static int get_adv_name(sd_bus *bus, const char *path, const char *iface, const char *prop, sd_bus_message *reply,
+			void *ud, sd_bus_error *err)
+{
+	struct serve *s = ud;
+
+	return sd_bus_message_append(reply, "s", s->name);
+}
+
+static int get_adv_no_includes(sd_bus *bus, const char *path, const char *iface, const char *prop,
+			       sd_bus_message *reply, void *ud, sd_bus_error *err)
+{
+	return sd_bus_message_append(reply, "as", 0);
+}
+
+static const sd_bus_vtable adv_named_vtable[] = {
+	SD_BUS_VTABLE_START(0),
+	SD_BUS_PROPERTY("Type", "s", get_adv_type, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+	SD_BUS_PROPERTY("ServiceUUIDs", "as", get_adv_uuids, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+	SD_BUS_PROPERTY("Includes", "as", get_adv_no_includes, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+	SD_BUS_PROPERTY("LocalName", "s", get_adv_name, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+	SD_BUS_METHOD("Release", "", "", method_ok, 0),
+	SD_BUS_VTABLE_END
+};
+
 /* A device connected: during a session, nobody else may. */
 static int on_props_changed(sd_bus_message *m, void *ud, sd_bus_error *err)
 {
@@ -866,6 +892,8 @@ static void serve_usage(FILE *f)
 		"      --idle-timeout T  log a session out after T with no input (e.g. 15m; default: never)\n"
 		"      --first-input-timeout T\n"
 		"                        drop a connection that sends no key within T (default 30s; 0 = never)\n"
+		"      --name NAME       advertise as NAME, not under the adapter's name (so that a\n"
+		"                        client can tell this from the box's classic Bluetooth)\n"
 		"      --no-winsize      don't ask the client's terminal for its size (for terminal apps\n"
 		"                        that show the question as text)\n"
 		"      --gap MS          at least MS between two packets of output (default %d)\n"
@@ -879,6 +907,7 @@ int ble_serve(int argc, char **argv)
 		{ "adapter", required_argument, NULL, 'i' },
 		{ "insecure", no_argument, NULL, 'I' },
 		{ "storage", required_argument, NULL, 's' },
+		{ "name", required_argument, NULL, 'N' },
 		{ "no-winsize", no_argument, NULL, 'W' },
 		{ "idle-timeout", required_argument, NULL, 'T' },
 		{ "first-input-timeout", required_argument, NULL, 'F' },
@@ -898,6 +927,7 @@ int ble_serve(int argc, char **argv)
 		case 'i': s.want_adapter = optarg; break;
 		case 'I': s.insecure = 1; break;
 		case 's': s.storage = optarg; break;
+		case 'N': s.name = optarg; break;
 		case 'W': winsize_enabled = 0; break;
 		case 'T':
 			if ((idle_ms = parse_duration_ms(optarg)) < 0) {
@@ -952,7 +982,8 @@ int ble_serve(int argc, char **argv)
 	    sd_bus_add_object_vtable(s.bus, NULL, SVC_PATH, "org.bluez.GattService1", service_vtable, &s) < 0 ||
 	    sd_bus_add_object_vtable(s.bus, NULL, RX_PATH, "org.bluez.GattCharacteristic1", rx_vtable, &s) < 0 ||
 	    sd_bus_add_object_vtable(s.bus, NULL, TX_PATH, "org.bluez.GattCharacteristic1", tx_vtable, &s) < 0 ||
-	    sd_bus_add_object_vtable(s.bus, NULL, ADV_PATH, "org.bluez.LEAdvertisement1", adv_vtable, &s) < 0) {
+	    sd_bus_add_object_vtable(s.bus, NULL, ADV_PATH, "org.bluez.LEAdvertisement1",
+				     s.name ? adv_named_vtable : adv_vtable, &s) < 0) {
 		logmsg("D-Bus objects: failed");
 		return 1;
 	}
