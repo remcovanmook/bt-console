@@ -1202,8 +1202,10 @@ int main(int argc, char **argv)
 	load_keys();
 	mgmt_setup();
 	build_table();
-	logmsg("GATT: %s at 0x%04x-0x%04x%s", "Nordic UART Service", tab[n_attr - 1].h > 0 ? h_tx - (psm ? 3 : 1) : 0,
-	       last_end, ll_privacy ? "" : " (no LL Privacy: GAP has 5 handles)");
+	for (i = n_attr - 1; tab[i].kind != A_SVC; i--)
+		;
+	logmsg("GATT: Nordic UART Service at 0x%04x-0x%04x%s", tab[i].h, tab[i].end,
+	       ll_privacy ? "" : " (no LL Privacy: GAP has 5 handles)");
 	if (psm)
 		chan_fd = chan_listen();
 	att = att_fd = att_listen();
