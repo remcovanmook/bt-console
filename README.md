@@ -81,7 +81,7 @@ If the console doesn't answer, an SDP query says whether the box itself is there
 
 ## Bluetooth Low Energy
 
-`bleconsole` comes with `btconsole` on every platform. **It is new and hasn't run on a radio yet:** [docs/BLE.md](docs/BLE.md#what-is-and-isnt-tested) says exactly what was tested and how.
+`bleconsole` comes with `btconsole` on every platform. **It is new:** pairing and login sessions were tested on real hardware from the Linux client, macOS and an Android phone against one kind of box (BlueZ 5.85, an Intel controller), and those tests found and fixed bugs that had stopped every session after the first. Two other boxes had Bluetooth controller or driver trouble with Low Energy, and the Windows client and most serial adapters are still untested. [docs/BLE.md](docs/BLE.md#what-is-and-isnt-tested) says exactly what was tested and what was found.
 
 **A BLE serial adapter** on a switch's or router's console port:
 
