@@ -26,6 +26,9 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
+#include <stddef.h>
+#include <time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -43,7 +46,9 @@
 #define MAX_KEYS		32
 #define ATT_MTU_MAX		517	/* bluetoothd's: BT_ATT_MAX_LE_MTU */
 
-static int mgmt = -1, att_fd = -1, sdp_fd = -1;
+static int mgmt = -1, att_fd = -1, sdp_fd = -1, sdp_unix = -1;
+#define MAX_SDP_CLIENTS	8
+static struct { int fd, local; uint16_t mtu; } sdp_clients[MAX_SDP_CLIENTS];	/* on PSM 1 and /run/sdp */
 static unsigned hci_index;
 static bdaddr_t adapter;
 static char adapter_str[18];
@@ -478,117 +483,6 @@ static void mgmt_setup(void)
 		logmsg("hci%u: advertising as %s", hci_index, dev_name);
 }
 
-/* ---- SDP: one record, the same answer to every search ---- */
-
-static int sdp_listen(void)
-{
-	struct sockaddr_l2 a = { .l2_family = AF_BLUETOOTH, .l2_psm = htole16(1), .l2_bdaddr = adapter };
-	int fd = socket(AF_BLUETOOTH, SOCK_SEQPACKET | SOCK_CLOEXEC, BTPROTO_L2CAP);
-
-	if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0 || listen(fd, 4) < 0) {
-		logmsg("SDP: %s", strerror(errno));
-		return -1;
-	}
-	return fd;
-}
-
-static void sdp_serve(int c)
-{
-	static const uint8_t rec[] = {
-		0x09, 0x00, 0x00, 0x0a, 0x00, 0x01, 0x00, 0x01,			/* handle */
-		0x09, 0x00, 0x01, 0x35, 0x03, 0x19, 0x11, 0x01,			/* Serial Port */
-		0x09, 0x00, 0x04, 0x35, 0x0c, 0x35, 0x03, 0x19, 0x01, 0x00,	/* L2CAP, */
-		0x35, 0x05, 0x19, 0x00, 0x03, 0x08, 22,				/* RFCOMM channel 22 */
-		0x09, 0x00, 0x05, 0x35, 0x03, 0x19, 0x10, 0x02,			/* public browse group */
-		0x09, 0x00, 0x09, 0x35, 0x08, 0x35, 0x06, 0x19, 0x11, 0x01, 0x09, 0x01, 0x00,	/* Serial Port 1.0 */
-		0x09, 0x01, 0x00, 0x25, 0x0b, 'S', 'e', 'r', 'i', 'a', 'l', ' ', 'P', 'o', 'r', 't',
-		0x09, 0x01, 0x01, 0x25, 0x09, 'b', 't', 'c', 'o', 'n', 's', 'o', 'l', 'e',
-	};
-	/* the SDP server's own record, handle 0: macOS asks for it first (as bluetoothd answers it) */
-	static const uint8_t self[] = {
-		0x09, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x00,
-		0x09, 0x00, 0x01, 0x35, 0x03, 0x19, 0x10, 0x00,
-		0x09, 0x02, 0x00, 0x35, 0x03, 0x09, 0x01, 0x00,			/* version 1.0 */
-		0x09, 0x02, 0x01, 0x0a, 0x00, 0x00, 0x00, 0x01,			/* database state */
-	};
-	uint8_t req[512], rsp[512];
-	ssize_t n;
-
-	while ((n = read(c, req, sizeof(req))) >= 5) {
-		size_t len = 0;
-		uint8_t *p = rsp + 5;
-		int ours = 1, i, end;
-
-		/* a search: every 16-bit UUID of its pattern has to be one the record has */
-		if ((req[0] == 0x02 || req[0] == 0x06) && n > 7 && req[5] == 0x35) {
-			end = 7 + req[6];
-			for (i = 7; i + 2 < end && i + 2 < n; i += 3) {
-				unsigned u = req[i + 1] << 8 | req[i + 2];
-
-				if (req[i] != 0x19 || (u != 0x1101 && u != 0x0003 && u != 0x0100 && u != 0x1002))
-					ours = 0;
-			}
-		}
-		if (req[0] == 0x04 && n >= 9 && !memcmp(req + 5, "\x00\x00\x00\x00", 4)) {
-			rsp[0] = 0x05;
-			p[0] = 0; p[1] = sizeof(self) + 2;
-			p[2] = 0x35; p[3] = sizeof(self);
-			memcpy(p + 4, self, sizeof(self));
-			p[4 + sizeof(self)] = 0;
-			len = 5 + sizeof(self);
-			goto send;
-		}
-		if (req[0] == 0x04 && n >= 9 && memcmp(req + 5, "\x00\x01\x00\x01", 4))
-			req[0] = 0xff;		/* not our record's handle */
-		if (!ours && req[0] == 0x02) {
-			rsp[0] = 0x03;
-			memcpy(p, "\x00\x00\x00\x00\x00", 5);
-			len = 5;
-			goto send;
-		}
-		if (!ours && req[0] == 0x06) {
-			rsp[0] = 0x07;
-			memcpy(p, "\x00\x02\x35\x00\x00", 5);
-			len = 5;
-			goto send;
-		}
-		switch (req[0]) {
-		case 0x02:	/* ServiceSearch: one record, its handle */
-			rsp[0] = 0x03;
-			memcpy(p, "\x00\x01\x00\x01\x00\x01\x00\x01\x00", 9);
-			len = 9;
-			break;
-		case 0x04:	/* ServiceAttribute: the record's attributes */
-			rsp[0] = 0x05;
-			p[0] = 0; p[1] = sizeof(rec) + 2;
-			p[2] = 0x35; p[3] = sizeof(rec);
-			memcpy(p + 4, rec, sizeof(rec));
-			p[4 + sizeof(rec)] = 0;
-			len = 5 + sizeof(rec);
-			break;
-		case 0x06:	/* ServiceSearchAttribute: a list of one record */
-			rsp[0] = 0x07;
-			p[0] = 0; p[1] = sizeof(rec) + 4;
-			p[2] = 0x35; p[3] = sizeof(rec) + 2;
-			p[4] = 0x35; p[5] = sizeof(rec);
-			memcpy(p + 6, rec, sizeof(rec));
-			p[6 + sizeof(rec)] = 0;
-			len = 7 + sizeof(rec);
-			break;
-		default:
-			rsp[0] = 0x01;
-			p[0] = 0; p[1] = req[0] == 0xff ? 2 : 3;	/* invalid record handle, or request syntax */
-			len = 2;
-		}
-send:
-		rsp[1] = req[1]; rsp[2] = req[2];
-		rsp[3] = len >> 8; rsp[4] = len;
-		if (write(c, rsp, 5 + len) < 0)
-			break;
-	}
-	close(c);
-}
-
 /*
  * ---- GATT ----
  *
@@ -894,6 +788,11 @@ static pid_t run_session(int fd, const char *peer, int others)
 	close(mgmt);		/* this process is the session only: none of the daemon's sockets */
 	close(att_fd);
 	close(sdp_fd);
+	if (sdp_unix >= 0)
+		close(sdp_unix);
+	for (i = 0; i < MAX_SDP_CLIENTS; i++)
+		if (sdp_clients[i].fd >= 0)
+			close(sdp_clients[i].fd);
 	if (chan_fd >= 0)
 		close(chan_fd);
 	for (i = 0; i < MAX_CONNS; i++) {
@@ -1117,6 +1016,543 @@ static void att_pdu(struct conn *c, const uint8_t *p, ssize_t n)
 		drop(c, "ATT channel closed");
 }
 
+/*
+ * ---- SDP ----
+ *
+ * bluetoothd's SDP server (BlueZ src/sdpd-*.c), cut down to what a console box has:
+ *   0x00000000  the server itself: class 0x1000, version 1.0, database state (register_server_service)
+ *   0x00000001  the public browse group (register_public_browse_group)
+ *   0x00010000  Device ID: PnP 1.03, 1d6b:0246 version 5.85, source USB (register_device_id, main.c)
+ *   then one record per GATT service, ATT over L2CAP PSM 31 with its handles (gatt-database.c
+ *   record_new, database_add_record), then what is registered on the local socket, /run/sdp
+ *   (bluetoothd --compat): btconsole serve's Serial Port record, which lives as long as its connection.
+ * A search matches a record that holds every UUID of the pattern anywhere in it (sdp_match_uuid);
+ * attributes go out in id order, cut to what the request and the channel's MTU allow, with
+ * bluetoothd's 8-byte continuation state (sdp_cont_state_t: timestamp, bytes sent).
+ * No audio, HID or network records: minigatt offers none of those.
+ */
+#define SOL_L2CAP		6
+#define L2CAP_OPTIONS		1
+#define MAX_RECS		16
+
+struct l2cap_options { uint16_t omtu, imtu, flush_to; uint8_t mode, fcs, max_tx; uint16_t txwin_size; };
+
+struct rec {
+	uint32_t handle;
+	int owner;		/* the /run/sdp connection that registered it, or -1 */
+	uint16_t len;
+	uint8_t data[600];	/* (attribute id, value) pairs in id order, without the outer sequence */
+};
+
+static struct rec recs[MAX_RECS];
+static int n_recs;
+static uint32_t next_rec = 0x10000, db_state;
+
+/* Writing data elements */
+static uint8_t *de_u16(uint8_t *p, unsigned v) { *p++ = 0x09; *p++ = v >> 8; *p++ = v; return p; }
+static uint8_t *de_u32(uint8_t *p, uint32_t v) { *p++ = 0x0a; *p++ = v >> 24; *p++ = v >> 16; *p++ = v >> 8; *p++ = v; return p; }
+static uint8_t *de_uuid16(uint8_t *p, unsigned v) { *p++ = 0x19; *p++ = v >> 8; *p++ = v; return p; }
+static uint8_t *de_bool(uint8_t *p, int v) { *p++ = 0x28; *p++ = !!v; return p; }
+static uint8_t *de_text(uint8_t *p, const char *t) { size_t n = strlen(t); *p++ = 0x25; *p++ = n; memcpy(p, t, n); return p + n; }
+static uint8_t *de_seq(uint8_t *p) { *p = 0x35; return p + 2; }		/* its length is set by de_end */
+static uint8_t *de_end(uint8_t *seq, uint8_t *p) { seq[-1] = p - seq; return p; }
+#define ATTR(p, id)	de_u16(p, id)
+
+/* The length of the data element at p, header included, or 0 if it doesn't fit in n bytes. */
+static size_t de_size(const uint8_t *p, size_t n)
+{
+	unsigned type = p[0] >> 3, sz = p[0] & 7;
+	size_t h = 1, len;
+
+	if (!n)
+		return 0;
+	if (type == 0)
+		len = 0;
+	else if (sz < 5)
+		len = (type == 1 || type == 2 || type == 3 || type == 5) ? 1u << sz : 0;
+	else if (sz == 5 && n >= 2)
+		len = p[1], h = 2;
+	else if (sz == 6 && n >= 3)
+		len = p[1] << 8 | p[2], h = 3;
+	else if (sz == 7 && n >= 5)
+		len = (size_t)p[1] << 24 | p[2] << 16 | p[3] << 8 | p[4], h = 5;
+	else
+		return 0;
+	if (type == 0 && sz)
+		return 0;
+	return h + len <= n ? h + len : 0;
+}
+
+static size_t de_hdr(const uint8_t *p)
+{
+	unsigned sz = p[0] & 7;
+
+	return sz == 5 ? 2 : sz == 6 ? 3 : sz == 7 ? 5 : 1;
+}
+
+/* A UUID data element as 128 bits (the Bluetooth base for 16 and 32), into u; 0 if it isn't one. */
+static int de_uuid(const uint8_t *p, size_t n, uint8_t u[16])
+{
+	static const uint8_t base[16] = { 0, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0x80, 0x5f, 0x9b, 0x34, 0xfb };
+
+	memcpy(u, base, 16);
+	if (p[0] == 0x19 && n >= 3)
+		memcpy(u + 2, p + 1, 2);
+	else if (p[0] == 0x1a && n >= 5)
+		memcpy(u, p + 1, 4);
+	else if (p[0] == 0x1c && n >= 17)
+		memcpy(u, p + 1, 16);
+	else
+		return 0;
+	return 1;
+}
+
+/* Does the element at p (of n bytes) hold UUID u anywhere? */
+static int de_has_uuid(const uint8_t *p, size_t n, const uint8_t u[16])
+{
+	uint8_t v[16];
+	size_t len, h;
+
+	while (n && (len = de_size(p, n))) {
+		if (de_uuid(p, len, v) && !memcmp(u, v, 16))
+			return 1;
+		if ((p[0] >> 3) == 6 || (p[0] >> 3) == 7) {	/* sequence, alternative */
+			h = de_hdr(p);
+			if (de_has_uuid(p + h, len - h, u))
+				return 1;
+		}
+		p += len;
+		n -= len;
+	}
+	return 0;
+}
+
+static void add_rec(uint32_t handle, int owner, const uint8_t *data, size_t len)
+{
+	struct rec *r;
+
+	if (n_recs == MAX_RECS || len + 8 > sizeof(r->data))
+		return;
+	r = &recs[n_recs++];
+	r->handle = handle;
+	r->owner = owner;
+	/* attribute 0, its handle, first: the record handle the server gave it */
+	de_u32(ATTR(r->data, 0x0000), handle);
+	memcpy(r->data + 8, data, len);
+	r->len = 8 + len;
+	db_state = time(NULL);
+}
+
+static uint32_t gatt_record(uint16_t start, uint16_t end, const uint8_t *uuid, int ulen, const char *name)
+{
+	uint8_t d[200], *p = d, *s, *t;
+
+	s = de_seq(ATTR(p, 0x0001));
+	if (ulen == 2) {
+		p = de_uuid16(s, uuid[0] | uuid[1] << 8);
+	} else {
+		int i;
+
+		p = s;
+		*p++ = 0x1c;
+		for (i = 15; i >= 0; i--)	/* SDP is big-endian, ATT little-endian */
+			*p++ = uuid[i];
+	}
+	p = de_end(s, p);
+	s = de_seq(ATTR(p, 0x0004));
+	t = de_seq(s);
+	p = de_end(t, de_u16(de_uuid16(t, 0x0100), 0x001f));	/* L2CAP, PSM 31 */
+	t = de_seq(p);
+	p = de_end(t, de_u16(de_u16(de_uuid16(t, 0x0007), start), end));	/* ATT, its handles */
+	p = de_end(s, p);
+	s = de_seq(ATTR(p, 0x0005));
+	p = de_end(s, de_uuid16(s, 0x1002));
+	if (ulen == 2 && uuid[0] == 0x00 && uuid[1] == 0x18) {	/* only on GAP */
+		p = de_text(ATTR(p, 0x000a), "http://www.bluez.org/");
+		p = de_text(ATTR(p, 0x000b), "http://www.bluez.org/");
+		p = de_text(ATTR(p, 0x000c), "http://www.bluez.org/");
+	}
+	if (name) {	/* bluetoothd names the services it knows (bt_uuid16_to_str) */
+		p = de_text(ATTR(p, 0x0100), name);
+		p = de_text(ATTR(p, 0x0102), "BlueZ");
+	}
+	add_rec(next_rec, -1, d, p - d);
+	return next_rec++;
+}
+
+static void sdp_records(void)
+{
+	uint8_t d[200], *p, *s;
+	int i;
+
+	p = d;
+	s = de_seq(ATTR(p, 0x0001));
+	p = de_end(s, de_uuid16(s, 0x1000));
+	s = de_seq(ATTR(p, 0x0200));
+	p = de_end(s, de_u16(s, 0x0100));
+	add_rec(0, -1, d, p - d);	/* 0x0201, the database state, is added when it is asked for */
+
+	p = d;
+	s = de_seq(ATTR(p, 0x0001));
+	p = de_end(s, de_uuid16(s, 0x1001));
+	p = de_uuid16(ATTR(p, 0x0200), 0x1002);
+	add_rec(1, -1, d, p - d);
+
+	p = d;
+	s = de_seq(ATTR(p, 0x0001));
+	p = de_end(s, de_uuid16(s, 0x1200));
+	s = de_seq(ATTR(p, 0x0005));
+	p = de_end(s, de_uuid16(s, 0x1002));
+	s = de_seq(ATTR(p, 0x0009));
+	{
+		uint8_t *t = de_seq(s);
+
+		p = de_end(s, de_end(t, de_u16(de_uuid16(t, 0x1200), 0x0103)));
+	}
+	p = de_u16(ATTR(p, 0x0200), 0x0103);
+	p = de_u16(ATTR(p, 0x0201), 0x1d6b);
+	p = de_u16(ATTR(p, 0x0202), 0x0246);
+	p = de_u16(ATTR(p, 0x0203), 0x0555);
+	p = de_bool(ATTR(p, 0x0204), 1);
+	p = de_u16(ATTR(p, 0x0205), 0x0002);
+	add_rec(next_rec++, -1, d, p - d);
+
+	for (i = 0; i < n_attr; i++) {
+		const struct attr *a = &tab[i];
+		const char *name = NULL;
+
+		if (a->kind != A_SVC)
+			continue;
+		if (a->ulen == 2)
+			name = a->uuid[0] == 0x00 ? "Generic Access Profile" : a->uuid[0] == 0x01 ? "Generic Attribute Profile" :
+			       "Device Information";
+		gatt_record(a->h, a->end, a->uuid, a->ulen, name);
+	}
+}
+
+/* The record's attributes the list asks for (ids and id ranges), as (id, value) pairs into out. */
+static int select_attrs(const struct rec *r, const uint8_t *list, size_t ln, uint8_t *out, size_t max)
+{
+	uint8_t state[8];
+	size_t n = 0, i, len, vlen;
+	const uint8_t *p;
+
+	for (p = r->data; p < r->data + r->len; p += 3 + vlen) {
+		unsigned id = p[1] << 8 | p[2];
+		int want = 0;
+
+		vlen = de_size(p + 3, r->data + r->len - p - 3);
+		for (i = 0; i < ln && (len = de_size(list + i, ln - i)); i += len) {
+			if (list[i] == 0x09 && len == 3)
+				want |= id == (unsigned)(list[i + 1] << 8 | list[i + 2]);
+			else if (list[i] == 0x0a && len == 5)
+				want |= id >= (unsigned)(list[i + 1] << 8 | list[i + 2]) && id <= (unsigned)(list[i + 3] << 8 | list[i + 4]);
+			else
+				return -1;
+		}
+		if (want && n + 3 + vlen <= max) {
+			memcpy(out + n, p, 3 + vlen);
+			n += 3 + vlen;
+		}
+		/* the server's database state goes right after its version list (0x0200) */
+		if (want && r->handle == 0 && id == 0x0200 && n + 8 <= max) {
+			for (i = 0; i < ln && (len = de_size(list + i, ln - i)); i += len)
+				if ((list[i] == 0x09 && (list[i + 1] << 8 | list[i + 2]) == 0x0201) ||
+				    (list[i] == 0x0a && (list[i + 1] << 8 | list[i + 2]) <= 0x0201 && (list[i + 3] << 8 | list[i + 4]) >= 0x0201))
+					break;
+			if (i < ln) {
+				de_u32(ATTR(state, 0x0201), db_state);
+				memcpy(out + n, state, 8);
+				n += 8;
+			}
+		}
+	}
+	return n;
+}
+
+/* A search pattern, a sequence of UUIDs: does the record have them all? -1: not a pattern. */
+static int matches(const struct rec *r, const uint8_t *pat, size_t n)
+{
+	uint8_t u[16];
+	size_t i, len;
+
+	for (i = 0; i < n && (len = de_size(pat + i, n - i)); i += len) {
+		if (!de_uuid(pat + i, len, u))
+			return -1;
+		if (!de_has_uuid(r->data, r->len, u))
+			return 0;
+	}
+	return 1;
+}
+
+static size_t sdp_error(uint8_t *rsp, unsigned code)
+{
+	rsp[0] = 0x01;
+	rsp[5] = code >> 8;
+	rsp[6] = code;
+	return 2;
+}
+
+/*
+ * A sequence around the m bytes at at + 3: with a one-byte length where it fits, as bluetoothd's
+ * sdp_gen_pdu() writes them, else two. Its whole size.
+ */
+static size_t seq_wrap(uint8_t *at, size_t m)
+{
+	if (m < 256) {
+		memmove(at + 2, at + 3, m);
+		at[0] = 0x35;
+		at[1] = m;
+		return 2 + m;
+	}
+	at[0] = 0x36;
+	at[1] = m >> 8;
+	at[2] = m;
+	return 3 + m;
+}
+
+/* One request; the response's parameters into rsp + 5, their length returned. */
+static size_t sdp_request(int fd, uint16_t mtu, const uint8_t *req, size_t n, uint8_t *rsp)
+{
+	static uint8_t whole[4096];
+	size_t plen = n >= 5 ? (size_t)(req[3] << 8 | req[4]) : 0, i, pl = 0, al = 0, len, total = 0, off = 0, max;
+	const uint8_t *p = req + 5, *end = req + 5 + plen, *pat = NULL, *attrs = NULL;
+	uint32_t handle = 0;
+	unsigned maxv = 0;
+	int k, m;
+
+	if (n < 5 || 5 + plen != n)
+		return sdp_error(rsp, 0x0004);	/* invalid PDU size */
+	switch (req[0]) {
+	case 0x75: {	/* register, on the local socket: flags, [address], the record */
+		const uint8_t *r = p + 1 + ((p[0] & 0x02) ? 6 : 0);
+
+		if (!(len = de_size(r, end - r)) || (r[0] != 0x35 && r[0] != 0x36))
+			return sdp_error(rsp, 0x0003);
+		/* the record's own handle (attribute 0), if it has one, is replaced by ours */
+		for (i = de_hdr(r); i + 3 < len && r[i] == 0x09; i += 3 + de_size(r + i + 3, len - i - 3))
+			if (!(r[i + 1] | r[i + 2]))
+				break;
+		if (i + 3 < len && r[i] == 0x09 && !(r[i + 1] | r[i + 2])) {
+			memmove(whole, r + de_hdr(r), i - de_hdr(r));
+			k = i + 3 + de_size(r + i + 3, len - i - 3);
+			memcpy(whole + i - de_hdr(r), r + k, len - k);
+			add_rec(next_rec, fd, whole, len - de_hdr(r) - (k - i));
+		} else {
+			add_rec(next_rec, fd, r + de_hdr(r), len - de_hdr(r));
+		}
+		rsp[0] = 0x76;
+		rsp[5] = next_rec >> 24; rsp[6] = next_rec >> 16; rsp[7] = next_rec >> 8; rsp[8] = next_rec;
+		logmsg("SDP: record 0x%05x registered", next_rec);
+		next_rec++;
+		return 4;
+	}
+	case 0x79:	/* remove, on the local socket */
+		handle = plen >= 4 ? (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3] : 0;
+		for (k = 0; k < n_recs && !(recs[k].handle == handle && recs[k].owner == fd); k++)
+			;
+		rsp[0] = 0x80;
+		rsp[5] = 0;
+		rsp[6] = k < n_recs ? 0 : 0x02;
+		if (k < n_recs) {
+			recs[k] = recs[--n_recs];
+			db_state = time(NULL);
+		}
+		return 2;
+	case 0x02:	/* ServiceSearch: pattern, maximum count, continuation */
+	case 0x06:	/* ServiceSearchAttribute: pattern, maximum bytes, attribute list, continuation */
+		pat = p;
+		if (!(pl = de_size(p, end - p)) || p[0] != 0x35 || end - p < (ptrdiff_t)pl + 2)
+			return sdp_error(rsp, 0x0003);
+		maxv = p[pl] << 8 | p[pl + 1];
+		p += pl + 2;
+		break;
+	case 0x04:	/* ServiceAttribute: handle, maximum bytes, attribute list, continuation */
+		if (plen < 7)
+			return sdp_error(rsp, 0x0003);
+		handle = (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3];
+		maxv = p[4] << 8 | p[5];
+		p += 6;
+		break;
+	default:
+		return sdp_error(rsp, 0x0003);
+	}
+	if (req[0] != 0x02) {
+		attrs = p;
+		if (p >= end || !(al = de_size(p, end - p)) || p[0] != 0x35)
+			return sdp_error(rsp, 0x0003);
+		p += al;
+		if (maxv < 7)
+			return sdp_error(rsp, 0x0003);
+	}
+	/* the continuation state: what we sent, as bytes (attributes) or records (a search) */
+	if (p >= end || p + 1 + p[0] != end || (p[0] && p[0] != 8))
+		return sdp_error(rsp, p >= end ? 0x0003 : 0x0005);
+	if (p[0])
+		off = p[5] | p[6] << 8;
+
+	if (req[0] == 0x02) {
+		uint8_t *o = rsp + 9;
+		unsigned found = 0, sent = 0, room = (mtu - 5 - 4 - 9) / 4;
+
+		for (k = 0; k < n_recs; k++) {
+			if ((m = matches(&recs[k], pat + 2, pl - 2)) < 0)
+				return sdp_error(rsp, 0x0003);
+			if (!m || found == maxv)
+				continue;
+			if (found++ >= off && sent < room) {
+				o[0] = recs[k].handle >> 24; o[1] = recs[k].handle >> 16; o[2] = recs[k].handle >> 8; o[3] = recs[k].handle;
+				o += 4;
+				sent++;
+			}
+		}
+		rsp[0] = 0x03;
+		rsp[5] = found >> 8; rsp[6] = found;
+		rsp[7] = sent >> 8; rsp[8] = sent;
+		if (off + sent < found) {
+			memset(o, 0, 9);
+			o[0] = 8;
+			o[5] = (off + sent) & 0xff;
+			o[6] = (off + sent) >> 8;
+			o += 9;
+		} else {
+			*o++ = 0;
+		}
+		return o - (rsp + 5);
+	}
+	/* all of the answer, then the part of it that goes in this response */
+	if (req[0] == 0x04) {
+		for (k = 0; k < n_recs && recs[k].handle != handle; k++)
+			;
+		if (k == n_recs)
+			return sdp_error(rsp, 0x0002);	/* invalid record handle */
+		if ((m = select_attrs(&recs[k], attrs + de_hdr(attrs), al - de_hdr(attrs), whole + 3, sizeof(whole) - 3)) < 0)
+			return sdp_error(rsp, 0x0003);
+		total = seq_wrap(whole, m);
+	} else {
+		total = 3;
+		for (k = 0; k < n_recs; k++) {
+			if ((m = matches(&recs[k], pat + 2, pl - 2)) < 0)
+				return sdp_error(rsp, 0x0003);
+			if (!m || total + 3 > sizeof(whole))
+				continue;
+			m = select_attrs(&recs[k], attrs + de_hdr(attrs), al - de_hdr(attrs), whole + total + 3,
+					 sizeof(whole) - total - 3);
+			if (m < 0)
+				return sdp_error(rsp, 0x0003);
+			if (!m)
+				continue;	/* bluetoothd leaves out a record with none of the attributes */
+			total += seq_wrap(whole + total, m);
+		}
+		total = seq_wrap(whole, total - 3);
+	}
+	if (off > total)
+		return sdp_error(rsp, 0x0005);
+	max = mtu - 5 - 4 - 9 - 2;	/* as service_attr_req(): header, handle, continuation, count */
+	if (max > maxv)
+		max = maxv;
+	len = total - off > max ? max : total - off;
+	rsp[0] = req[0] + 1;
+	rsp[5] = len >> 8; rsp[6] = len;
+	memcpy(rsp + 7, whole + off, len);
+	i = 7 + len;
+	if (off + len < total) {
+		memset(rsp + i, 0, 9);
+		rsp[i] = 8;
+		rsp[i + 1] = db_state; rsp[i + 2] = db_state >> 8; rsp[i + 3] = db_state >> 16; rsp[i + 4] = db_state >> 24;
+		rsp[i + 5] = (off + len) & 0xff;
+		rsp[i + 6] = (off + len) >> 8;
+		i += 9;
+	} else {
+		rsp[i++] = 0;
+	}
+	return i - 5;
+}
+
+/* A request on a connection; 0, or -1 when it closed. */
+static int sdp_client(int c)
+{
+	uint8_t req[1024], rsp[1100];
+	ssize_t n = read(sdp_clients[c].fd, req, sizeof(req));
+	size_t len;
+	int k;
+
+	if (n <= 0) {
+		/* a local client's records go with it (sdp_svcdb_collect_all) */
+		for (k = 0; k < n_recs; )
+			if (recs[k].owner == sdp_clients[c].fd) {
+				logmsg("SDP: record 0x%05x removed", recs[k].handle);
+				recs[k] = recs[--n_recs];
+				db_state = time(NULL);
+			} else {
+				k++;
+			}
+		close(sdp_clients[c].fd);
+		sdp_clients[c].fd = -1;
+		return -1;
+	}
+	memset(rsp, 0, 16);
+	if (!sdp_clients[c].local && n >= 1 && (req[0] == 0x75 || req[0] == 0x79))
+		len = sdp_error(rsp, 0x0003);		/* registering is for the local socket only */
+	else
+		len = sdp_request(sdp_clients[c].fd, sdp_clients[c].mtu, req, n, rsp);
+	rsp[1] = n >= 3 ? req[1] : 0;
+	rsp[2] = n >= 3 ? req[2] : 0;
+	rsp[3] = len >> 8;
+	rsp[4] = len;
+	if (write(sdp_clients[c].fd, rsp, 5 + len) < 0) { }
+	return 0;
+}
+
+static void sdp_accept(int lfd, int local)
+{
+	struct l2cap_options o = { .omtu = 672 };
+	socklen_t ol = sizeof(o);
+	int fd = accept4(lfd, NULL, NULL, SOCK_CLOEXEC), c;
+
+	if (fd < 0)
+		return;
+	for (c = 0; c < MAX_SDP_CLIENTS && sdp_clients[c].fd >= 0; c++)
+		;
+	if (c == MAX_SDP_CLIENTS) {
+		close(fd);
+		return;
+	}
+	if (local || getsockopt(fd, SOL_L2CAP, L2CAP_OPTIONS, &o, &ol) < 0 || o.omtu < 48)
+		o.omtu = local ? 1024 : 672;
+	if (o.omtu > 1024)
+		o.omtu = 1024;
+	sdp_clients[c].fd = fd;
+	sdp_clients[c].local = local;
+	sdp_clients[c].mtu = o.omtu;
+}
+
+static int sdp_listen(void)
+{
+	struct sockaddr_l2 a = { .l2_family = AF_BLUETOOTH, .l2_psm = htole16(1), .l2_bdaddr = adapter };
+	struct sockaddr_un un = { .sun_family = AF_UNIX, .sun_path = "/run/sdp" };
+	int fd = socket(AF_BLUETOOTH, SOCK_SEQPACKET | SOCK_CLOEXEC, BTPROTO_L2CAP), c;
+
+	for (c = 0; c < MAX_SDP_CLIENTS; c++)
+		sdp_clients[c].fd = -1;
+	/* the local socket, as bluetoothd --compat has it: for btconsole serve's record */
+	sdp_unix = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	unlink(un.sun_path);
+	if (sdp_unix < 0 || bind(sdp_unix, (struct sockaddr *)&un, sizeof(un)) < 0 || listen(sdp_unix, 4) < 0) {
+		logmsg("SDP: %s: %s", un.sun_path, strerror(errno));
+		if (sdp_unix >= 0)
+			close(sdp_unix);
+		sdp_unix = -1;
+	} else {
+		chmod(un.sun_path, 0660);
+	}
+	if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0 || listen(fd, 4) < 0) {
+		logmsg("SDP: %s", strerror(errno));
+		return -1;
+	}
+	return fd;
+}
+
 /* bleconsole serve's L2CAP channel, which its own clients open instead of subscribing. */
 static int chan_listen(void)
 {
@@ -1210,6 +1646,7 @@ int main(int argc, char **argv)
 		chan_fd = chan_listen();
 	att = att_fd = att_listen();
 	sdp = sdp_fd = sdp_listen();
+	sdp_records();
 	if (decoy) {
 		/*
 		 * A Mac that knew this box under bluetoothd asks for the RFCOMM channel of a service it
@@ -1229,12 +1666,14 @@ int main(int argc, char **argv)
 			decoy_fd = -1;
 		}
 	}
-	logmsg("minigatt: GATT on the ATT channel, SDP %s", sdp >= 0 ? "with a Serial Port record for channel 22" : "not available");
+	logmsg("minigatt: GATT on the ATT channel, SDP %s", sdp >= 0 ? "on PSM 1 and /run/sdp" : "not available");
 
 	for (;;) {
-		struct pollfd fds[4 + 2 * MAX_CONNS] = {
+		/* the listeners, the SDP clients, then two for each ATT connection */
+		enum { B = 5 + MAX_SDP_CLIENTS };
+		struct pollfd fds[B + 2 * MAX_CONNS] = {
 			{ .fd = mgmt, .events = POLLIN }, { .fd = att, .events = POLLIN }, { .fd = sdp, .events = POLLIN },
-			{ .fd = chan_fd, .events = POLLIN },
+			{ .fd = chan_fd, .events = POLLIN }, { .fd = sdp_unix, .events = POLLIN },
 		};
 		pid_t pid;
 		struct pollfd dp = { .fd = decoy_fd, .events = POLLIN };
@@ -1254,10 +1693,12 @@ int main(int argc, char **argv)
 		ssize_t n;
 
 		for (i = 0; i < MAX_CONNS; i++) {
-			fds[4 + 2 * i] = (struct pollfd){ .fd = conns[i].fd, .events = POLLIN };
-			fds[5 + 2 * i] = (struct pollfd){ .fd = conns[i].subscribed ? conns[i].sess : -1, .events = POLLIN };
+			fds[B + 2 * i] = (struct pollfd){ .fd = conns[i].fd, .events = POLLIN };
+			fds[B + 1 + 2 * i] = (struct pollfd){ .fd = conns[i].subscribed ? conns[i].sess : -1, .events = POLLIN };
 		}
-		if (poll(fds, 4 + 2 * MAX_CONNS, decoy_fd >= 0 ? 100 : -1) < 0)
+		for (i = 0; i < MAX_SDP_CLIENTS; i++)
+			fds[5 + i] = (struct pollfd){ .fd = sdp_clients[i].fd, .events = POLLIN };
+		if (poll(fds, B + 2 * MAX_CONNS, decoy_fd >= 0 ? 100 : -1) < 0)
 			continue;
 		while ((pid = waitpid(-1, NULL, WNOHANG)) > 0)
 			for (i = 0; i < MAX_CHAN; i++)
@@ -1285,27 +1726,24 @@ int main(int argc, char **argv)
 				close(c);
 			}
 		}
-		if (fds[2].revents) {
-			int c = accept4(sdp, NULL, NULL, SOCK_CLOEXEC);
-
-			if (c >= 0 && fork() == 0) {
-				sdp_serve(c);
-				_exit(0);
-			}
-			if (c >= 0)
-				close(c);
-		}
+		if (fds[2].revents)
+			sdp_accept(sdp, 0);
+		if (fds[4].revents)
+			sdp_accept(sdp_unix, 1);
+		for (i = 0; i < MAX_SDP_CLIENTS; i++)
+			if (fds[5 + i].revents && sdp_clients[i].fd == fds[5 + i].fd)
+				sdp_client(i);
 		for (i = 0; i < MAX_CONNS; i++) {
 			struct conn *c = &conns[i];
 
-			if (c->fd >= 0 && fds[4 + 2 * i].revents) {
+			if (c->fd >= 0 && fds[B + 2 * i].revents) {
 				n = read(c->fd, buf, sizeof(buf));
 				if (n <= 0)
 					drop(c, "disconnected");
 				else
 					att_pdu(c, buf, n);
 			}
-			if (c->fd >= 0 && c->sess >= 0 && fds[5 + 2 * i].revents) {
+			if (c->fd >= 0 && c->sess >= 0 && fds[B + 1 + 2 * i].revents) {
 				buf[0] = 0x1b; buf[1] = h_tx & 0xff; buf[2] = h_tx >> 8;
 				n = read(c->sess, buf + 3, c->mtu - 3);
 				if (n <= 0)
