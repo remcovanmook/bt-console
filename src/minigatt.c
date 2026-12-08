@@ -33,6 +33,7 @@
 #include <unistd.h>
 
 #include "bt.h"
+#include "enrol.h"
 #include "session.h"
 #include "util.h"
 
@@ -99,10 +100,12 @@ static int unhex(const char *s, uint8_t *out, int n)
 	return 0;
 }
 
-static void addr_str(const uint8_t *a, char *out)
+static const char *addr_str(const uint8_t *a, char *out)
 {
 	sprintf(out, "%02X:%02X:%02X:%02X:%02X:%02X", a[5], a[4], a[3], a[2], a[1], a[0]);
+	return out;
 }
+
 
 static void set_addr(uint8_t a[7], const char *str, int type)
 {
@@ -217,6 +220,18 @@ static void info_set_key(const char *peer, const char *group, const uint8_t *val
 	info_set(peer, group, "Key", s);
 }
 
+/* Are there keys for this device, for this kind of address (0: classic, else LE)? */
+static int has_keys(const char *peer, int type)
+{
+	char v[40];
+
+	if (!type)
+		return info_get(peer, "LinkKey", "Key", v, sizeof(v)) == 0;
+	return info_get(peer, "LongTermKey", "Key", v, sizeof(v)) == 0 ||
+	       info_get(peer, "PeripheralLongTermKey", "Key", v, sizeof(v)) == 0 ||
+	       info_get(peer, "SlaveLongTermKey", "Key", v, sizeof(v)) == 0;
+}
+
 /* The LE address type the kernel has for a device, for bluetoothd: it loads the keys under that type. */
 static void info_set_type(const char *peer, int type)
 {
@@ -313,6 +328,9 @@ static void mgmt_send(uint16_t op, const void *data, size_t len)
 		logmsg("mgmt 0x%04x: %s", op, strerror(errno));
 }
 
+static long pair_until;
+static void pairing_done(const char *who);
+
 static void mgmt_event(const uint8_t *buf, ssize_t n)
 {
 	unsigned ev = buf[0] | buf[1] << 8, index = buf[2] | buf[3] << 8;
@@ -322,10 +340,29 @@ static void mgmt_event(const uint8_t *buf, ssize_t n)
 	if (index != hci_index)
 		return;
 	switch (ev) {
-	case 0x000f:	/* User Confirmation Request: pairing mode would decide here; the spike says yes */
+	case 0x000f: {	/* User Confirmation Request: address (7), "just works" hint, value */
+		/*
+		 * As bluetoothd's device_confirm_passkey(): a device that has keys already doesn't pair
+		 * again through "just works" (JustWorksRepairing = never); any other is the agent's to
+		 * decide, which is pairing mode's yes while it is open. Outside it there is no agent and
+		 * bluetoothd refuses (user_confirm_request_callback).
+		 */
+		int again = p[7] && has_keys(addr_str(p, who), p[6]);
+
+		logmsg("pairing: %s asks to pair: %s", who, again ? "refused: paired here already; \"minigatt remove\" it first" :
+		       pair_until ? "accepted (pairing mode)" : "refused: pairing mode is closed");
+		mgmt_send(again || !pair_until ? 0x001d : 0x001c, p, 7);
+		break;
+	}
+	case 0x000e:	/* PIN Code Request: a box with no keyboard can't */
 		addr_str(p, who);
-		logmsg("pairing: %s asks (hint %u): accepted", who, p[7]);
-		mgmt_send(0x001c, p, 7);
+		logmsg("pairing: %s asks for a PIN: refused", who);
+		mgmt_send(0x0017, p, 7);
+		break;
+	case 0x0010:	/* User Passkey Request: likewise */
+		addr_str(p, who);
+		logmsg("pairing: %s asks for a passkey: refused", who);
+		mgmt_send(0x001f, p, 7);
 		break;
 	case 0x0009:	/* New Link Key: store hint, address, type, key, PIN length */
 		addr_str(p + 1, who);
@@ -335,6 +372,7 @@ static void mgmt_event(const uint8_t *buf, ssize_t n)
 			info_set_num(who, "LinkKey", "Type", p[8]);
 			info_set_num(who, "LinkKey", "PINLength", p[25]);
 			store_name(who);
+			pairing_done(who);
 		}
 		break;
 	case 0x000a: {	/* New Long Term Key: store hint, then a struct ltk */
@@ -357,6 +395,7 @@ static void mgmt_event(const uint8_t *buf, ssize_t n)
 		if (keep) {
 			info_set_type(who, k->addr[6]);
 			store_name(who);
+			pairing_done(who);
 		}
 		break;
 	}
@@ -419,12 +458,12 @@ static int mgmt_cmd(uint16_t op, const void *data, size_t len, const char *what)
 	return -1;
 }
 
+static void advertise(int discoverable);
+
 static void mgmt_setup(void)
 {
-	static const uint8_t nus[16] = { 0x9e, 0xca, 0xdc, 0x24, 0x0e, 0xe5, 0xa9, 0xe0, 0x93, 0xf3, 0xa3, 0xb5, 0x01, 0x00, 0x40, 0x6e };
 	struct sockaddr_hci a = { .hci_family = AF_BLUETOOTH, .hci_dev = HCI_DEV_NONE, .hci_channel = HCI_CHANNEL_CONTROL };
-	uint8_t on = 1, io = 3, buf[1024], name[260];
-	size_t len;
+	uint8_t on = 1, off = 0, io = 3, buf[1024], name[260];
 
 	mgmt = socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC, BTPROTO_HCI);
 	if (mgmt < 0 || bind(mgmt, (struct sockaddr *)&a, sizeof(a)) < 0) {
@@ -452,16 +491,30 @@ static void mgmt_setup(void)
 	mgmt_cmd(0x000b, &on, 1, "simple pairing");
 	mgmt_cmd(0x000d, &on, 1, "low energy");
 	mgmt_cmd(0x0007, &on, 1, "connectable");
-	mgmt_cmd(0x0009, &on, 1, "bondable");
+	/* not pairable but in pairing mode: bluetoothd's Pairable=false, which leaves bondable off */
+	mgmt_cmd(0x0009, &off, 1, "bondable off");
+	mgmt_cmd(0x0006, (uint8_t[3]){ 0 }, 3, "discoverable off");
 	mgmt_cmd(0x0018, &io, 1, "io capability");
 	memset(name, 0, sizeof(name));
 	snprintf((char *)name, 249, "%s", dev_name);
 	snprintf((char *)name + 249, 11, "%.10s", dev_name);
 	mgmt_cmd(0x000f, name, sizeof(name), "name");
 
-	/* advertising: whatever bluetoothd left goes; ours is connectable, with the service and the name */
 	buf[0] = 0;
-	mgmt_cmd(0x003f, buf, 1, "remove advertising");
+	mgmt_cmd(0x003f, buf, 1, "remove advertising");	/* whatever bluetoothd left */
+	advertise(0);
+}
+
+/*
+ * The advertisement: connectable, with the service and the name. Discoverable (the flag the kernel
+ * puts in) only while the adapter is, as bluetoothd's get_adv_flags() does.
+ */
+static void advertise(int discoverable)
+{
+	static const uint8_t nus[16] = { 0x9e, 0xca, 0xdc, 0x24, 0x0e, 0xe5, 0xa9, 0xe0, 0x93, 0xf3, 0xa3, 0xb5, 0x01, 0x00, 0x40, 0x6e };
+	uint8_t buf[80];
+	size_t len;
+
 	/*
 	 * 31 bytes: the kernel's flags (3), the service's UUID (18), and what is left for the name: 8
 	 * characters, so that a scan that misses the scan response still learns who this is. The whole
@@ -473,7 +526,7 @@ static void mgmt_setup(void)
 
 		memset(buf, 0, 11);
 		buf[0] = 1;				/* instance */
-		buf[1] = 0x01 | 0x02;			/* connectable, discoverable */
+		buf[1] = 0x01 | (discoverable ? 0x02 : 0);	/* connectable, discoverable */
 		*d++ = 17; *d++ = 0x07;
 		memcpy(d, nus, 16); d += 16;
 		*d++ = sl + 1; *d++ = sl < nl ? 0x08 : 0x09;	/* shortened, or complete */
@@ -485,7 +538,207 @@ static void mgmt_setup(void)
 		len = d - buf;
 	}
 	if (mgmt_cmd(0x003e, buf, len, "advertising") == 0)
-		logmsg("hci%u: advertising as %s", hci_index, dev_name);
+		logmsg("hci%u: advertising as %s%s", hci_index, dev_name, discoverable ? ", discoverable" : "");
+}
+
+/*
+ * ---- pairing mode ----
+ *
+ * btconsole pairing's policy, without D-Bus: pairable (bondable) and discoverable for a while,
+ * the first device that pairs is accepted and closes it, a device with keys already is refused.
+ * Opened from the control socket, /run/minigatt.sock (root only): "pair SECONDS" keeps that
+ * connection and says "paired ADDRESS" or "closed"; "remove ADDRESS" unpairs a device.
+ */
+#define CONTROL_PATH	"/run/minigatt.sock"
+/* pair_until: now_ms() at which pairing mode closes; 0: closed */
+
+static int ctl_fd = -1, pair_client = -1;
+
+static void ctl_say(int fd, const char *fmt, const char *arg)
+{
+	char line[128];
+	int n = snprintf(line, sizeof(line), fmt, arg);
+
+	if (fd >= 0 && write(fd, line, n) < 0) { }
+}
+
+static void pairing_close(const char *why, const char *who)
+{
+	uint8_t off = 0;
+
+	if (!pair_until)
+		return;
+	pair_until = 0;
+	mgmt_cmd(0x0009, &off, 1, "bondable off");
+	mgmt_cmd(0x0006, (uint8_t[3]){ 0 }, 3, "discoverable off");
+	advertise(0);
+	logmsg("pairing mode closed (%s%s%s)", why, who ? " " : "", who ? who : "");
+	if (who)
+		ctl_say(pair_client, "paired %s\n", who);
+	else
+		ctl_say(pair_client, "closed %s\n", why);
+	if (pair_client >= 0)
+		close(pair_client);
+	pair_client = -1;
+}
+
+static void pairing_done(const char *who)
+{
+	pairing_close("paired with", who);
+}
+
+static void pairing_open(int fd, unsigned secs)
+{
+	uint8_t on = 1, d[3] = { 1, secs & 0xff, secs >> 8 };
+
+	if (pair_until) {
+		ctl_say(fd, "busy %s\n", "pairing mode is open already");
+		close(fd);
+		return;
+	}
+	pair_client = fd;
+	pair_until = now_ms() + secs * 1000L;
+	mgmt_cmd(0x0009, &on, 1, "bondable");
+	mgmt_cmd(0x0006, d, 3, "discoverable");	/* the kernel ends it itself after secs */
+	advertise(1);
+	logmsg("pairing mode open for %u s: pair from the other device now", secs);
+	ctl_say(fd, "open %s\n", "");
+}
+
+/* Take a group out of a key file, as device_remove_stored() does for the cache. */
+static void drop_groups(const char *path)
+{
+	char tmp[820], line[1024];
+	int skip = 0;
+	FILE *in = fopen(path, "re"), *out;
+
+	if (!in)
+		return;
+	snprintf(tmp, sizeof(tmp), "%s.new", path);
+	out = fopen(tmp, "we");
+	if (!out) {
+		fclose(in);
+		return;
+	}
+	fchmod(fileno(out), 0600);
+	while (fgets(line, sizeof(line), in)) {
+		if (line[0] == '[')
+			skip = !strncmp(line, "[ServiceRecords]", 16) || !strncmp(line, "[Attributes]", 12) ||
+			       !strncmp(line, "[Endpoints]", 11);
+		if (!skip)
+			fputs(line, out);
+	}
+	fclose(in);
+	if (fclose(out) == 0)
+		rename(tmp, path);
+}
+
+/* "minigatt remove": as bluetoothd's RemoveDevice, and btconsole devices remove's enrolment. */
+static void remove_device(int fd, const char *peer)
+{
+	char path[512], file[800], v[8];
+	uint8_t cp[8];
+	struct dirent *e;
+	bdaddr_t ba;
+	DIR *d;
+	int type;
+
+	info_path(peer, path, sizeof(path), NULL);
+	if (str2ba(peer, &ba) < 0 || !(d = opendir(path))) {
+		ctl_say(fd, "unknown %s\n", peer);
+		return;
+	}
+	/* the kernel forgets the keys of both kinds, and drops the device's links */
+	for (type = 0; type < 2; type++) {
+		memcpy(cp, &ba, 6);
+		cp[6] = type ? BDADDR_LE_PUBLIC : BDADDR_BREDR;
+		if (type && info_get(peer, "General", "AddressType", v, sizeof(v)) == 0 && !strcmp(v, "static"))
+			cp[6] = BDADDR_LE_RANDOM;
+		cp[7] = 1;
+		mgmt_cmd(0x001b, cp, 8, "unpair");
+	}
+	while ((e = readdir(d)))
+		if (e->d_name[0] != '.') {
+			snprintf(file, sizeof(file), "%s/%s", path, e->d_name);
+			unlink(file);
+		}
+	closedir(d);
+	rmdir(path);
+	snprintf(file, sizeof(file), "%s/%s/cache/%s", storage, adapter_str, peer);
+	drop_groups(file);
+	enrol_remove(peer);
+	logmsg("%s: removed", peer);
+	ctl_say(fd, "removed %s\n", peer);
+}
+
+static void ctl_accept(void)
+{
+	char line[64] = "", peer[18];
+	unsigned secs;
+	int fd = accept4(ctl_fd, NULL, NULL, SOCK_CLOEXEC);
+	struct pollfd p = { .fd = fd, .events = POLLIN };
+	ssize_t n;
+
+	if (fd < 0)
+		return;
+	if (poll(&p, 1, 1000) <= 0 || (n = read(fd, line, sizeof(line) - 1)) <= 0) {
+		close(fd);
+		return;
+	}
+	line[n] = 0;
+	if (sscanf(line, "pair %u", &secs) == 1 && secs >= 10 && secs <= 3600) {
+		pairing_open(fd, secs);
+		return;		/* the connection stays: it hears how pairing mode ends */
+	}
+	if (sscanf(line, "remove %17s", peer) == 1)
+		remove_device(fd, peer);
+	else
+		ctl_say(fd, "error %s\n", "pair SECONDS (10 to 3600) | remove ADDRESS");
+	close(fd);
+}
+
+static void ctl_listen(void)
+{
+	struct sockaddr_un un = { .sun_family = AF_UNIX, .sun_path = CONTROL_PATH };
+	mode_t old = umask(077);
+
+	ctl_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	unlink(un.sun_path);
+	if (ctl_fd < 0 || bind(ctl_fd, (struct sockaddr *)&un, sizeof(un)) < 0 || listen(ctl_fd, 4) < 0) {
+		logmsg("%s: %s", un.sun_path, strerror(errno));
+		if (ctl_fd >= 0)
+			close(ctl_fd);
+		ctl_fd = -1;
+	}
+	umask(old);
+}
+
+/* minigatt pair [SECONDS] | minigatt remove ADDRESS: ask the running minigatt, print what it says. */
+static int control(int argc, char **argv)
+{
+	struct sockaddr_un un = { .sun_family = AF_UNIX, .sun_path = CONTROL_PATH };
+	char line[64], buf[256];
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	ssize_t n;
+
+	if (!strcmp(argv[1], "pair"))
+		snprintf(line, sizeof(line), "pair %s\n", argc > 2 ? argv[2] : "120");
+	else if (argc > 2)
+		snprintf(line, sizeof(line), "remove %s\n", argv[2]);
+	else
+		return 2;
+	if (fd < 0 || connect(fd, (struct sockaddr *)&un, sizeof(un)) < 0) {
+		fprintf(stderr, "minigatt: %s: %s\n", CONTROL_PATH, strerror(errno));
+		return 1;
+	}
+	if (write(fd, line, strlen(line)) < 0)
+		return 1;
+	while ((n = read(fd, buf, sizeof(buf) - 1)) > 0) {
+		buf[n] = 0;
+		fputs(buf, stdout);
+		fflush(stdout);
+	}
+	return 0;
 }
 
 /*
@@ -802,6 +1055,10 @@ static pid_t run_session(int fd, const char *peer, int others)
 		close(chan_fd);
 	for (i = 0; i < n_holds; i++)
 		close(holds[i].fd);
+	if (ctl_fd >= 0)
+		close(ctl_fd);
+	if (pair_client >= 0)
+		close(pair_client);
 	for (i = 0; i < MAX_HELD; i++)
 		if (held[i].fd >= 0)
 			close(held[i].fd);
@@ -1719,8 +1976,12 @@ int main(int argc, char **argv)
 {
 	int att, sdp, i;
 
+	if (argc >= 2 && (!strcmp(argv[1], "pair") || !strcmp(argv[1], "remove")))
+		return control(argc, argv);
 	if (argc < 4) {
-		fprintf(stderr, "usage: minigatt INDEX ADDRESS NAME [--storage DIR] [--psm N]\n");
+		fprintf(stderr, "usage: minigatt INDEX ADDRESS NAME [--storage DIR] [--psm N]\n"
+				"       minigatt pair [SECONDS]      open pairing mode (default 120 s)\n"
+				"       minigatt remove ADDRESS      unpair a device\n");
 		return 2;
 	}
 	hci_index = atoi(argv[1]);
@@ -1753,11 +2014,12 @@ int main(int argc, char **argv)
 	sdp = sdp_fd = sdp_listen();
 	sdp_records();
 	hold_listen();
+	ctl_listen();
 	logmsg("minigatt: GATT on the ATT channel, SDP %s", sdp >= 0 ? "on PSM 1 and /run/sdp" : "not available");
 
 	for (;;) {
-		/* the listeners, the SDP clients, then two for each ATT connection */
-		enum { B = 5 + MAX_SDP_CLIENTS, H = B + 2 * MAX_CONNS };
+		/* the listeners, the SDP clients, two for each ATT connection, control, then the holds */
+		enum { B = 5 + MAX_SDP_CLIENTS, C = B + 2 * MAX_CONNS, H = C + 2 };
 		struct pollfd fds[H + MAX_HOLDS] = {
 			{ .fd = mgmt, .events = POLLIN }, { .fd = att, .events = POLLIN }, { .fd = sdp, .events = POLLIN },
 			{ .fd = chan_fd, .events = POLLIN }, { .fd = sdp_unix, .events = POLLIN },
@@ -1774,8 +2036,23 @@ int main(int argc, char **argv)
 			fds[5 + i] = (struct pollfd){ .fd = sdp_clients[i].fd, .events = POLLIN };
 		for (i = 0; i < n_holds; i++)
 			fds[H + i] = (struct pollfd){ .fd = holds[i].fd, .events = POLLIN };
-		if (poll(fds, H + n_holds, hold_timeout()) < 0)
-			continue;
+		fds[C] = (struct pollfd){ .fd = ctl_fd, .events = POLLIN };
+		fds[C + 1] = (struct pollfd){ .fd = pair_client, .events = POLLIN };
+		{
+			int t = hold_timeout();
+			long left = pair_until ? pair_until - now_ms() : -1;
+
+			if (pair_until && (t < 0 || left < t))
+				t = left > 0 ? left : 0;
+			if (poll(fds, H + n_holds, t) < 0)
+				continue;
+		}
+		if (pair_until && now_ms() >= pair_until)
+			pairing_close("timeout", NULL);
+		if (fds[C].revents)
+			ctl_accept();
+		if (pair_client >= 0 && fds[C + 1].fd == pair_client && fds[C + 1].revents)
+			pairing_close("its caller went away", NULL);
 		for (i = 0; i < n_holds; i++)
 			if (fds[H + i].revents)
 				hold_accept(i);
