@@ -49,12 +49,17 @@
 static int mgmt = -1, att_fd = -1, sdp_fd = -1, sdp_unix = -1;
 #define MAX_SDP_CLIENTS	8
 static struct { int fd, local; uint16_t mtu; } sdp_clients[MAX_SDP_CLIENTS];	/* on PSM 1 and /run/sdp */
+#define MAX_HOLDS	16	/* listeners for what is held and refused (hold_listen) */
+#define MAX_HELD	16
+static struct { int fd; unsigned what; int rfcomm; } holds[MAX_HOLDS];
+static struct { int fd; long until; } held[MAX_HELD];
+static int n_holds;
 static unsigned hci_index;
 static bdaddr_t adapter;
 static char adapter_str[18];
 static const char *dev_name, *storage = "/var/lib/bluetooth";
 static unsigned psm = 0xc3, dev_class;	/* --psm: bleconsole serve's L2CAP channel, 0 for none */
-static int ll_privacy, chan_fd = -1, decoy, decoy_fd = -1;
+static int ll_privacy, chan_fd = -1;
 
 /*
  * ---- keys: bluetoothd's own files ----
@@ -795,6 +800,11 @@ static pid_t run_session(int fd, const char *peer, int others)
 			close(sdp_clients[i].fd);
 	if (chan_fd >= 0)
 		close(chan_fd);
+	for (i = 0; i < n_holds; i++)
+		close(holds[i].fd);
+	for (i = 0; i < MAX_HELD; i++)
+		if (held[i].fd >= 0)
+			close(held[i].fd);
 	for (i = 0; i < MAX_CONNS; i++) {
 		if (conns[i].fd >= 0)
 			close(conns[i].fd);
@@ -1553,6 +1563,103 @@ static int sdp_listen(void)
 	return fd;
 }
 
+/*
+ * ---- what isn't offered ----
+ *
+ * bluetoothd, asked for a profile it has but won't authorise for this device (no agent, not
+ * trusted), leaves the request pending and then refuses it (src/profile.c ext_auth(),
+ * profiles/audio/{avctp,a2dp}.c auth_cb()). In the capture: RFCOMM channel 7 got no answer for 207
+ * ms, then DM; PSM 23 and 25 got "pending, authorisation pending", then "refused, security block".
+ * Meanwhile channel 22 opened. A Mac that remembers the box's audio services asks for them first,
+ * and drops the whole link if one is refused at once (the kernel's answer when nobody listens).
+ * Deferred setup gives bluetoothd's answers: the kernel says "pending" itself, and closing the
+ * socket before accepting it sends DM, or "security block". Held: the channels of BlueZ's own
+ * profile table (src/profile.c *_DEFAULT_CHANNEL) and the audio PSMs (avctp.h, a2dp.c); one that
+ * something else has bound already is left to it.
+ */
+#define BT_DEFER_SETUP		7
+#define HOLD_MS			200
+
+static const uint8_t held_channels[] = { 1, 3, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17 };
+static const uint16_t held_psms[] = { 23, 25 };	/* AVCTP, AVDTP */
+
+
+static void hold_listen(void)
+{
+	int defer = 1, fd, ok;
+	size_t i, n = sizeof(held_channels) + sizeof(held_psms) / 2;
+
+	for (i = 0; i < MAX_HELD; i++)
+		held[i].fd = -1;
+	for (i = 0; i < n && n_holds < MAX_HOLDS; i++) {
+		int rfcomm = i < sizeof(held_channels);
+
+		fd = socket(AF_BLUETOOTH, (rfcomm ? SOCK_STREAM : SOCK_SEQPACKET) | SOCK_CLOEXEC,
+			    rfcomm ? BTPROTO_RFCOMM : BTPROTO_L2CAP);
+		if (fd < 0)
+			continue;
+		if (rfcomm) {
+			struct sockaddr_rc a = { .rc_family = AF_BLUETOOTH, .rc_bdaddr = adapter, .rc_channel = held_channels[i] };
+
+			ok = bind(fd, (struct sockaddr *)&a, sizeof(a)) == 0;
+		} else {
+			struct sockaddr_l2 a = { .l2_family = AF_BLUETOOTH, .l2_bdaddr = adapter,
+						 .l2_psm = htole16(held_psms[i - sizeof(held_channels)]) };
+
+			ok = bind(fd, (struct sockaddr *)&a, sizeof(a)) == 0;
+		}
+		if (!ok || setsockopt(fd, SOL_BLUETOOTH, BT_DEFER_SETUP, &defer, sizeof(defer)) < 0 || listen(fd, 4) < 0) {
+			close(fd);
+			continue;
+		}
+		holds[n_holds].fd = fd;
+		holds[n_holds].rfcomm = rfcomm;
+		holds[n_holds++].what = rfcomm ? held_channels[i] : held_psms[i - sizeof(held_channels)];
+	}
+}
+
+static void hold_accept(int i)
+{
+	int fd = accept4(holds[i].fd, NULL, NULL, SOCK_CLOEXEC), k;
+
+	if (fd < 0)
+		return;
+	for (k = 0; k < MAX_HELD && held[k].fd >= 0; k++)
+		;
+	if (k == MAX_HELD) {
+		close(fd);
+		return;
+	}
+	logmsg("%s %u: held, refused in %d ms, as bluetoothd does", holds[i].rfcomm ? "RFCOMM channel" : "L2CAP PSM",
+	       holds[i].what, HOLD_MS);
+	held[k].fd = fd;
+	held[k].until = now_ms() + HOLD_MS;
+}
+
+/* Close what has been held long enough: the kernel refuses it. */
+static void hold_expire(void)
+{
+	long now = now_ms();
+	int k;
+
+	for (k = 0; k < MAX_HELD; k++)
+		if (held[k].fd >= 0 && now >= held[k].until) {
+			close(held[k].fd);
+			held[k].fd = -1;
+		}
+}
+
+static int hold_timeout(void)
+{
+	long now = now_ms(), t = -1;
+	int k;
+
+	for (k = 0; k < MAX_HELD; k++)
+		if (held[k].fd >= 0 && (t < 0 || held[k].until - now < t))
+			t = held[k].until > now ? held[k].until - now : 0;
+	return t;
+}
+
 /* bleconsole serve's L2CAP channel, which its own clients open instead of subscribing. */
 static int chan_listen(void)
 {
@@ -1626,8 +1733,6 @@ int main(int argc, char **argv)
 	for (i = 4; i + 1 < argc; i += 2)
 		if (!strcmp(argv[i], "--storage"))
 			storage = argv[i + 1];
-		else if (!strcmp(argv[i], "--decoy-channel"))
-			decoy = atoi(argv[i + 1]);
 		else if (!strcmp(argv[i], "--psm"))
 			psm = strtoul(argv[i + 1], NULL, 0);
 	command = default_command();
@@ -1647,48 +1752,17 @@ int main(int argc, char **argv)
 	att = att_fd = att_listen();
 	sdp = sdp_fd = sdp_listen();
 	sdp_records();
-	if (decoy) {
-		/*
-		 * A Mac that knew this box under bluetoothd asks for the RFCOMM channel of a service it
-		 * remembers (hands-free) before the one it was told to open. Turned down at once, it drops the
-		 * whole link; bluetoothd kept it waiting. So: take that channel, say nothing, close it later.
-		 */
-		struct sockaddr_rc rc = { .rc_family = AF_BLUETOOTH, .rc_bdaddr = adapter, .rc_channel = decoy };
-
-		int defer = 1;
-
-		decoy_fd = socket(AF_BLUETOOTH, SOCK_STREAM | SOCK_CLOEXEC, BTPROTO_RFCOMM);
-		/* deferred setup (7): the kernel leaves the channel's request unanswered until we read or close */
-		if (decoy_fd >= 0)
-			setsockopt(decoy_fd, SOL_BLUETOOTH, 7, &defer, sizeof(defer));
-		if (decoy_fd < 0 || bind(decoy_fd, (struct sockaddr *)&rc, sizeof(rc)) < 0 || listen(decoy_fd, 2) < 0) {
-			logmsg("RFCOMM channel %d: %s", decoy, strerror(errno));
-			decoy_fd = -1;
-		}
-	}
+	hold_listen();
 	logmsg("minigatt: GATT on the ATT channel, SDP %s", sdp >= 0 ? "on PSM 1 and /run/sdp" : "not available");
 
 	for (;;) {
 		/* the listeners, the SDP clients, then two for each ATT connection */
-		enum { B = 5 + MAX_SDP_CLIENTS };
-		struct pollfd fds[B + 2 * MAX_CONNS] = {
+		enum { B = 5 + MAX_SDP_CLIENTS, H = B + 2 * MAX_CONNS };
+		struct pollfd fds[H + MAX_HOLDS] = {
 			{ .fd = mgmt, .events = POLLIN }, { .fd = att, .events = POLLIN }, { .fd = sdp, .events = POLLIN },
 			{ .fd = chan_fd, .events = POLLIN }, { .fd = sdp_unix, .events = POLLIN },
 		};
 		pid_t pid;
-		struct pollfd dp = { .fd = decoy_fd, .events = POLLIN };
-
-		if (decoy_fd >= 0 && poll(&dp, 1, 0) > 0) {
-			int c = accept4(decoy_fd, NULL, NULL, SOCK_CLOEXEC);
-
-			logmsg("RFCOMM channel %d: a request, left unanswered for 1 s and then refused", decoy);
-			if (c >= 0 && fork() == 0) {
-				sleep(1);
-				_exit(0);
-			}
-			if (c >= 0)
-				close(c);
-		}
 		uint8_t buf[1024];
 		ssize_t n;
 
@@ -1698,8 +1772,14 @@ int main(int argc, char **argv)
 		}
 		for (i = 0; i < MAX_SDP_CLIENTS; i++)
 			fds[5 + i] = (struct pollfd){ .fd = sdp_clients[i].fd, .events = POLLIN };
-		if (poll(fds, B + 2 * MAX_CONNS, decoy_fd >= 0 ? 100 : -1) < 0)
+		for (i = 0; i < n_holds; i++)
+			fds[H + i] = (struct pollfd){ .fd = holds[i].fd, .events = POLLIN };
+		if (poll(fds, H + n_holds, hold_timeout()) < 0)
 			continue;
+		for (i = 0; i < n_holds; i++)
+			if (fds[H + i].revents)
+				hold_accept(i);
+		hold_expire();
 		while ((pid = waitpid(-1, NULL, WNOHANG)) > 0)
 			for (i = 0; i < MAX_CHAN; i++)
 				if (chans[i] == pid) {
