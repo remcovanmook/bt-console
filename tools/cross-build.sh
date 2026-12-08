@@ -109,6 +109,13 @@ echo "$TARGETS" | while read -r name target meson flags; do
 	case "$want" in *" all "* | *" $name "*) ;; *) continue ;; esac
 	mkdir -p "build/$name"
 	out=dist/btconsole-linux-$name
+	# zig 0.14 and later call the soft-float mips targets -musleabi; earlier ones -musl
+	case $target in
+	mips*-linux-musl)
+		# shellcheck disable=SC2086
+		printf '#include <stdio.h>\nint main(void) { return 0; }\n' | $ZIG cc -target "$target" $flags -x c -fsyntax-only - 2>/dev/null ||
+			target=${target}eabi ;;
+	esac
 	# shellcheck disable=SC2086
 	make_cc "$name" "$target" $flags
 	if { [ "$DBUS" != basu ] || build_basu "$name" "$meson"; } &&
