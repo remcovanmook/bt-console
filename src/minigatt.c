@@ -1828,23 +1828,32 @@ static int sdp_listen(void)
  * profiles/audio/{avctp,a2dp}.c auth_cb()). In the capture: RFCOMM channel 7 got no answer for 207
  * ms, then DM; PSM 23 and 25 got "pending, authorisation pending", then "refused, security block".
  * Meanwhile channel 22 opened. A Mac that remembers the box's audio services asks for them first,
- * and drops the whole link if one is refused at once (the kernel's answer when nobody listens).
+ * and drops the whole link if one is refused at once (the kernel's answer when nobody listens),
+ * or before it has asked for what it came for: it asks about 250 ms apart and opens channel 22
+ * last, while the others are still pending. bluetoothd's refusals came when it got round to its
+ * queued authorisations, all at once and after channel 22 was open, not after a fixed time. A
+ * second outlasts the Mac's round (tested: 200 ms doesn't, and the Mac gives up).
  * Deferred setup gives bluetoothd's answers: the kernel says "pending" itself, and closing the
  * socket before accepting it sends DM, or "security block". Held: the channels of BlueZ's own
  * profile table (src/profile.c *_DEFAULT_CHANNEL) and the audio PSMs (avctp.h, a2dp.c); one that
  * something else has bound already is left to it.
  */
 #define BT_DEFER_SETUP		7
-#define HOLD_MS			200
+#define HOLD_MS			1000
 
 static const uint8_t held_channels[] = { 1, 3, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17 };
-static const uint16_t held_psms[] = { 23, 25 };	/* AVCTP, AVDTP */
+/*
+ * Not held: AVCTP (23) and AVDTP (25). bluetoothd answers them "pending", then "security block",
+ * but a Mac held there for a second never opened channel 22, while one turned away at once ("PSM
+ * not supported", as on a box whose bluetoothd has no audio) went straight on to it.
+ */
+static const uint16_t held_psms[] = { 0 };
 
 
 static void hold_listen(void)
 {
 	int defer = 1, fd, ok;
-	size_t i, n = sizeof(held_channels) + sizeof(held_psms) / 2;
+	size_t i, n = sizeof(held_channels);
 
 	for (i = 0; i < MAX_HELD; i++)
 		held[i].fd = -1;
