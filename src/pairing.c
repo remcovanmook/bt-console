@@ -31,9 +31,11 @@
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/signalfd.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
+#include "bt.h"
 #include "sdbus.h"
 
 #define AGENT_PATH "/org/btconsole/agent"
@@ -56,6 +58,7 @@ struct pairing {
 	char *bluez_owner;		/* unique bus name of bluetoothd */
 	uint64_t window_end, hold_end;	/* CLOCK_MONOTONIC µs; 0: not running */
 	int button_fd, key;		/* key -1: any key on the device */
+	int mgmt_fd;			/* the kernel's management socket, to see pairings fail; or -1 */
 	char led[PATH_MAX];		/* /sys/class/leds/NAME, or "" */
 	char led_trigger[64];
 	char led_brightness[16];
@@ -469,6 +472,61 @@ static int on_props_changed(sd_bus_message *m, void *ud, sd_bus_error *err)
 	return 0;
 }
 
+/* ---- pairings that fail ---- */
+
+#define MGMT_EV_AUTH_FAILED	0x0011
+
+static int mgmt_open(void)
+{
+	struct sockaddr_hci addr;
+	int fd;
+
+	fd = socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, BTPROTO_HCI);
+	if (fd < 0)
+		return -1;
+	memset(&addr, 0, sizeof(addr));
+	addr.hci_family = AF_BLUETOOTH;
+	addr.hci_dev = HCI_DEV_NONE;
+	addr.hci_channel = HCI_CHANNEL_CONTROL;
+	if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+/*
+ * bluetoothd refuses, without asking the agent, to pair with a device it has keys for
+ * (JustWorksRepairing = never in main.conf, the default). That is what happens when a device
+ * forgot this box and comes to pair again, and nothing would say so.
+ */
+static void on_mgmt(struct pairing *p)
+{
+	uint8_t buf[512];
+	ssize_t n;
+
+	while ((n = read(p->mgmt_fd, buf, sizeof(buf))) >= 6) {
+		unsigned ev = buf[0] | buf[1] << 8, index = buf[2] | buf[3] << 8;
+		const uint8_t *a = buf + 6;
+		char path[96], addr[18];
+		int paired = 0;
+
+		if (ev != MGMT_EV_AUTH_FAILED || n < 6 + 8 || !p->open)
+			continue;
+		snprintf(addr, sizeof(addr), "%02X:%02X:%02X:%02X:%02X:%02X", a[5], a[4], a[3], a[2], a[1], a[0]);
+		snprintf(path, sizeof(path), "/org/bluez/hci%u/dev_%02X_%02X_%02X_%02X_%02X_%02X", index,
+			 a[5], a[4], a[3], a[2], a[1], a[0]);
+		if (!under_open_adapter(p, path))
+			continue;
+		sd_bus_get_property_trivial(p->bus, "org.bluez", path, "org.bluez.Device1", "Paired", NULL, 'b', &paired);
+		if (paired)
+			plog("%s tried to pair, but is paired here already, and bluetoothd doesn't pair again: "
+			     "\"btconsole devices remove %s\" first, then pair", addr, addr);
+		else
+			plog("%s: pairing failed (status 0x%02x)", addr, a[7]);
+	}
+}
+
 /* ---- the button ---- */
 
 static void on_button(struct pairing *p, int fd)
@@ -498,10 +556,11 @@ static void on_button(struct pairing *p, int fd)
 static void run(struct pairing *p, int sfd)
 {
 	while (!p->quit) {
-		struct pollfd fds[3] = {
+		struct pollfd fds[4] = {
 			{ .fd = sd_bus_get_fd(p->bus) },
 			{ .fd = sfd, .events = POLLIN },
-			{ .fd = p->button_fd, .events = POLLIN },
+			{ .fd = p->button_fd, .events = POLLIN },	/* poll() skips an fd of -1 */
+			{ .fd = p->mgmt_fd, .events = POLLIN },
 		};
 		uint64_t now, until = UINT64_MAX, t;
 		int r, timeout;
@@ -541,10 +600,15 @@ static void run(struct pairing *p, int sfd)
 			timeout = (until - now) / 1000 >= INT_MAX ? INT_MAX : (int)((until - now + 999) / 1000);
 		r = sd_bus_get_events(p->bus);
 		fds[0].events = r > 0 ? r : POLLIN;
-		if (poll(fds, p->button_fd >= 0 ? 3 : 2, timeout) < 0 && errno != EINTR) {
-			plog("poll: %s", strerror(errno));
-			quit(p, 1);
+		if (poll(fds, 4, timeout) < 0) {
+			if (errno != EINTR) {
+				plog("poll: %s", strerror(errno));
+				quit(p, 1);
+			}
+			continue;
 		}
+		if (p->mgmt_fd >= 0 && fds[3].revents)
+			on_mgmt(p);
 		if (fds[1].revents) {
 			struct signalfd_siginfo si;
 
@@ -693,7 +757,7 @@ int pairing_main(int argc, char **argv)
 		{ "help", no_argument, NULL, 'h' },
 		{ NULL, 0, NULL, 0 }
 	};
-	struct pairing p = { .window = 120, .hold_ms = 3000, .button_fd = -1, .key = -1 };
+	struct pairing p = { .window = 120, .hold_ms = 3000, .button_fd = -1, .key = -1, .mgmt_fd = -1 };
 	char adapter[18] = "", *button = NULL, *colon = NULL, keydesc[32] = "", *end;
 	int grab = 1, opt, r, sfd, i;
 	sigset_t sigs;
@@ -799,6 +863,7 @@ int pairing_main(int argc, char **argv)
 	if (p.once)
 		open_window(&p);
 
+	p.mgmt_fd = mgmt_open();	/* without it: no hints, that is all */
 	run(&p, sfd);
 	close_window(&p, "stopping");
 	sd_bus_flush_close_unref(p.bus);
