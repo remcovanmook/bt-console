@@ -210,9 +210,20 @@ fail:
 int gatt_encrypt(struct gatt *g)
 {
 	struct bt_security sec = { .level = BT_SECURITY_MEDIUM };
+	struct pollfd p = { .fd = g->fd, .events = POLLOUT };
 
-	/* The kernel encrypts with the stored key, or pairs first; the next write waits for it. */
-	return setsockopt(g->fd, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec)) < 0 ? -1 : 0;
+	/* The kernel encrypts with the stored key, or pairs first. */
+	if (setsockopt(g->fd, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec)) < 0)
+		return -1;
+	/*
+	 * Until that is done the socket takes no writes: one sent now fails with ENOTCONN, which
+	 * looked like the link dropping right after a pairing. Wait for it; pairing can take a while.
+	 */
+	if (poll(&p, 1, 30000) <= 0 || (p.revents & (POLLERR | POLLHUP))) {
+		errno = p.revents ? ENOTCONN : ETIMEDOUT;
+		return -1;
+	}
+	return 0;
 }
 
 int ble_channel_connect(const bdaddr_t *src, const char *dst, int random, unsigned psm)
