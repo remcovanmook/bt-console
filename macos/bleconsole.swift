@@ -242,12 +242,14 @@ let usage = """
       -b, --baud N         Airconsole: set the serial line to N baud, 8N1
       --raw                Airconsole: plain bytes, no Telnet
       --no-cr              don't send a CR on connecting
+      --no-channel         a bleconsole server: its GATT service, not its L2CAP channel
     """
 
 enum Mode { case connect, scan, ping }
 var mode = Mode.connect
 var wantProfile: String?, wantService: CBUUID?, wantWrite: CBUUID?, wantNotify: CBUUID?
 var baud = 0, raw = false, sendCR = true, scanAll = false, scanSeconds = 8.0
+var useChannel = true   // a bleconsole server that names an L2CAP channel: use that, not its service
 var who: String?
 
 func parseUUID(_ s: String) -> CBUUID {
@@ -295,6 +297,7 @@ while i < args.count {
     case "-b", "--baud": baud = Int(value()) ?? 0
     case "--raw": raw = true
     case "--no-cr": sendCR = false
+    case "--no-channel": useChannel = false
     case "-a" where mode == .scan: scanAll = true
     case "-t" where mode == .scan: scanSeconds = Double(value()) ?? 8
     default:
@@ -315,7 +318,14 @@ if mode == .scan && who != nil { fail(usage) }
 
 // ---- the connection ----
 
-final class Console: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
+// The characteristic in which a peripheral names the PSM of an L2CAP channel (Apple's UUID for it).
+let psmUUID = CBUUID(string: "ABDD3056-28FA-441D-A470-55A75A52553A")
+
+final class Console: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, StreamDelegate {
+    // the console on an L2CAP channel instead of the two characteristics (docs/BLE.md)
+    var psmChar: CBCharacteristic?
+    var channel: CBL2CAPChannel?
+    var channelTries = 0
     var central: CBCentralManager!
     var peripheral: CBPeripheral?          // a strong reference: CoreBluetooth keeps none
     var targetID: UUID?, targetName: String?, savedProfile: String?
@@ -529,7 +539,56 @@ final class Console: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         if prof?.chunk20 ?? false { chunk = min(chunk, 20) }
         if (prof?.telnet ?? false) && !raw { telnet = Telnet() }
         dbg("profile \(profileName), write \(w!.uuid) (\(withResponse ? "with" : "without") response, \(chunk) bytes), notify \(n!.uuid)")
+        // A bleconsole server names the PSM of an L2CAP channel in its service: a stream with flow
+        // control, and a session of its own. Reading it is what makes macOS pair, as subscribing does.
+        if useChannel, prof?.name == "nus",
+           let pc = (n!.service?.characteristics ?? []).first(where: { $0.uuid == psmUUID && $0.properties.contains(.read) }) {
+            psmChar = pc
+            p.readValue(for: pc)
+            return
+        }
         p.setNotifyValue(true, for: n!)   // on a device that wants pairing, macOS asks now
+    }
+
+    // No channel after all: the service, as for any other adapter.
+    func useService(_ p: CBPeripheral, why: String) {
+        dbg("no L2CAP channel (\(why)): using the service")
+        psmChar = nil
+        if let n = notifyChar { p.setNotifyValue(true, for: n) }
+    }
+
+    func peripheral(_ p: CBPeripheral, didOpen ch: CBL2CAPChannel?, error: Error?) {
+        guard !ready else { return }
+        guard let ch = ch, error == nil, let i = ch.inputStream, let o = ch.outputStream else {
+            // the link may not be encrypted yet when the request arrives: once more, then the service
+            channelTries += 1
+            if channelTries < 3, let v = psmChar?.value, v.count >= 2 {
+                let psm = CBL2CAPPSM(UInt16(v[0]) | UInt16(v[1]) << 8)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { p.openL2CAPChannel(psm) }
+            } else {
+                useService(p, why: error?.localizedDescription ?? "it didn't open")
+            }
+            return
+        }
+        channel = ch
+        for s in [i, o] as [Stream] { s.delegate = self; s.schedule(in: .main, forMode: .default); s.open() }
+        ready = true
+        connectedAt = Date()
+        if foundByScan { saveHost(who!, p.identifier, profileName, comment: targetName ?? "found in a scan") }
+        mode == .ping ? startPing() : startSession()
+    }
+
+    func stream(_ s: Stream, handle e: Stream.Event) {
+        if e.contains(.hasBytesAvailable), let i = s as? InputStream {
+            var buf = [UInt8](repeating: 0, count: 4096)
+            while i.hasBytesAvailable {
+                let n = i.read(&buf, maxLength: buf.count)
+                if n <= 0 { break }
+                incoming(Array(buf[0..<n]))
+            }
+        }
+        if e.contains(.hasSpaceAvailable) { pump() }
+        if e.contains(.endEncountered) || e.contains(.errorOccurred) { ended(nil) }
     }
 
     func peripheral(_ p: CBPeripheral, didUpdateNotificationStateFor c: CBCharacteristic, error: Error?) {
@@ -559,6 +618,14 @@ final class Console: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
 
     func pump() {
+        if let o = channel?.outputStream {
+            while !outQueue.isEmpty && o.hasSpaceAvailable {
+                let n = o.write(outQueue, maxLength: outQueue.count)
+                if n <= 0 { break }
+                outQueue.removeFirst(n)
+            }
+            return
+        }
         guard let p = peripheral, let c = writeChar else { return }
         while !outQueue.isEmpty && !writing {
             if !withResponse && !p.canSendWriteWithoutResponse { return }   // peripheralIsReady calls us back
@@ -581,8 +648,22 @@ final class Console: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     // ---- receiving ----
 
     func peripheral(_ p: CBPeripheral, didUpdateValueFor c: CBCharacteristic, error: Error?) {
+        if c === psmChar, !ready, channel == nil {
+            guard error == nil, let v = c.value, v.count >= 2 else {
+                useService(p, why: error?.localizedDescription ?? "no PSM")
+                return
+            }
+            let psm = UInt16(v[0]) | UInt16(v[1]) << 8
+            dbg("L2CAP channel on PSM \(psm)")
+            p.openL2CAPChannel(CBL2CAPPSM(psm))
+            return
+        }
         guard c === notifyChar, let d = c.value, !d.isEmpty else { return }
-        var bytes = [UInt8](d)
+        incoming([UInt8](d))
+    }
+
+    func incoming(_ data: [UInt8]) {
+        var bytes = data
         if let t = telnet {
             let r = t.decode(bytes)
             bytes = r.data
@@ -602,7 +683,10 @@ final class Console: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         }
     }
 
-    func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
+    func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) { ended(error) }
+
+    // The link dropped, or the server closed its end of the channel (the link may stay up a while).
+    func ended(_ error: Error?) {
         if mode == .ping { checkPong(); print(ready ? "  closed without a pong" : "no answer from \(targetName ?? "?"): \(error?.localizedDescription ?? "disconnected")"); exit(1) }
         restoreTerminal()
         guard ready else { fail("bleconsole: \(targetName ?? "?"): disconnected: \(error?.localizedDescription ?? "by the device")", 1) }
@@ -619,7 +703,7 @@ final class Console: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     // ---- ping (see ping_check in src/session.c) ----
 
     func startPing() {
-        print("connected to \(targetName!) (\(profileName)) in \(Int(connectedAt.timeIntervalSince(connectStart) * 1000)) ms")
+        print("connected to \(targetName!) (\(channel != nil ? "L2CAP channel" : profileName)) in \(Int(connectedAt.timeIntervalSince(connectStart) * 1000)) ms")
         send(Array("\u{1b}]btconsole;ping\u{07}".utf8))
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
             print("  no pong within 3 s: not a bleconsole server (a serial adapter doesn't answer a ping)")
@@ -654,7 +738,8 @@ final class Console: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     // ---- the session ----
 
     func startSession() {
-        err("[bleconsole] connected to \(targetName!) (\(profileName), \(chunk) bytes a packet); ~. to quit\r\n")
+        err(channel != nil ? "[bleconsole] connected to \(targetName!) (its L2CAP channel); ~. to quit\r\n"
+                           : "[bleconsole] connected to \(targetName!) (\(profileName), \(chunk) bytes a packet); ~. to quit\r\n")
         if isatty(STDIN_FILENO) != 0 {
             tcgetattr(STDIN_FILENO, &savedTermios); termiosSaved = true
             var rawMode = savedTermios

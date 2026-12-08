@@ -31,6 +31,7 @@
 #define ATT_FIND_INFO_REQ	0x04
 #define ATT_READ_BY_TYPE_REQ	0x08
 #define ATT_READ_BY_GROUP_REQ	0x10
+#define ATT_READ_REQ		0x0a
 #define ATT_WRITE_REQ		0x12
 #define ATT_WRITE_RSP		0x13
 #define ATT_NOTIFY		0x1b
@@ -49,6 +50,7 @@
 #define ATT_MAX_MTU		517
 #define ATT_TIMEOUT_MS		30000	/* a transaction's, by the specification */
 
+#define PROP_READ		0x02
 #define PROP_WRITE_NO_RSP	0x04
 #define PROP_WRITE		0x08
 #define PROP_NOTIFY		0x10
@@ -211,6 +213,57 @@ int gatt_encrypt(struct gatt *g)
 
 	/* The kernel encrypts with the stored key, or pairs first; the next write waits for it. */
 	return setsockopt(g->fd, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec)) < 0 ? -1 : 0;
+}
+
+int ble_channel_connect(const bdaddr_t *src, const char *dst, int random, unsigned psm)
+{
+	const char *test = getenv("BLECONSOLE_COC_SOCKET");
+	struct bt_security sec = { .level = BT_SECURITY_MEDIUM };
+	struct timeval wait = { .tv_sec = GATT_CONNECT_TIMEOUT };
+	struct sockaddr_l2 a;
+	int fd, e;
+
+	if (test) {
+		struct sockaddr_un un = { .sun_family = AF_UNIX };
+
+		snprintf(un.sun_path, sizeof(un.sun_path), "%s", test);
+		fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		if (fd < 0)
+			return -errno;
+		if (connect(fd, (struct sockaddr *)&un, sizeof(un)) < 0)
+			goto fail;
+		return fd;
+	}
+	fd = socket(AF_BLUETOOTH, SOCK_STREAM | SOCK_CLOEXEC, BTPROTO_L2CAP);
+	if (fd < 0)
+		return -errno;
+	memset(&a, 0, sizeof(a));
+	a.l2_family = AF_BLUETOOTH;
+	a.l2_bdaddr_type = BDADDR_LE_PUBLIC;
+	if (src)
+		a.l2_bdaddr = *src;
+	if (bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0)
+		goto fail;
+	setsockopt(fd, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec));
+	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &wait, sizeof(wait));
+	a.l2_psm = htole16(psm);
+	a.l2_bdaddr_type = random ? BDADDR_LE_RANDOM : BDADDR_LE_PUBLIC;
+	if (str2ba(dst, &a.l2_bdaddr) < 0) {
+		errno = EINVAL;
+		goto fail;
+	}
+	if (connect(fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
+		if (errno == EINPROGRESS || errno == EAGAIN)
+			errno = ETIMEDOUT;
+		goto fail;
+	}
+	wait.tv_sec = 0;
+	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &wait, sizeof(wait));
+	return fd;
+fail:
+	e = errno;
+	close(fd);
+	return -e;
 }
 
 static void set_err(struct gatt *g, const char *fmt, ...)
@@ -554,6 +607,26 @@ static int subscribe(struct gatt *g, const struct svc *s, const struct chr *c, c
 	return -1;
 }
 
+/* The PSM a bleconsole server names in its service: 0 if it can't be read. */
+static unsigned read_psm(struct gatt *g, const struct chr *c)
+{
+	uint8_t req[3] = { ATT_READ_REQ }, rsp[8];
+	int len, tries;
+
+	put16(req + 1, c->value);
+	for (tries = 0; tries < 2; tries++) {
+		len = att_req(g, req, sizeof(req), rsp, sizeof(rsp));
+		if (len >= 3)
+			return get16(rsp + 1);
+		if (len != 0 || tries || (g->att_error != ATT_ERR_AUTHENTICATION && g->att_error != ATT_ERR_ENCRYPTION))
+			break;
+		fprintf(stderr, "[%s] the device wants an encrypted link: pairing, or using the stored key\r\n", prog);
+		if (gatt_encrypt(g) < 0)
+			break;
+	}
+	return 0;
+}
+
 static int raw_send(struct gatt *g, const uint8_t *p, size_t len);
 
 static int use(struct gatt *g, const struct svc *s, const struct chr *c, int n, const struct chr *w,
@@ -593,15 +666,17 @@ int gatt_setup(struct gatt *g, const struct gatt_want *want)
 	int n, nc, len, i;
 	size_t k;
 
-	g->mtu = ATT_DEFAULT_MTU;
 	g->qlen = 0;
 	g->write_handle = g->notify_handle = 0;
 
-	len = att_req(g, req, sizeof(req), rsp, sizeof(rsp));
-	if (len < 0)
-		return -1;
-	if (len >= 3 && get16(rsp + 1) >= ATT_DEFAULT_MTU)
-		g->mtu = get16(rsp + 1) < ATT_MAX_MTU ? get16(rsp + 1) : ATT_MAX_MTU;
+	if (!g->mtu) {		/* once a connection: a second time round (no L2CAP channel after all) keeps it */
+		g->mtu = ATT_DEFAULT_MTU;
+		len = att_req(g, req, sizeof(req), rsp, sizeof(rsp));
+		if (len < 0)
+			return -1;
+		if (len >= 3 && get16(rsp + 1) >= ATT_DEFAULT_MTU)
+			g->mtu = get16(rsp + 1) < ATT_MAX_MTU ? get16(rsp + 1) : ATT_MAX_MTU;
+	}
 
 	n = find_services(g, svcs, MAX_SERVICES);
 	if (n < 0)
@@ -641,6 +716,15 @@ int gatt_setup(struct gatt *g, const struct gatt_want *want)
 			return -1;
 		w = chr_by_uuid(chrs, nc, p->write, PROP_WRITE | PROP_WRITE_NO_RSP);
 		nt = chr_by_uuid(chrs, nc, p->notify, PROP_NOTIFY | PROP_INDICATE);
+		if (w && nt && !want->no_channel) {
+			/* a bleconsole server that also offers an L2CAP channel: the caller opens that */
+			const struct chr *pc = chr_by_uuid(chrs, nc, BLE_PSM_UUID, PROP_READ);
+
+			if (pc && (g->psm = read_psm(g, pc)) != 0) {
+				snprintf(g->profile, sizeof(g->profile), "%s", p->name);
+				return 0;
+			}
+		}
 		if (w && nt)
 			return use(g, s, chrs, nc, w, nt, p->name, p->flags, want);
 	}
@@ -717,6 +801,19 @@ int gatt_send(struct gatt *g, const void *buf, size_t len)
 	const uint8_t *p = buf;
 	uint8_t enc[1024];
 
+	if (g->stream) {
+		while (len) {
+			ssize_t n = send(g->fd, p, len, MSG_NOSIGNAL);
+
+			if (n < 0 && errno == EINTR)
+				continue;
+			if (n <= 0)
+				return -1;
+			p += n;
+			len -= n;
+		}
+		return 0;
+	}
 	if (!g->telnet)
 		return raw_send(g, p, len);
 	while (len) {
@@ -736,6 +833,12 @@ ssize_t gatt_recv(struct gatt *g, void *buf, size_t len)
 	size_t off;
 	ssize_t n;
 
+	if (g->stream) {
+		n = recv(g->fd, buf, len, MSG_DONTWAIT);
+		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+			return 0;
+		return n > 0 ? n : -1;
+	}
 	if (g->qlen) {
 		n = g->qlen < len ? g->qlen : len;
 		memcpy(buf, g->q, n);
