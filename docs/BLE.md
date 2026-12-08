@@ -32,6 +32,7 @@ Read this first. The radio tests were done on 2026-12-08.
 - **The service's handles moved at each registration** (fixed), and macOS remembers a paired device's handles. After one connection that broke off, a Mac kept writing its subscription to where it used to be (`The handle is invalid`), even after looking the services up again, until the box was forgotten on the Mac and paired anew. The service now asks bluetoothd for the handles it had (its `Handle` property), and keeps the number in `/var/lib/btconsole/ble-handle`, so they also stay the same when the server or bluetoothd restarts. Restarting the server was tested; a restart of bluetoothd and a reboot weren't. If bluetoothd has given those handles to something else they move after all, and the macOS client then says what to do.
 - **A Mac that is paired for btconsole** can't pair for bleconsole with the same adapter. macOS derives a Low Energy key from the classic pairing and uses it; the box has no such key, and macOS gives up with `Peer removed pairing information`. Forget the box in the Mac's Bluetooth settings, then connect during pairing mode.
 - **Pairing again** with a device the box still knows is refused by bluetoothd (`JustWorksRepairing` is `never` by default): the client sees `Encryption is insufficient`. Remove it on the box first (`btconsole devices remove NAME`), then pair during pairing mode.
+- **Another pairing agent on the box** can lock paired clients out. After an interactive `bluetoothctl` had run on the box (it registers an agent with a keyboard and display), the box asked a paired Mac for protection against a man in the middle, which the key from pairing mode doesn't have; the Mac tried to pair again, was refused (`Encryption is insufficient`) and dropped its key. Running pairing mode once put the box back to asking for what it has; the Mac then had to be removed on the box and paired again. A desktop's Bluetooth settings may do the same; that wasn't tested.
 - **A phone that isn't paired** and connects outside pairing mode is dropped; Android apps report that as GATT status 19.
 - **`--encrypt` during pairing mode** paired, but that first connection then dropped (`the link dropped`); connecting again worked. Not looked into yet.
 - **The Linux client's connect** had no limit of its own and took up to 45 s to fail; it gives up after 20 s now, as the macOS client does.
@@ -123,6 +124,10 @@ sudo systemctl enable --now bleconsole     # or: the installer with --ble
 - **Linux:** `bleconsole --encrypt NAME` during pairing mode.
 - **macOS, iOS:** connect during pairing mode; the system asks. A Mac that is already paired with the box for btconsole has to forget it first (System Settings → Bluetooth).
 - **Windows:** add the box in Settings during pairing mode.
+
+**Its own name:** `bleconsole serve --name NAME` advertises NAME instead of the adapter's name, so that a list of devices shows the BLE console apart from the box's classic Bluetooth. The address stays the adapter's: a client that already knows the box by it may go on showing the old name.
+
+**Its own address** isn't possible on the same adapter. The kernel can give an adapter's Low Energy side a static address of its own (`btmgmt static-addr` with `force_static_address` in debugfs), and a Mac then sees a new, unrelated device, but bluetoothd's GATT server listens on the public address only: the Mac connects and nothing answers. For an address of its own, give BLE its own adapter (`--adapter`).
 
 **From a phone:** any BLE terminal app that knows the Nordic UART Service. Apps that show the terminal-size query as text: `bleconsole serve --no-winsize`.
 
