@@ -3,12 +3,13 @@
 #
 #   sh btconsole-linux-ARCH.sh [options]     (as root)
 #   sh btconsole-macos.sh [--prefix DIR | --uninstall | --extract DIR]
-#                    macOS: the client, into /usr/local/bin (with sudo when that isn't writable)
+#                    macOS: the clients, into /usr/local/bin (with sudo when that isn't writable)
 #
 #   --init NAME      systemd, procd, openrc, runit, sysvinit or none (default: the one running)
-#   --prefix DIR     where bin/btconsole goes (default /usr/local; /usr on OpenWrt)
-#   --client         only the client (btconsole NAME), for a laptop: no service files
+#   --prefix DIR     where bin/btconsole and bin/bleconsole go (default /usr/local; /usr on OpenWrt)
+#   --client         only the clients (btconsole NAME, bleconsole NAME), for a laptop: no service files
 #   --no-start       install, but don't enable or start the console
+#   --ble            also enable and start the console over Bluetooth Low Energy (bleconsole serve)
 #   --sdp            also make bluetoothd publish SDP records (bluetoothd --compat; systemd
 #                    only), which macOS clients need
 #   --uninstall      stop the console and remove what this installed (not its settings)
@@ -26,13 +27,14 @@ PAYLOAD_OFFSET=@OFFSET@		# first byte of the tar.gz, counting from 1; fixed widt
 say() { printf 'btconsole-install: %s\n' "$*" >&2; }
 die() { say "$@"; exit 1; }
 
-init= prefix= start=1 sdp=0 uninstall=0 extract= force=0 client=0
+init= prefix= start=1 sdp=0 uninstall=0 extract= force=0 client=0 ble=0
 while [ $# -gt 0 ]; do
 	case $1 in
 	--init) init=${2:?--init needs a name}; shift 2 ;;
 	--prefix) prefix=${2:?--prefix needs a directory}; shift 2 ;;
 	--client) client=1 init=none start=0; shift ;;
 	--no-start) start=0; shift ;;
+	--ble) ble=1; shift ;;
 	--sdp) sdp=1; shift ;;
 	--uninstall) uninstall=1; shift ;;
 	--extract) extract=${2:?--extract needs a directory}; shift 2 ;;
@@ -68,8 +70,8 @@ if [ "$(uname -s)" = Darwin ]; then
 	fi
 	if [ $uninstall = 1 ]; then
 		[ -e "$bin" ] || { say "$bin isn't there: nothing to remove"; exit 0; }
-		$as rm -f "$bin"
-		say "removed $bin (~/.btconsole is left in place)"
+		$as rm -f "$bin" "$dir/bleconsole"
+		say "removed $bin and bleconsole (~/.btconsole and ~/.bleconsole are left in place)"
 		exit 0
 	fi
 	tmp=$(mktemp -d "${TMPDIR:-/tmp}/btconsole.XXXXXX") || die "cannot create a temp directory"
@@ -77,10 +79,14 @@ if [ "$(uname -s)" = Darwin ]; then
 	unpack "$tmp"
 	"$tmp/btconsole" --version >/dev/null 2>&1 || die "the client doesn't run on this Mac (macOS 12 or later is needed)"
 	$as mkdir -p "$dir"
-	$as cp "$tmp/btconsole" "$bin.new" && $as chmod 755 "$bin.new" && $as mv -f "$bin.new" "$bin" ||
-		die "cannot install $bin"
-	say "installed the btconsole $VERSION client as $bin"
+	for b in btconsole bleconsole; do
+		[ -e "$tmp/$b" ] || continue
+		$as cp "$tmp/$b" "$dir/$b.new" && $as chmod 755 "$dir/$b.new" && $as mv -f "$dir/$b.new" "$dir/$b" ||
+			die "cannot install $dir/$b"
+	done
+	say "installed the btconsole $VERSION clients as $bin and $dir/bleconsole"
 	say "next: pair the Mac with the server (System Settings > Bluetooth), then: btconsole NAME"
+	say "a BLE serial adapter, or a box running bleconsole serve: bleconsole scan, then bleconsole NAME"
 	say "macOS asks once, per terminal app, to allow Bluetooth access"
 	exit 0
 fi
@@ -103,6 +109,7 @@ if [ -z "$prefix" ]; then
 	if [ "$init" = procd ]; then prefix=/usr; else prefix=/usr/local; fi
 fi
 bin=$prefix/bin/btconsole
+blebin=$prefix/bin/bleconsole
 SYSTEMD_DIR=/etc/systemd/system
 
 runit_svdir() {	# where enabled runit services are linked
@@ -128,20 +135,20 @@ serving() {
 stop_disable() {
 	case $init in
 	systemd)
-		systemctl disable --now btconsole btconsole-pairing 2>/dev/null || true ;;
+		systemctl disable --now btconsole btconsole-pairing bleconsole 2>/dev/null || true ;;
 	procd)
 		[ -x /etc/init.d/btconsole ] && { /etc/init.d/btconsole stop; /etc/init.d/btconsole disable; } || true ;;
 	openrc)
-		for s in btconsole btconsole-pairing; do
+		for s in btconsole btconsole-pairing bleconsole; do
 			[ -x /etc/init.d/$s ] && { rc-service $s stop; rc-update del $s default; } >/dev/null 2>&1 || true
 		done ;;
 	runit)
 		d=$(runit_svdir)
-		for s in btconsole btconsole-pairing; do
+		for s in btconsole btconsole-pairing bleconsole; do
 			[ -L "$d/$s" ] && { sv down "$d/$s" 2>/dev/null; rm -f "$d/$s"; } || true
 		done ;;
 	sysvinit)
-		for s in btconsole btconsole-pairing; do
+		for s in btconsole btconsole-pairing bleconsole; do
 			[ -x /etc/init.d/$s ] || continue
 			/etc/init.d/$s stop >/dev/null 2>&1 || true
 			if command -v update-rc.d >/dev/null; then update-rc.d -f $s remove >/dev/null 2>&1 || true
@@ -153,19 +160,20 @@ stop_disable() {
 
 if [ $uninstall = 1 ]; then
 	stop_disable
-	rm -f "$bin"
+	rm -f "$bin" "$blebin"
 	case $init in
 	systemd)
-		rm -f $SYSTEMD_DIR/btconsole.service $SYSTEMD_DIR/btconsole-pairing.service \
+		rm -f $SYSTEMD_DIR/btconsole.service $SYSTEMD_DIR/btconsole-pairing.service $SYSTEMD_DIR/bleconsole.service \
 			$SYSTEMD_DIR/bluetooth.service.d/btconsole-compat.conf
 		systemctl daemon-reload ;;
 	procd) rm -f /etc/init.d/btconsole ;;
-	openrc | sysvinit) rm -f /etc/init.d/btconsole /etc/init.d/btconsole-pairing ;;
+	openrc | sysvinit) rm -f /etc/init.d/btconsole /etc/init.d/btconsole-pairing /etc/init.d/bleconsole ;;
 	runit)
 		d=$(runit_defs)
-		rm -f "$d/btconsole/run" "$d/btconsole/log/run" "$d/btconsole-pairing/run" "$d/btconsole-pairing/log/run" ;;
+		rm -f "$d/btconsole/run" "$d/btconsole/log/run" "$d/btconsole-pairing/run" "$d/btconsole-pairing/log/run" \
+			"$d/bleconsole/run" "$d/bleconsole/log/run" ;;
 	esac
-	say "removed btconsole; settings in /etc are left in place"
+	say "removed btconsole and bleconsole; settings in /etc are left in place"
 	exit 0
 fi
 
@@ -191,7 +199,7 @@ put() {	# put SRC DST MODE: atomically, so a running binary can be replaced
 	cp "$1" "$2.new" && chmod "$3" "$2.new" && mv -f "$2.new" "$2"
 }
 put_path() {	# put_path SRC DST MODE: with the binary's path filled in
-	sed -e "s|@PREFIX@|$prefix|g" -e "s|/usr/local/bin/btconsole|$bin|g" \
+	sed -e "s|@PREFIX@|$prefix|g" -e "s|/usr/local/bin/btconsole|$bin|g" -e "s|/usr/local/bin/bleconsole|$blebin|g" \
 	    -e "s|PROG=/usr/bin/btconsole|PROG=$bin|" -e "s|^\([[:space:]]*\)/usr/bin/btconsole |\1$bin |" "$1" > "$tmp/.f"
 	put "$tmp/.f" "$2" "$3"
 }
@@ -200,9 +208,11 @@ put_conf() {	# settings: only if not there yet
 }
 
 put "$tmp/btconsole" "$bin" 755
+put "$tmp/bleconsole" "$blebin" 755
 case $init in
 systemd)
 	put_path "$tmp/systemd/btconsole.service" $SYSTEMD_DIR/btconsole.service 644
+	put_path "$tmp/systemd/bleconsole.service" $SYSTEMD_DIR/bleconsole.service 644
 	put_path "$tmp/systemd/btconsole-pairing.service" $SYSTEMD_DIR/btconsole-pairing.service 644
 	put_conf "$tmp/default/btconsole" /etc/default/btconsole
 	[ $sdp = 1 ] && put "$tmp/systemd/bluetooth-compat.conf" $SYSTEMD_DIR/bluetooth.service.d/btconsole-compat.conf 644
@@ -214,10 +224,12 @@ procd)
 openrc)
 	put_path "$tmp/openrc/btconsole" /etc/init.d/btconsole 755
 	put_path "$tmp/openrc/btconsole-pairing" /etc/init.d/btconsole-pairing 755
-	put_conf "$tmp/openrc/btconsole.confd" /etc/conf.d/btconsole ;;
+	put_path "$tmp/openrc/bleconsole" /etc/init.d/bleconsole 755
+	put_conf "$tmp/openrc/btconsole.confd" /etc/conf.d/btconsole
+	put_conf "$tmp/openrc/bleconsole.confd" /etc/conf.d/bleconsole ;;
 runit)
 	d=$(runit_defs)
-	for s in btconsole btconsole-pairing; do
+	for s in btconsole btconsole-pairing bleconsole; do
 		put_path "$tmp/runit/$s/run" "$d/$s/run" 755
 		put "$tmp/runit/$s/log/run" "$d/$s/log/run" 755
 		put_conf "$tmp/runit/$s/conf" "$d/$s/conf"
@@ -225,9 +237,11 @@ runit)
 sysvinit)
 	put_path "$tmp/sysvinit/btconsole" /etc/init.d/btconsole 755
 	put_path "$tmp/sysvinit/btconsole-pairing" /etc/init.d/btconsole-pairing 755
+	put_path "$tmp/sysvinit/bleconsole" /etc/init.d/bleconsole 755
 	put_conf "$tmp/default/btconsole" /etc/default/btconsole ;;
 esac
-if [ $client = 1 ]; then say "installed btconsole $VERSION ($ARCH) as $bin"; else say "installed btconsole $VERSION ($ARCH) as $bin, for $init"; fi
+if [ $client = 1 ]; then say "installed btconsole $VERSION ($ARCH) as $bin and $blebin"
+else say "installed btconsole $VERSION ($ARCH) as $bin and $blebin, for $init"; fi
 
 # What btconsole needs from the system: bluetoothd (BlueZ), with D-Bus.
 found=
@@ -250,7 +264,8 @@ if [ $upgrade = 1 ]; then
 	exit 0
 fi
 if [ $client = 1 ]; then
-	say "installed the client: pair this computer with the box, then: btconsole NAME"
+	say "installed the clients: pair this computer with the box, then: btconsole NAME"
+	say "a BLE serial adapter, or a box running bleconsole serve: bleconsole scan, then bleconsole NAME"
 	exit 0
 fi
 [ $start = 1 ] || { say "not started (--no-start)"; exit 0; }
@@ -266,6 +281,22 @@ sysvinit)
 	/etc/init.d/btconsole start ;;
 none) say "no init system found: start it with $bin serve" ;;
 esac
+if [ $ble = 1 ]; then
+	case $init in
+	systemd) systemctl enable --now bleconsole ;;
+	procd) uci set btconsole.main.ble=1; uci commit btconsole; /etc/init.d/btconsole restart ;;
+	openrc) rc-update add bleconsole default; rc-service bleconsole start ;;
+	runit) ln -sf "$(runit_defs)/bleconsole" "$(runit_svdir)/" ;;
+	sysvinit)
+		if command -v update-rc.d >/dev/null; then update-rc.d bleconsole defaults
+		elif command -v chkconfig >/dev/null; then chkconfig --add bleconsole
+		fi
+		/etc/init.d/bleconsole start ;;
+	none) say "the console over Bluetooth Low Energy: $blebin serve" ;;
+	esac
+else
+	say "the console over Bluetooth Low Energy as well: run this again with --ble, or enable the bleconsole service"
+fi
 say "next: pair a device (btconsole pairing --now opens pairing mode for 2 minutes)"
 exit 0
 # The tar.gz follows this line.

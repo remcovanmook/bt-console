@@ -1,0 +1,2 @@
+# bleconsole serve options, e.g. "--adapter hci0 --idle-timeout 30m"
+BLECONSOLE_OPTS=""

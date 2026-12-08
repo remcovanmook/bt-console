@@ -13,7 +13,9 @@
 #include <unistd.h>
 
 #include "bt.h"
+#include "ble-profiles.h"
 #include "console.h"
+#include "telnet.h"
 
 #define BDADDR_LE_PUBLIC	0x01
 #define BDADDR_LE_RANDOM	0x02
@@ -26,20 +28,7 @@ int uuid_parse(const char *s, uint8_t out[16]);
 /* Always the long form, lower case; buf holds 37 bytes. */
 void uuid_str(const uint8_t u[16], char buf[37]);
 
-/* ---- the adapters we know ---- */
-
-struct ble_profile {
-	const char *name;	/* for --profile and the hosts file */
-	const char *service;
-	const char *write;	/* what we send goes here */
-	const char *notify;	/* what the far end sends arrives here */
-	unsigned flags;
-	const char *what;
-};
-
-#define BLE_TELNET	1	/* the stream is Telnet with RFC 2217 (telnet.c), not plain bytes */
-#define BLE_WRITE_RSP	2	/* write with a response, even where the device takes writes without */
-#define BLE_CHUNK_20	4	/* at most 20 bytes a write, whatever MTU was agreed */
+/* ---- the adapters we know (ble-profiles.h, ble-profiles.inc) ---- */
 
 extern const struct ble_profile ble_profiles[];
 extern const size_t ble_n_profiles;
@@ -50,21 +39,6 @@ extern const size_t ble_n_profiles;
 const struct ble_profile *ble_profile_named(const char *name);
 /* The profile with this service UUID (any form uuid_parse takes), or NULL. */
 const struct ble_profile *ble_profile_for_service(const char *uuid);
-
-/* ---- Telnet, for the adapters that speak it (telnet.c) ---- */
-
-struct telnet {
-	int state;
-	uint8_t cmd;
-	uint8_t us[256], them[256];	/* per option: 1 we said WILL / DO, 2 it's agreed */
-};
-
-/* What to send first: our options and, with BAUD > 0, the line settings (8N1). Into OUT (64 bytes). */
-size_t telnet_start(struct telnet *t, long baud, uint8_t *out);
-/* Bytes to send -> OUT, which holds 2 * N. */
-size_t telnet_encode(struct telnet *t, const uint8_t *in, size_t n, uint8_t *out);
-/* Bytes received, decoded in place; answers to the far end's negotiation go to REPLY (3 * N). */
-size_t telnet_decode(struct telnet *t, uint8_t *buf, size_t n, uint8_t *reply, size_t *nreply);
 
 /* ---- the GATT client (gatt.c) ---- */
 

@@ -2,7 +2,7 @@
 # architecture and format, with:
 #   ARCH       Go-style architecture (amd64, 386, arm64, arm7, arm6, riscv64, ppc64le)
 #   VERSION    e.g. 0.1.0, or 0.0.0+git88de489 for an untagged build
-# It runs in a staging directory: btconsole, the service files with /usr/bin paths, scripts/.
+# It runs in a staging directory: btconsole, bleconsole, the service files with /usr/bin paths, scripts/.
 name: btconsole
 arch: ${ARCH}
 platform: linux
@@ -11,9 +11,10 @@ section: admin
 priority: optional
 maintainer: bt-console <noreply@users.noreply.github.com>
 description: |-
-  Login console over Bluetooth RFCOMM.
+  Login console over Bluetooth RFCOMM and Bluetooth Low Energy.
   A server that gives paired devices a login prompt over Bluetooth, for headless boxes
-  without a serial console, and the client for it. Statically linked.
+  without a serial console, and the client for it (btconsole); the same over Bluetooth
+  Low Energy, with a client for BLE serial adapters (bleconsole). Statically linked.
 homepage: https://github.com/remcovanmook/bt-console
 license: GPL-2.0-or-later
 
@@ -29,6 +30,9 @@ contents:
   - src: btconsole
     dst: /usr/bin/btconsole
     file_info: { mode: 0755 }
+  - src: bleconsole
+    dst: /usr/bin/bleconsole
+    file_info: { mode: 0755 }
 
   # systemd (deb, rpm)
   - src: systemd/btconsole.service
@@ -42,6 +46,12 @@ contents:
     packager: rpm
   - src: systemd/btconsole-pairing.service
     dst: /usr/lib/systemd/system/btconsole-pairing.service
+    packager: rpm
+  - src: systemd/bleconsole.service
+    dst: /usr/lib/systemd/system/bleconsole.service
+    packager: deb
+  - src: systemd/bleconsole.service
+    dst: /usr/lib/systemd/system/bleconsole.service
     packager: rpm
   - src: default/btconsole
     dst: /etc/default/btconsole
@@ -70,6 +80,11 @@ contents:
     type: config
     file_info: { mode: 0755 }
     packager: deb
+  - src: sysvinit/bleconsole
+    dst: /etc/init.d/bleconsole
+    type: config
+    file_info: { mode: 0755 }
+    packager: deb
 
   # OpenRC (apk)
   - src: openrc/btconsole
@@ -82,6 +97,14 @@ contents:
     packager: apk
   - src: openrc/btconsole.confd
     dst: /etc/conf.d/btconsole
+    type: config|noreplace
+    packager: apk
+  - src: openrc/bleconsole
+    dst: /etc/init.d/bleconsole
+    file_info: { mode: 0755 }
+    packager: apk
+  - src: openrc/bleconsole.confd
+    dst: /etc/conf.d/bleconsole
     type: config|noreplace
     packager: apk
 

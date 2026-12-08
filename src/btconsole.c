@@ -492,7 +492,7 @@ static int serve(int argc, char **argv)
 	int channel = DEFAULT_CHANNEL, max_sessions = DEFAULT_MAX_SESSIONS, sessions = 0, i;
 	pid_t *kids;	/* the session processes, max_sessions slots, 0 = free */
 	int insecure = 0, connectable = 1, sdp = 1, opt, sk, mfd = -1, sfd;
-	struct adapter_sel sel = { NULL };	/* all adapters */
+	struct adapter_sel sel = { 0 };	/* all adapters */
 	char **command = NULL;
 	const char *storage = "/var/lib/bluetooth";
 	struct sockaddr_rc addr;

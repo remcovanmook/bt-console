@@ -13,6 +13,8 @@ The server runs on Linux. The client runs on Linux, macOS and Windows.
 
 Only devices you've paired get a prompt, and the link is encrypted. [Security](#security) says what that covers and what it doesn't.
 
+**`bleconsole`** is the same for Bluetooth Low Energy: a terminal on BLE serial adapters (Airconsole LE, HM-10, anything with a Nordic UART Service), and the box's console for clients without RFCOMM, such as iPhones. It is installed alongside; see [Bluetooth Low Energy](#bluetooth-low-energy).
+
 ## Install
 
 One installer for every machine. It works out which build this machine needs, downloads it, checks it against the SHA-256 it carries, and installs it.
@@ -76,6 +78,29 @@ connected to nanopi (AA:BB:CC:DD:EE:FF) channel 22 in 125 ms
 If the console doesn't answer, an SDP query says whether the box itself is there ("the box answers, but channel 22 doesn't"). Exit status 0 means a pong came back. A server older than the client connects but doesn't answer; to it, the ping looks like a short session.
 
 **Nothing appears before the connection closes:** the box refused you, usually because this computer isn't paired with it. The box's log says why: `journalctl -u btconsole`, or `logread` on OpenWrt.
+
+## Bluetooth Low Energy
+
+`bleconsole` comes with `btconsole` on every platform. **It is new and hasn't run on a radio yet:** [docs/BLE.md](docs/BLE.md#what-is-and-isnt-tested) says exactly what was tested and how.
+
+**A BLE serial adapter** on a switch's or router's console port:
+
+```bash
+bleconsole scan                    # adapters in range (Windows: add the device in Settings instead)
+bleconsole airconsole-4f           # by name, or a unique part of it; ~. quits
+bleconsole -b 115200 airconsole-4f # Airconsole: set the serial line's speed
+bleconsole --profiles              # the adapters it knows
+```
+
+**The box's console over BLE**, next to or without `btconsole serve` (BlueZ 5.62 or later):
+
+```bash
+sudo bash btconsole-install.ps1 -- --ble     # or: systemctl enable --now bleconsole
+sudo btconsole pairing --now                 # pairing, devices and the passkey are btconsole's
+laptop$ bleconsole --encrypt nanopi          # the first time, to pair; then: bleconsole nanopi
+```
+
+A phone connects with any BLE terminal app that knows the Nordic UART Service. One session at a time. [docs/BLE.md](docs/BLE.md) has the adapters, the differences between the three clients, and how the server works.
 
 ## Settings
 
@@ -169,6 +194,7 @@ nanopi login:
 
 ## More
 
+- **[docs/BLE.md](docs/BLE.md):** bleconsole: the adapters it knows, its clients and its server.
 - **[docs/DESIGN.md](docs/DESIGN.md):** how it works, why not BlueZ's `rfcomm`, and what it was tested on.
 - **[docs/BUILDING.md](docs/BUILDING.md):** building from source, and making a release.
 

@@ -6,3 +6,5 @@ build/
 release/
 /macos/.Info.plist
 /bleconsole
+/macos/bleconsole
+/macos/.bleconsole.plist

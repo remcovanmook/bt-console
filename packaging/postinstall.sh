@@ -23,5 +23,6 @@ if [ $upgrade = 1 ]; then
 	echo "btconsole: restart it to use the new version (that ends open console sessions)"
 else
 	echo "btconsole: next, pair a device: btconsole pairing --now opens pairing mode for 2 minutes"
+	echo "btconsole: the console over Bluetooth Low Energy too: enable the bleconsole service"
 fi
 exit 0

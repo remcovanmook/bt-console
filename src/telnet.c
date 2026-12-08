@@ -7,7 +7,7 @@
  */
 #include <string.h>
 
-#include "ble.h"
+#include "telnet.h"
 
 #define IAC	255
 #define DONT	254

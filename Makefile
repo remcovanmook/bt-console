@@ -50,18 +50,22 @@ INIT      ?= $(shell if [ -f /etc/rc.common ]; then echo procd; \
 # runit service definitions; enable one by linking it into the service directory
 RUNIT_SVDIR ?= $(SYSCONFDIR)/sv
 
-install: btconsole install-$(INIT)
+install: btconsole bleconsole install-$(INIT)
 
-install-bin: btconsole
+install-bin: btconsole bleconsole
 	install -D -m 755 btconsole $(DESTDIR)$(PREFIX)/bin/btconsole
+	install -D -m 755 bleconsole $(DESTDIR)$(PREFIX)/bin/bleconsole
 
 install-systemd: install-bin
 	sed 's|@PREFIX@|$(PREFIX)|g' init/systemd/btconsole.service > btconsole.service.tmp
 	install -D -m 644 btconsole.service.tmp $(DESTDIR)$(UNITDIR)/btconsole.service
 	sed 's|@PREFIX@|$(PREFIX)|g' init/systemd/btconsole-pairing.service > btconsole.service.tmp
 	install -D -m 644 btconsole.service.tmp $(DESTDIR)$(UNITDIR)/btconsole-pairing.service
+	sed 's|@PREFIX@|$(PREFIX)|g' init/systemd/bleconsole.service > btconsole.service.tmp
+	install -D -m 644 btconsole.service.tmp $(DESTDIR)$(UNITDIR)/bleconsole.service
 	rm -f btconsole.service.tmp
 	@echo "Next: systemctl daemon-reload && systemctl enable --now btconsole"
+	@echo "The console over Bluetooth Low Energy as well: systemctl enable --now bleconsole"
 	@echo "Pairing by button: set BTCONSOLE_PAIRING_OPTS in /etc/default/btconsole, then enable btconsole-pairing"
 	@echo "For the SDP record (macOS clients): make install-sdp"
 
@@ -78,21 +82,24 @@ install-openrc: install-bin
 	install -D -m 755 btconsole.service.tmp $(DESTDIR)$(SYSCONFDIR)/init.d/btconsole
 	sed 's|/usr/local/bin/btconsole|$(PREFIX)/bin/btconsole|' init/openrc/btconsole-pairing > btconsole.service.tmp
 	install -D -m 755 btconsole.service.tmp $(DESTDIR)$(SYSCONFDIR)/init.d/btconsole-pairing
+	sed 's|/usr/local/bin/bleconsole|$(PREFIX)/bin/bleconsole|' init/openrc/bleconsole > btconsole.service.tmp
+	install -D -m 755 btconsole.service.tmp $(DESTDIR)$(SYSCONFDIR)/init.d/bleconsole
 	rm -f btconsole.service.tmp
 	[ -e $(DESTDIR)$(SYSCONFDIR)/conf.d/btconsole ] || install -D -m 644 init/openrc/btconsole.confd $(DESTDIR)$(SYSCONFDIR)/conf.d/btconsole
+	[ -e $(DESTDIR)$(SYSCONFDIR)/conf.d/bleconsole ] || install -D -m 644 init/openrc/bleconsole.confd $(DESTDIR)$(SYSCONFDIR)/conf.d/bleconsole
 	@echo "Next: rc-update add btconsole default && rc-service btconsole start"
 
 install-sysvinit: install-bin
-	for f in btconsole btconsole-pairing; do \
-		sed 's|/usr/local/bin/btconsole|$(PREFIX)/bin/btconsole|' init/sysvinit/$$f > btconsole.service.tmp && \
+	for f in btconsole btconsole-pairing bleconsole; do \
+		sed 's|/usr/local/bin/\(b[tl]econsole\)|$(PREFIX)/bin/\1|' init/sysvinit/$$f > btconsole.service.tmp && \
 		install -D -m 755 btconsole.service.tmp $(DESTDIR)$(SYSCONFDIR)/init.d/$$f || exit 1; \
 	done
 	rm -f btconsole.service.tmp
 	@echo "Next: update-rc.d btconsole defaults && service btconsole start (options: /etc/default/btconsole)"
 
 install-runit: install-bin
-	for f in btconsole btconsole-pairing; do \
-		sed 's|/usr/local/bin/btconsole|$(PREFIX)/bin/btconsole|' init/runit/$$f/run > btconsole.service.tmp && \
+	for f in btconsole btconsole-pairing bleconsole; do \
+		sed 's|/usr/local/bin/\(b[tl]econsole\)|$(PREFIX)/bin/\1|' init/runit/$$f/run > btconsole.service.tmp && \
 		install -D -m 755 btconsole.service.tmp $(DESTDIR)$(RUNIT_SVDIR)/$$f/run && \
 		install -D -m 755 init/runit/$$f/log/run $(DESTDIR)$(RUNIT_SVDIR)/$$f/log/run || exit 1; \
 		[ -e $(DESTDIR)$(RUNIT_SVDIR)/$$f/conf ] || install -m 644 init/runit/$$f/conf $(DESTDIR)$(RUNIT_SVDIR)/$$f/conf; \
@@ -106,10 +113,11 @@ install-sdp:
 	@echo "Next: systemctl daemon-reload && systemctl restart bluetooth"
 
 uninstall:
-	rm -f $(DESTDIR)$(PREFIX)/bin/btconsole $(DESTDIR)/usr/bin/btconsole
+	rm -f $(DESTDIR)$(PREFIX)/bin/btconsole $(DESTDIR)/usr/bin/btconsole $(DESTDIR)$(PREFIX)/bin/bleconsole $(DESTDIR)/usr/bin/bleconsole
 	rm -f $(DESTDIR)$(UNITDIR)/btconsole.service $(DESTDIR)$(UNITDIR)/btconsole-pairing.service $(DESTDIR)$(UNITDIR)/bluetooth.service.d/btconsole-compat.conf
+	rm -f $(DESTDIR)$(UNITDIR)/bleconsole.service $(DESTDIR)/etc/init.d/bleconsole
 	rm -f $(DESTDIR)/etc/init.d/btconsole $(DESTDIR)/etc/init.d/btconsole-pairing
-	for f in btconsole btconsole-pairing; do rm -f $(DESTDIR)$(RUNIT_SVDIR)/$$f/run $(DESTDIR)$(RUNIT_SVDIR)/$$f/log/run; done
+	for f in btconsole btconsole-pairing bleconsole; do rm -f $(DESTDIR)$(RUNIT_SVDIR)/$$f/run $(DESTDIR)$(RUNIT_SVDIR)/$$f/log/run; done
 
 clean:
 	rm -f btconsole bleconsole btconsole.service.tmp
