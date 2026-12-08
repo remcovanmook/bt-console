@@ -68,6 +68,7 @@ struct gatt {
  * An ATT channel to DST ("AA:BB:CC:DD:EE:FF") from adapter SRC (NULL: any). fd, or -errno.
  * With BLECONSOLE_ATT_SOCKET set it connects to that Unix socket instead (tests/).
  */
+#define GATT_CONNECT_TIMEOUT 20	/* seconds, as the macOS client */
 int gatt_connect(const bdaddr_t *src, const char *dst, int random);
 /* Find the serial service and turn its notifications on. 0, or -1 with g->err set. */
 int gatt_setup(struct gatt *g, const struct gatt_want *want);
