@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * The terminal loop of the clients: raw mode, "~." to quit, and the client's side of the terminal
+ * size (term.h). btconsole runs it on an RFCOMM socket, bleconsole on GATT characteristics.
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/signalfd.h>
+#include <termios.h>
+#include <unistd.h>
+
+#include "console.h"
+#include "term.h"
+#include "util.h"
+
+static struct termios saved_tio;
+static int tio_saved;
+
+void restore_tty(void)
+{
+	if (tio_saved)
+		tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved_tio);
+}
+
+static ssize_t stream_recv(void *ud, void *buf, size_t len)
+{
+	ssize_t n = read(*(int *)ud, buf, len);
+
+	return n > 0 ? n : -1;
+}
+
+static int stream_send(void *ud, const void *buf, size_t len)
+{
+	return write_all(*(int *)ud, buf, len);
+}
+
+struct console_io console_stream(int *fd)
+{
+	struct console_io io = { .fd = *fd, .recv = stream_recv, .send = stream_send, .ud = fd };
+
+	return io;
+}
+
+/* ---- client side of the terminal size (see term.h) ---- */
+
+struct cterm {
+	const struct console_io *io;
+	int mode_2048;
+};
+
+/* Our terminal's size, as a CSI 8 (reply to CSI 18 t) or CSI 48 (mode 2048) report. */
+static void send_size(const struct console_io *io, int report)
+{
+	struct winsize ws;
+	char msg[64];
+	int n;
+
+	if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) < 0 || !ws.ws_row || !ws.ws_col)
+		return;
+	if (report == 48)
+		n = snprintf(msg, sizeof(msg), "\033[48;%u;%u;%u;%ut", ws.ws_row, ws.ws_col, ws.ws_ypixel,
+			     ws.ws_xpixel);
+	else
+		n = snprintf(msg, sizeof(msg), "\033[8;%u;%ut", ws.ws_row, ws.ws_col);
+	io->send(io->ud, msg, n);
+}
+
+/* Sequences from the server: we answer the size query and do mode 2048 ourselves. */
+static int client_csi(void *ud, const struct csi *c)
+{
+	struct cterm *t = ud;
+
+	if (!c->priv && !c->inter && c->final == 't' && c->nparam == 1 && c->param[0] == 18) {
+		send_size(t->io, 8);
+		return 1;
+	}
+	if (c->priv == '?' && (c->final == 'h' || c->final == 'l') && csi_has_param(c, 2048)) {
+		t->mode_2048 = c->final == 'h';
+		if (t->mode_2048)
+			send_size(t->io, 48);
+		return c->nparam == 1;	/* combined with other modes: let the terminal have those */
+	}
+	return 0;
+}
+
+int console_loop(const struct console_io *io, const char *no_output_hint)
+{
+	int at_line_start = 1, tilde = 0, received = 0, wfd;
+	char buf[4096];
+	uint8_t obuf[sizeof(buf) + CSI_SCAN_SLACK];
+	struct csi_scan scan = { .hold = 1 };
+	struct cterm term = { .io = io };
+	struct esc_track et = { 0 };
+	sigset_t winch;
+
+	if (isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &saved_tio) == 0) {
+		struct termios raw = saved_tio;
+
+		cfmakeraw(&raw);
+		tio_saved = 1;
+		atexit(restore_tty);
+		tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
+	}
+	signal(SIGPIPE, SIG_IGN);
+
+	/* Window size changes, for mode 2048. */
+	sigemptyset(&winch);
+	sigaddset(&winch, SIGWINCH);
+	sigprocmask(SIG_BLOCK, &winch, NULL);
+	wfd = signalfd(-1, &winch, SFD_CLOEXEC);
+
+	for (;;) {
+		struct pollfd p[3] = {
+			{ .fd = STDIN_FILENO, .events = POLLIN },
+			{ .fd = io->fd, .events = POLLIN },
+			{ .fd = wfd, .events = POLLIN },
+		};
+		int more = io->pending && io->pending(io->ud);
+		ssize_t n;
+		int r = poll(p, wfd >= 0 ? 3 : 2, more ? 0 : scan.len ? FLUSH_MS : -1);
+
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		if (r == 0 && !more) {	/* an unfinished escape sequence: it wasn't one of ours */
+			n = csi_flush(&scan, obuf);
+			write_all(STDOUT_FILENO, obuf, n);
+			continue;
+		}
+		if (wfd >= 0 && p[2].revents) {
+			struct signalfd_siginfo si;
+
+			if (read(wfd, &si, sizeof(si)) == sizeof(si) && term.mode_2048)
+				send_size(io, 48);
+		}
+		if (p[1].revents || more) {
+			n = io->recv(io->ud, buf, sizeof(buf));
+			if (n < 0) {
+				restore_tty();
+				fprintf(stderr, "\r\n[%s] connection closed\r\n", prog);
+				if (!received && no_output_hint)
+					fprintf(stderr, "  (%s)\n", no_output_hint);
+				return received || !no_output_hint ? 0 : 1;
+			}
+			if (n > 0) {
+				received = 1;
+				n = csi_feed(&scan, (uint8_t *)buf, n, obuf, client_csi, &term);
+				write_all(STDOUT_FILENO, obuf, n);
+			}
+		}
+		if (p[0].revents) {
+			char out[2 * sizeof(buf)];
+			size_t o = 0;
+			ssize_t i;
+
+			n = read(STDIN_FILENO, buf, sizeof(buf));
+			if (n <= 0)
+				break;
+			for (i = 0; i < n; i++) {
+				char c = buf[i];
+
+				if (tilde) {
+					tilde = 0;
+					at_line_start = 0;
+					if (c == '.') {
+						io->send(io->ud, out, o);
+						restore_tty();
+						fprintf(stderr, "\r\n[%s] closed\r\n", prog);
+						return 0;
+					}
+					if (c != '~')
+						out[o++] = '~';
+				} else if (at_line_start && c == '~' && !et.state) {
+					tilde = 1;
+					continue;
+				}
+				out[o++] = c;
+				if (!esc_track(&et, c))
+					at_line_start = (c == '\r' || c == '\n');
+			}
+			if (o && io->send(io->ud, out, o) < 0)
+				break;
+		}
+	}
+	restore_tty();
+	return 0;
+}
+
+/* ---- the pong line ---- */
+
+static void fmt_uptime(long s, char *out, size_t len)
+{
+	if (s < 0)
+		snprintf(out, len, "?");
+	else if (s >= 86400)
+		snprintf(out, len, "%ldd %ldh", s / 86400, s % 86400 / 3600);
+	else if (s >= 3600)
+		snprintf(out, len, "%ldh %ldm", s / 3600, s % 3600 / 60);
+	else
+		snprintf(out, len, "%ldm", s / 60);
+}
+
+/* "btconsole-pong k=v ..." -> a readable description. */
+void describe_pong(const char *line, char *out, size_t len)
+{
+	char host[128] = "?", version[64] = "", up[32];
+	long uptime = -1;
+	int sessions = -1, enrolled = 1;
+	const char *p;
+
+	if ((p = strstr(line, "host=")))
+		sscanf(p + 5, "%127s", host);
+	if ((p = strstr(line, "version=")))
+		sscanf(p + 8, "%63s", version);
+	if ((p = strstr(line, "uptime=")))
+		uptime = strtol(p + 7, NULL, 10);
+	if ((p = strstr(line, "sessions=")))
+		sessions = atoi(p + 9);
+	if (strstr(line, "enrolled=no"))
+		enrolled = 0;
+	if (!enrolled) {
+		snprintf(out, len, "host %s (this device isn't enrolled: it gets a passkey prompt first)", host);
+		return;
+	}
+	fmt_uptime(uptime, up, sizeof(up));
+	snprintf(out, len, "host %s, btconsole %s, up %s, %d session%s open", host, version, up, sessions,
+		 sessions == 1 ? "" : "s");
+}

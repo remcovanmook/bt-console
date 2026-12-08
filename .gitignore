@@ -5,3 +5,4 @@ dist/
 build/
 release/
 /macos/.Info.plist
+/bleconsole

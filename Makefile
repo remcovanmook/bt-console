@@ -11,22 +11,33 @@ override CFLAGS += -Wall -Wextra -Wno-unused-parameter -DVERSION='"$(VERSION)"'
 #   DBUS=basu  from basu, sd-bus without systemd (OpenWrt, Alpine, static builds; found by pkg-config)
 #   DBUS=0     without them
 DBUS      ?= 1
-SRCS      := src/btconsole.c src/enrol.c src/sha512crypt.c src/term.c
+# What btconsole and bleconsole share: sessions, the terminal loop, the enrolment passkey.
+COMMON    := src/console.c src/enrol.c src/session.c src/sha512crypt.c src/term.c src/util.c
+SRCS      := src/btconsole.c $(COMMON)
+BLE_SRCS  := src/bleconsole.c src/gatt.c src/telnet.c $(COMMON)
 ifeq ($(DBUS),1)
 SRCS      += src/pairing.c src/devices.c
+BLE_SRCS  += src/blescan.c src/bleserve.c src/blebridge.c src/devices.c
 override CFLAGS += -DHAVE_SDBUS $(shell pkg-config --cflags libsystemd 2>/dev/null)
 override LDLIBS += $(shell pkg-config --libs libsystemd 2>/dev/null || echo -lsystemd)
 endif
 ifeq ($(DBUS),basu)
 SRCS      += src/pairing.c src/devices.c
+BLE_SRCS  += src/blescan.c src/bleserve.c src/blebridge.c src/devices.c
 override CFLAGS += -DHAVE_SDBUS -DHAVE_BASU $(shell pkg-config --cflags basu 2>/dev/null)
 override LDLIBS += $(shell pkg-config --libs --static basu 2>/dev/null || echo -lbasu)
 endif
 
-all: btconsole
+all: btconsole bleconsole
 
-btconsole: $(SRCS) src/bt.h src/devices.h src/enrol.h src/sdbus.h src/sha512crypt.h src/term.h
+HDRS      := $(wildcard src/*.h)
+
+btconsole: $(SRCS) $(HDRS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $(SRCS) $(LDLIBS)
+
+# bleconsole: the same over Bluetooth Low Energy (docs/BLE.md)
+bleconsole: $(BLE_SRCS) $(HDRS) src/ble-profiles.inc
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $(BLE_SRCS) $(LDLIBS)
 
 # The init system's service files: systemd, procd (OpenWrt), openrc (Alpine, Gentoo, ...),
 # runit (Void, Artix) or sysvinit (Devuan, ...); found by looking at the running system.
@@ -101,6 +112,6 @@ uninstall:
 	for f in btconsole btconsole-pairing; do rm -f $(DESTDIR)$(RUNIT_SVDIR)/$$f/run $(DESTDIR)$(RUNIT_SVDIR)/$$f/log/run; done
 
 clean:
-	rm -f btconsole btconsole.service.tmp
+	rm -f btconsole bleconsole btconsole.service.tmp
 
 .PHONY: all install install-bin install-systemd install-procd install-openrc install-sysvinit install-runit install-sdp uninstall clean
