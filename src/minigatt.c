@@ -17,6 +17,7 @@
 #include <dirent.h>
 #include <endian.h>
 #include <errno.h>
+#include <linux/if_alg.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -32,18 +33,23 @@
 #include "session.h"
 #include "util.h"
 
+#ifndef SOL_ALG
+#define SOL_ALG			279
+#endif
 #define BDADDR_BREDR		0x00
 #define BDADDR_LE_PUBLIC	0x01
 #define BDADDR_LE_RANDOM	0x02
 #define MAX_CONNS		8
 #define MAX_KEYS		32
-#define ATT_MTU_MAX		247
+#define ATT_MTU_MAX		517	/* bluetoothd's: BT_ATT_MAX_LE_MTU */
 
 static int mgmt = -1, att_fd = -1, sdp_fd = -1;
 static unsigned hci_index;
 static bdaddr_t adapter;
 static char adapter_str[18];
 static const char *dev_name, *storage = "/var/lib/bluetooth";
+static unsigned psm = 0xc3, dev_class;	/* --psm: bleconsole serve's L2CAP channel, 0 for none */
+static int ll_privacy, chan_fd = -1, decoy, decoy_fd = -1;
 
 /*
  * ---- keys: bluetoothd's own files ----
@@ -376,6 +382,8 @@ static void mgmt_event(const uint8_t *buf, ssize_t n)
 	}
 }
 
+static uint8_t mgmt_rsp[512];	/* the last command's return parameters */
+
 /* Send a command and wait for its answer; what else arrives meanwhile is handled. The status, or -1. */
 static int mgmt_cmd(uint16_t op, const void *data, size_t len, const char *what)
 {
@@ -391,6 +399,8 @@ static int mgmt_cmd(uint16_t op, const void *data, size_t len, const char *what)
 		if ((buf[0] | buf[1] << 8) <= 2 && (buf[6] | buf[7] << 8) == op) {
 			if (buf[8])
 				logmsg("%s: status 0x%02x", what, buf[8]);
+			memset(mgmt_rsp, 0, sizeof(mgmt_rsp));
+			memcpy(mgmt_rsp, buf + 9, n - 9 > (ssize_t)sizeof(mgmt_rsp) ? sizeof(mgmt_rsp) : (size_t)(n - 9));
 			return buf[8];
 		}
 		mgmt_event(buf, n);
@@ -410,6 +420,11 @@ static void mgmt_setup(void)
 	if (mgmt < 0 || bind(mgmt, (struct sockaddr *)&a, sizeof(a)) < 0) {
 		logmsg("management socket: %s", strerror(errno));
 		exit(1);
+	}
+	/* Read Info: address (6), version, manufacturer (2), supported and current settings (4 each), class (3) */
+	if (mgmt_cmd(0x0004, NULL, 0, "read info") == 0) {
+		ll_privacy = mgmt_rsp[15] >> 6 & 1;	/* setting 22, as populate_gap_service() asks */
+		dev_class = mgmt_rsp[17] | mgmt_rsp[18] << 8 | mgmt_rsp[19] << 16;
 	}
 	buf[0] = 0;	/* no debug keys */
 	buf[1] = n_lk; buf[2] = 0;
@@ -574,36 +589,118 @@ send:
 	close(c);
 }
 
-/* ---- GATT ---- */
+/*
+ * ---- GATT ----
+ *
+ * The table is bluetoothd's, handle for handle, so that what a paired client remembers of this
+ * address stays true whichever of the two answers (BlueZ src/gatt-database.c, and the adapter's
+ * "attributes" file on a box that ran bluetoothd):
+ *   Generic Access, 5 handles, or 7 where the kernel reports LL Privacy: Device Name, Appearance,
+ *     and then Central Address Resolution too (populate_gap_service)
+ *   Generic Attribute, 10 handles: Service Changed and its CCC, Client Supported Features, Database
+ *     Hash; the last two handles stay empty, they are for EATT (populate_gatt_service)
+ *   Device Information, 3 handles: PnP ID (populate_devinfo_service)
+ *   the Nordic UART Service as bleconsole serve registers it: where /var/lib/btconsole/ble-handle
+ *     says bluetoothd put it, else at the first free handle; the L2CAP channel's PSM (unless
+ *     --psm 0), TX with its CCC, RX
+ * With LL Privacy that is 0x0001-0x0007, 0x0008-0x0011, 0x0012-0x0014.
+ */
+enum { A_SVC, A_CHRC, A_NAME, A_APPEARANCE, A_CAR, A_SC, A_SC_CCC, A_CLI_FEAT, A_HASH, A_PNP, A_PSM, A_TX, A_TX_CCC, A_RX };
 
-/* The table. It never changes, so neither do the handles. */
-#define H_NAME		3
-#define H_SC_CCC	9
-#define H_TX		12
-#define H_TX_CCC	13
-#define H_RX		15
-#define H_LAST		15
+struct attr {
+	uint16_t h, end;		/* end: a service's last handle */
+	uint8_t kind, props;		/* props: a characteristic declaration's */
+	uint8_t tlen, type[16];		/* 2 or 16 bytes, as on the air */
+	uint8_t ulen, uuid[16];		/* a service's UUID */
+};
+
+#ifndef HANDLE_FILE
+#define HANDLE_FILE	"/var/lib/btconsole/ble-handle"
+#endif
 
 static const uint8_t nus_base[16] = { 0x9e, 0xca, 0xdc, 0x24, 0x0e, 0xe5, 0xa9, 0xe0, 0x93, 0xf3, 0xa3, 0xb5, 0x00, 0x00, 0x40, 0x6e };
+/* abdd3056-28fa-441d-a470-55a75a52553a: the UUID Apple defined for "the PSM of my L2CAP channel" */
+static const uint8_t psm_uuid[16] = { 0x3a, 0x55, 0x52, 0x5a, 0xa7, 0x55, 0x70, 0xa4, 0x1d, 0x44, 0xfa, 0x28, 0x56, 0x30, 0xdd, 0xab };
+
+static struct attr tab[40];
+static int n_attr;
+static uint16_t next_h, h_sc, h_tx;
+static uint8_t db_hash[16];
 
 struct conn {
 	int fd, sess;		/* the ATT channel; the session's stream, or -1 */
 	pid_t pid;
 	uint16_t mtu;
-	int subscribed;
+	uint16_t sc_ccc, sc_stored;	/* its Service Changed CCC, and what its info file has */
+	uint8_t subscribed, cli_feat;
 	char peer[18];
 };
 
 static struct conn conns[MAX_CONNS];
 static char **command;
+#define MAX_CHAN	8
+static pid_t chans[MAX_CHAN];
+static int n_chan;		/* sessions on the L2CAP channel */
+
+static struct attr *add(int kind, const uint8_t *type, int tlen)
+{
+	struct attr *a = &tab[n_attr++];
+
+	a->h = next_h++;
+	a->kind = kind;
+	a->tlen = tlen;
+	memcpy(a->type, type, tlen);
+	return a;
+}
+
+static struct attr *add16(int kind, unsigned type)
+{
+	uint8_t t[2] = { type & 0xff, type >> 8 };
+
+	return add(kind, t, 2);
+}
+
+static uint16_t last_end;
 
 /*
- * Where the Nordic UART Service starts. A paired Mac remembers the handles bluetoothd gave it, so
- * taking over from bluetoothd means taking over its handles too (--nus-handle).
+ * A primary service that takes HANDLES handles, used or not, as gatt_db_add_service() reserves
+ * them; at AT, or after the last one.
  */
-static int nus_at = 10, sc_handle, decoy, decoy_fd = -1;
-static int ext(int h) { return h < 10 ? h : nus_at + h - 10; }				/* table index -> handle */
-static int idx(int e) { return e < 10 ? e : e >= nus_at && e <= nus_at + 5 ? e - nus_at + 10 : 0; }
+static struct attr *service(const uint8_t *uuid, int ulen, int handles, unsigned at)
+{
+	struct attr *a;
+
+	next_h = at > last_end ? at : last_end + 1u;
+	a = add16(A_SVC, 0x2800);
+	a->end = last_end = a->h + handles - 1;
+	a->ulen = ulen;
+	memcpy(a->uuid, uuid, ulen);
+	return a;
+}
+
+static void chrc(int kind, const uint8_t *type, int tlen, int props)
+{
+	uint16_t end = tab[n_attr - 1].end;
+	struct attr *a = add16(A_CHRC, 0x2803);
+
+	a->props = props;
+	a->end = end;
+	add(kind, type, tlen)->end = end;
+}
+
+static void chrc16(int kind, unsigned type, int props)
+{
+	uint8_t t[2] = { type & 0xff, type >> 8 };
+
+	chrc(kind, t, 2, props);
+}
+
+static void descriptor(int kind, unsigned type)
+{
+	uint16_t end = tab[n_attr - 1].end;
+
+	add16(kind, type)->end = end;
+}
 
 static void nus_uuid(uint8_t *out, int which)
 {
@@ -611,53 +708,14 @@ static void nus_uuid(uint8_t *out, int which)
 	out[12] = which;
 }
 
-/* The type of an attribute: 2 or 16 bytes into out; its length, or 0 for no such handle. */
-static int attr_type(int h, uint8_t *out)
+static int find(uint16_t h)
 {
-	static const uint16_t t16[] = { 0, 0x2800, 0x2803, 0x2a00, 0x2803, 0x2a01, 0x2800, 0x2803, 0x2a05, 0x2902,
-					0x2800, 0x2803, 0, 0x2902, 0x2803, 0 };
+	int i;
 
-	if (h < 1 || h > H_LAST)
-		return 0;
-	if (h == H_TX || h == H_RX) {
-		nus_uuid(out, h == H_TX ? 3 : 2);
-		return 16;
-	}
-	out[0] = t16[h] & 0xff;
-	out[1] = t16[h] >> 8;
-	return 2;
-}
-
-/* An attribute's value; its length, or -1 when it can't be read. */
-static int attr_value(const struct conn *c, int h, uint8_t *out)
-{
-	switch (h) {
-	case 1: out[0] = 0x00; out[1] = 0x18; return 2;
-	case 2: memcpy(out, "\x02\x03\x00\x00\x2a", 5); return 5;
-	case 3: memcpy(out, dev_name, strlen(dev_name)); return strlen(dev_name);
-	case 4: memcpy(out, "\x02\x05\x00\x01\x2a", 5); return 5;
-	case 5: out[0] = out[1] = 0; return 2;
-	case 6: out[0] = 0x01; out[1] = 0x18; return 2;
-	case 7: memcpy(out, "\x20\x08\x00\x05\x2a", 5); return 5;
-	case 9: out[0] = out[1] = 0; return 2;
-	case 10: nus_uuid(out, 1); return 16;
-	case 11: out[0] = 0x10; out[1] = ext(H_TX); out[2] = 0; nus_uuid(out + 3, 3); return 19;
-	case 13: out[0] = c->subscribed; out[1] = 0; return 2;
-	case 14: out[0] = 0x0c; out[1] = ext(H_RX); out[2] = 0; nus_uuid(out + 3, 2); return 19;
-	}
+	for (i = 0; i < n_attr; i++)
+		if (tab[i].h == h)
+			return i;
 	return -1;
-}
-
-static int group_end(int h)
-{
-	return h == 1 ? 5 : h == 6 ? 9 : ext(H_LAST);
-}
-
-static void att_error(struct conn *c, uint8_t op, uint16_t h, uint8_t code)
-{
-	uint8_t e[5] = { 0x01, op, h & 0xff, h >> 8, code };
-
-	if (write(c->fd, e, 5) < 0) { }
 }
 
 static int encrypted(const struct conn *c)
@@ -668,37 +726,201 @@ static int encrypted(const struct conn *c)
 	return getsockopt(c->fd, SOL_BLUETOOTH, BT_SECURITY, &sec, &len) == 0 && sec.level >= BT_SECURITY_MEDIUM;
 }
 
-static void start_session(struct conn *c)
+/*
+ * An attribute's value into out (at least 32 bytes, 248 for the name); its length, or minus the ATT
+ * error for a read. As bluetoothd's check_permissions(): not permitted comes before not encrypted.
+ */
+static int attr_value(const struct conn *c, int i, uint8_t *out)
+{
+	const struct attr *a = &tab[i];
+
+	switch (a->kind) {
+	case A_SVC:
+		memcpy(out, a->uuid, a->ulen);
+		return a->ulen;
+	case A_CHRC:
+		out[0] = a->props;
+		out[1] = a[1].h & 0xff;
+		out[2] = a[1].h >> 8;
+		memcpy(out + 3, a[1].type, a[1].tlen);
+		return 3 + a[1].tlen;
+	case A_NAME:
+		memcpy(out, dev_name, strlen(dev_name));
+		return strlen(dev_name);
+	case A_APPEARANCE:	/* from the class of device, as gap_appearance_read_cb() makes it */
+		out[0] = dev_class & 0xff;
+		out[1] = (dev_class >> 8) & 0x1f;
+		return 2;
+	case A_CAR:		/* no address resolution for this device in the controller */
+		out[0] = 0;
+		return 1;
+	case A_SC_CCC:
+		out[0] = c ? c->sc_ccc & 0xff : 0;
+		out[1] = 0;
+		return 2;
+	case A_CLI_FEAT:
+		out[0] = c ? c->cli_feat : 0;
+		return 1;
+	case A_HASH:
+		memcpy(out, db_hash, 16);
+		return 16;
+	case A_PNP:		/* source 2 (USB), 1d6b:0246, version 5.85: bluetoothd's default Device ID */
+		memcpy(out, "\x02\x6b\x1d\x46\x02\x55\x05", 7);
+		return 7;
+	case A_PSM:		/* bleconsole serve's flags are read and encrypt-read */
+		if (c && !encrypted(c))
+			return -0x0f;
+		out[0] = psm & 0xff;
+		out[1] = psm >> 8;
+		return 2;
+	case A_TX_CCC:
+		out[0] = c ? c->subscribed : 0;
+		out[1] = 0;
+		return 2;
+	}
+	return -0x02;		/* Service Changed, TX, RX: read not permitted */
+}
+
+/*
+ * The Database Hash: AES-CMAC with a key of zeroes over every declaration (handle, type, value),
+ * from the kernel's crypto as bluetoothd takes it; without that there is no hash characteristic
+ * (gatt_db_hash_support). The specification adds the CCC descriptors (handle and type), but
+ * bluetoothd's gen_hash_m() skips attributes without a stored value, which its CCCs are: so do we.
+ */
+static int hash_table(int check_only)
+{
+	struct sockaddr_alg sa = { .salg_family = AF_ALG, .salg_type = "hash", .salg_name = "cmac(aes)" };
+	uint8_t key[16] = { 0 }, m[40 * 24], *p = m;
+	int alg = socket(AF_ALG, SOCK_SEQPACKET | SOCK_CLOEXEC, 0), fd = -1, ok = 0, i;
+
+	for (i = 0; i < n_attr && !check_only; i++) {
+		const struct attr *a = &tab[i];
+
+		if (a->kind != A_SVC && a->kind != A_CHRC)
+			continue;
+		*p++ = a->h & 0xff;
+		*p++ = a->h >> 8;
+		*p++ = a->type[0];
+		*p++ = a->type[1];
+		p += attr_value(NULL, i, p);
+	}
+	if (alg >= 0 && bind(alg, (struct sockaddr *)&sa, sizeof(sa)) == 0 &&
+	    setsockopt(alg, SOL_ALG, ALG_SET_KEY, key, sizeof(key)) == 0 && (fd = accept4(alg, NULL, NULL, SOCK_CLOEXEC)) >= 0)
+		ok = check_only || (send(fd, m, p - m, 0) == p - m && read(fd, db_hash, 16) == 16);
+	if (fd >= 0)
+		close(fd);
+	if (alg >= 0)
+		close(alg);
+	return ok;
+}
+
+static void build_table(void)
+{
+	static const uint8_t gap[2] = { 0x00, 0x18 }, gatt[2] = { 0x01, 0x18 }, dis[2] = { 0x0a, 0x18 };
+	uint8_t u[16];
+	unsigned h = 0;
+	FILE *f;
+
+	next_h = 1;
+	service(gap, 2, ll_privacy ? 7 : 5, 1);
+	chrc16(A_NAME, 0x2a00, 0x02);
+	chrc16(A_APPEARANCE, 0x2a01, 0x02);
+	if (ll_privacy)
+		chrc16(A_CAR, 0x2aa6, 0x02);
+	service(gatt, 2, 10, 0);
+	chrc16(A_SC, 0x2a05, 0x20);
+	h_sc = tab[n_attr - 1].h;
+	descriptor(A_SC_CCC, 0x2902);
+	chrc16(A_CLI_FEAT, 0x2b29, 0x0a);
+	if (hash_table(1))
+		chrc16(A_HASH, 0x2b2a, 0x02);
+	else
+		logmsg("no cmac(aes) from the kernel: no Database Hash");
+	service(dis, 2, 3, 0);
+	chrc16(A_PNP, 0x2a50, 0x02);
+
+	/* where bluetoothd put bleconsole serve's service on this box: it counts up at every registration */
+	f = fopen(HANDLE_FILE, "re");
+	if (f) {
+		if (fscanf(f, "%u", &h) != 1 || h > 0xff00)
+			h = 0;
+		fclose(f);
+	}
+	nus_uuid(u, 1);
+	service(u, 16, psm ? 8 : 6, h);
+	if (psm)
+		chrc(A_PSM, psm_uuid, 16, 0x02);
+	nus_uuid(u, 3);
+	chrc(A_TX, u, 16, 0x10);
+	h_tx = tab[n_attr - 1].h;
+	descriptor(A_TX_CCC, 0x2902);
+	nus_uuid(u, 2);
+	chrc(A_RX, u, 16, 0x0c);
+	hash_table(0);
+}
+
+static void att_error(struct conn *c, uint8_t op, uint16_t h, uint8_t code)
+{
+	uint8_t e[5] = { 0x01, op, h & 0xff, h >> 8, code };
+
+	if (write(c->fd, e, 5) < 0) { }
+}
+
+/* Is there a key for this device from an LE pairing? An encrypted link alone doesn't say so. */
+static int bonded(const char *peer)
+{
+	char v[40];
+
+	return info_get(peer, "PeripheralLongTermKey", "Key", v, sizeof(v)) == 0 ||
+	       info_get(peer, "SlaveLongTermKey", "Key", v, sizeof(v)) == 0 ||
+	       info_get(peer, "LongTermKey", "Key", v, sizeof(v)) == 0;
+}
+
+/* A process for one session on fd; the caller closes its copy. */
+static pid_t run_session(int fd, const char *peer, int others)
 {
 	sigset_t block;
+	pid_t pid = fork();
+	int i;
+
+	if (pid != 0)
+		return pid;
+	sigemptyset(&block);
+	sigaddset(&block, SIGCHLD);
+	sigaddset(&block, SIGTERM);
+	sigaddset(&block, SIGHUP);
+	sigaddset(&block, SIGINT);
+	sigprocmask(SIG_BLOCK, &block, NULL);
+	close(mgmt);		/* this process is the session only: none of the daemon's sockets */
+	close(att_fd);
+	close(sdp_fd);
+	if (chan_fd >= 0)
+		close(chan_fd);
+	for (i = 0; i < MAX_CONNS; i++) {
+		if (conns[i].fd >= 0)
+			close(conns[i].fd);
+		if (conns[i].sess >= 0 && conns[i].sess != fd)
+			close(conns[i].sess);
+	}
+	session(fd, peer, command, others);
+}
+
+static int open_sessions(void)
+{
+	int n = n_chan, i;
+
+	for (i = 0; i < MAX_CONNS; i++)
+		n += conns[i].sess >= 0;
+	return n;
+}
+
+static void start_session(struct conn *c)
+{
 	int sp[2];
 
 	if (c->sess >= 0 || socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) < 0)
 		return;
-	c->pid = fork();
-	if (c->pid == 0) {
-		int n = 0, i;
-
-		for (i = 0; i < MAX_CONNS; i++)
-			n += conns[i].sess >= 0;
-		sigemptyset(&block);
-		sigaddset(&block, SIGCHLD);
-		sigaddset(&block, SIGTERM);
-		sigaddset(&block, SIGHUP);
-		sigaddset(&block, SIGINT);
-		sigprocmask(SIG_BLOCK, &block, NULL);
-		close(sp[1]);
-		close(mgmt);		/* this process is the session only: none of the daemon's sockets */
-		close(att_fd);
-		close(sdp_fd);
-		for (i = 0; i < MAX_CONNS; i++) {
-			if (conns[i].fd >= 0)
-				close(conns[i].fd);
-			if (conns[i].sess >= 0)
-				close(conns[i].sess);
-		}
-		session(sp[0], c->peer, command, n);
-	}
+	c->pid = run_session(sp[0], c->peer, open_sessions());
 	close(sp[0]);
 	c->sess = sp[1];
 	logmsg("%s: session started (packets of %u)", c->peer, c->mtu - 3);
@@ -707,6 +929,9 @@ static void start_session(struct conn *c)
 static void drop(struct conn *c, const char *why)
 {
 	logmsg("%s: %s", c->peer, why);
+	/* a bonded device's Service Changed subscription outlives the connection (att_disconnected()) */
+	if (c->sc_ccc && c->sc_ccc != c->sc_stored && bonded(c->peer))
+		info_set_num(c->peer, "ServiceChanged", "CCC_LE", c->sc_ccc);
 	if (c->pid > 0)
 		kill(c->pid, SIGTERM);
 	if (c->sess >= 0)
@@ -716,26 +941,49 @@ static void drop(struct conn *c, const char *why)
 	c->pid = 0;
 }
 
+/*
+ * bluetoothd, when it starts, owes every bonded device that subscribed to Service Changed an
+ * indication for the whole table, and sends it when the device next connects
+ * (btd_gatt_database_restore_svc_chng_ccc). That is what makes a client look again after the
+ * daemon changed, and so also after bluetoothd and this took over from each other.
+ */
+static char told[MAX_KEYS][18];
+static int n_told;
+
+static void att_connected(struct conn *c)
+{
+	char v[16];
+	int i;
+
+	if (info_get(c->peer, "ServiceChanged", "CCC_LE", v, sizeof(v)) == 0)
+		c->sc_ccc = c->sc_stored = atoi(v);
+	for (i = 0; i < n_told; i++)
+		if (!strcmp(told[i], c->peer))
+			return;
+	if (c->sc_ccc & 2) {
+		uint8_t ind[7] = { 0x1d, h_sc & 0xff, h_sc >> 8, 0x01, 0x00, 0xff, 0xff };
+
+		if (write(c->fd, ind, 7) < 0) { }
+	}
+	if (n_told < MAX_KEYS)
+		snprintf(told[n_told++], 18, "%s", c->peer);
+}
+
 static void att_pdu(struct conn *c, const uint8_t *p, ssize_t n)
 {
-	uint8_t rsp[ATT_MTU_MAX], t[16], v[32];
+	uint8_t rsp[ATT_MTU_MAX], v[256];
 	uint16_t start = n >= 3 ? p[1] | p[2] << 8 : 0, end = n >= 5 ? p[3] | p[4] << 8 : 0;
-	int h, len = 0, size = 0, tl, vl, at = idx(start);	/* at: for a read or write, the table index */
+	int i, len = 0, size = 0, vl, at = find(start), off;	/* at: for a read or write, the attribute */
+	const struct attr *a;
 
 	switch (p[0]) {
 	case 0x1d:	/* an indication of the client's own (its Service Changed): confirm it */
 		rsp[0] = 0x1e;
 		if (write(c->fd, rsp, 1) < 0) { }
 		return;
-	case 0x02:	/* MTU */
-		if (sc_handle) {
-			/* a client that knew this address under bluetoothd: all of what it remembers is void */
-			uint8_t ind[7] = { 0x1d, sc_handle & 0xff, sc_handle >> 8, 0x01, 0x00, 0xff, 0xff };
-
-			if (write(c->fd, ind, 7) < 0) { }
-		}
+	case 0x02:	/* MTU: bluetoothd's is 517 */
 		c->mtu = start < 23 ? 23 : start > ATT_MTU_MAX ? ATT_MTU_MAX : start;
-		rsp[0] = 0x03; rsp[1] = ATT_MTU_MAX; rsp[2] = 0;
+		rsp[0] = 0x03; rsp[1] = ATT_MTU_MAX & 0xff; rsp[2] = ATT_MTU_MAX >> 8;
 		len = 3;
 		break;
 	case 0x10:	/* Read By Group Type: the primary services */
@@ -745,32 +993,38 @@ static void att_pdu(struct conn *c, const uint8_t *p, ssize_t n)
 		}
 		rsp[0] = 0x11;
 		len = 2;
-		for (h = 1; h <= H_LAST; h++) {
-			if (ext(h) < start || ext(h) > end || attr_type(h, t) != 2 || t[0] != 0x00 || t[1] != 0x28)
+		for (i = 0; i < n_attr; i++) {
+			a = &tab[i];
+			if (a->h < start || a->h > end || a->kind != A_SVC)
 				continue;
-			vl = attr_value(c, h, v);
-			if ((size && size != vl) || len + 4 + vl > c->mtu)
+			if ((size && size != a->ulen) || len + 4 + a->ulen > c->mtu)
 				break;
-			size = vl;
-			rsp[len] = ext(h); rsp[len + 1] = 0;
-			rsp[len + 2] = group_end(h); rsp[len + 3] = 0;
-			memcpy(rsp + len + 4, v, vl);
-			len += 4 + vl;
+			size = a->ulen;
+			rsp[len] = a->h & 0xff; rsp[len + 1] = a->h >> 8;
+			rsp[len + 2] = a->end & 0xff; rsp[len + 3] = a->end >> 8;
+			memcpy(rsp + len + 4, a->uuid, a->ulen);
+			len += 4 + a->ulen;
 		}
 		rsp[1] = 4 + size;
 		break;
 	case 0x08:	/* Read By Type: characteristics, or a value by its type (the name) */
 		rsp[0] = 0x09;
 		len = 2;
-		for (h = 1; h <= H_LAST; h++) {
-			tl = attr_type(h, t);
-			if (ext(h) < start || ext(h) > end || tl != n - 5 || memcmp(t, p + 5, tl))
+		for (i = 0; i < n_attr; i++) {
+			a = &tab[i];
+			if (a->h < start || a->h > end || a->tlen != n - 5 || memcmp(a->type, p + 5, a->tlen))
 				continue;
-			vl = attr_value(c, h, v);
+			vl = attr_value(c, i, v);
+			if (vl < 0 && !size) {		/* the first one can't be read: that is the answer */
+				att_error(c, p[0], a->h, -vl);
+				return;
+			}
+			if (vl > c->mtu - 4)
+				vl = c->mtu - 4;
 			if (vl < 0 || (size && size != vl) || len + 2 + vl > c->mtu)
 				break;
 			size = vl;
-			rsp[len] = ext(h); rsp[len + 1] = 0;
+			rsp[len] = a->h & 0xff; rsp[len + 1] = a->h >> 8;
 			memcpy(rsp + len + 2, v, vl);
 			len += 2 + vl;
 		}
@@ -779,47 +1033,68 @@ static void att_pdu(struct conn *c, const uint8_t *p, ssize_t n)
 	case 0x04:	/* Find Information: handles and their types */
 		rsp[0] = 0x05;
 		len = 2;
-		for (h = 1; h <= H_LAST; h++) {
-			if (ext(h) < start || ext(h) > end)
+		for (i = 0; i < n_attr; i++) {
+			a = &tab[i];
+			if (a->h < start || a->h > end)
 				continue;
-			tl = attr_type(h, t);
-			if ((size && size != tl) || len + 2 + tl > c->mtu)
+			if ((size && size != a->tlen) || len + 2 + a->tlen > c->mtu)
 				break;
-			size = tl;
-			rsp[len] = ext(h); rsp[len + 1] = 0;
-			memcpy(rsp + len + 2, t, tl);
-			len += 2 + tl;
+			size = a->tlen;
+			rsp[len] = a->h & 0xff; rsp[len + 1] = a->h >> 8;
+			memcpy(rsp + len + 2, a->type, a->tlen);
+			len += 2 + a->tlen;
 		}
 		rsp[1] = size == 2 ? 1 : 2;
 		break;
 	case 0x0a:	/* Read */
-		vl = attr_value(c, at, v);
+	case 0x0c:	/* Read Blob: from an offset */
+		off = p[0] == 0x0c && n >= 5 ? end : 0;
+		vl = at < 0 ? -0x01 : attr_value(c, at, v);
+		if (vl >= 0 && off > vl)
+			vl = -0x07;
 		if (vl < 0) {
-			att_error(c, p[0], start, at ? 0x02 : 0x01);
+			att_error(c, p[0], start, -vl);
 			return;
 		}
-		rsp[0] = 0x0b;
-		memcpy(rsp + 1, v, vl);
+		vl = vl - off > c->mtu - 1 ? c->mtu - 1 : vl - off;
+		rsp[0] = p[0] + 1;
+		memcpy(rsp + 1, v + off, vl);
 		len = 1 + vl;
 		size = 1;
 		break;
 	case 0x12:	/* Write Request */
 	case 0x52:	/* Write Command */
-		if ((at == H_TX_CCC || at == H_RX) && !encrypted(c)) {
+		a = at < 0 ? NULL : &tab[at];
+		vl = !a ? 0x01 : 0;
+		if (a && a->kind != A_SC_CCC && a->kind != A_CLI_FEAT && a->kind != A_TX_CCC && a->kind != A_RX)
+			vl = 0x03;
+		/* bleconsole serve's flags: encrypt-notify, encrypt-write */
+		else if (a && (a->kind == A_TX_CCC || a->kind == A_RX) && !encrypted(c))
+			vl = 0x0f;	/* insufficient encryption: the client pairs, or encrypts */
+		else if (a && a->kind != A_RX && n < 4)
+			vl = 0x0d;
+		/* a client never takes back a feature it has claimed (cli_feat_write_cb) */
+		else if (a && a->kind == A_CLI_FEAT && (c->cli_feat & ~p[3] & 0x07))
+			vl = 0x13;
+		if (vl) {
 			if (p[0] == 0x12)
-				att_error(c, p[0], start, 0x0f);	/* insufficient encryption: the client pairs, or encrypts */
+				att_error(c, p[0], start, vl);
 			return;
 		}
-		if (at == H_TX_CCC && n >= 4) {
+		if (a->kind == A_SC_CCC) {
+			c->sc_ccc = p[3];
+		} else if (a->kind == A_CLI_FEAT) {
+			c->cli_feat |= p[3] & 0x07;
+		} else if (a->kind == A_TX_CCC) {
 			c->subscribed = p[3] & 1;
+			if (c->subscribed && !bonded(c->peer)) {
+				logmsg("%s: refused: not paired with this adapter (no stored key)", c->peer);
+				drop(c, "disconnected");
+				return;
+			}
 			if (c->subscribed)
 				start_session(c);
-		} else if (at == H_RX) {
-			if (c->sess >= 0 && n > 3 && write(c->sess, p + 3, n - 3) < 0) { }
-		} else if (at != H_SC_CCC) {
-			if (p[0] == 0x12)
-				att_error(c, p[0], start, at ? 0x03 : 0x01);
-			return;
+		} else if (c->sess >= 0 && n > 3 && write(c->sess, p + 3, n - 3) < 0) {
 		}
 		if (p[0] == 0x52)
 			return;
@@ -842,6 +1117,48 @@ static void att_pdu(struct conn *c, const uint8_t *p, ssize_t n)
 		drop(c, "ATT channel closed");
 }
 
+/* bleconsole serve's L2CAP channel, which its own clients open instead of subscribing. */
+static int chan_listen(void)
+{
+	struct sockaddr_l2 a = { .l2_family = AF_BLUETOOTH, .l2_psm = htole16(psm), .l2_bdaddr = adapter,
+				 .l2_bdaddr_type = BDADDR_LE_PUBLIC };
+	struct bt_security sec = { .level = BT_SECURITY_MEDIUM };
+	int fd = socket(AF_BLUETOOTH, SOCK_STREAM | SOCK_CLOEXEC, BTPROTO_L2CAP);
+
+	if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0 ||
+	    setsockopt(fd, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec)) < 0 || listen(fd, 4) < 0) {
+		logmsg("L2CAP channel on PSM 0x%02x: %s: the GATT service only", psm, strerror(errno));
+		if (fd >= 0)
+			close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+static void chan_accept(void)
+{
+	struct sockaddr_l2 peer;
+	socklen_t len = sizeof(peer);
+	int c = accept4(chan_fd, (struct sockaddr *)&peer, &len, SOCK_CLOEXEC), i;
+	char who[18];
+
+	if (c < 0)
+		return;
+	ba2str(&peer.l2_bdaddr, who);
+	if (!bonded(who)) {
+		logmsg("%s: refused: not paired with this adapter (no stored key)", who);
+	} else if (n_chan == MAX_CHAN) {
+		logmsg("%s: refused: %d sessions open already", who, n_chan);
+	} else {
+		for (i = 0; chans[i]; i++)
+			;
+		chans[i] = run_session(c, who, open_sessions());
+		n_chan += chans[i] > 0;
+		logmsg("%s: connected on the L2CAP channel", who);
+	}
+	close(c);
+}
+
 static int att_listen(void)
 {
 	struct sockaddr_l2 a = { .l2_family = AF_BLUETOOTH, .l2_cid = htole16(4), .l2_bdaddr = adapter,
@@ -860,7 +1177,7 @@ int main(int argc, char **argv)
 	int att, sdp, i;
 
 	if (argc < 4) {
-		fprintf(stderr, "usage: minigatt INDEX ADDRESS NAME [--storage DIR]\n");
+		fprintf(stderr, "usage: minigatt INDEX ADDRESS NAME [--storage DIR] [--psm N]\n");
 		return 2;
 	}
 	hci_index = atoi(argv[1]);
@@ -875,10 +1192,8 @@ int main(int argc, char **argv)
 			storage = argv[i + 1];
 		else if (!strcmp(argv[i], "--decoy-channel"))
 			decoy = atoi(argv[i + 1]);
-		else if (!strcmp(argv[i], "--service-changed"))
-			sc_handle = strtol(argv[i + 1], NULL, 0);
-		else if (!strcmp(argv[i], "--nus-handle"))
-			nus_at = strtol(argv[i + 1], NULL, 0);
+		else if (!strcmp(argv[i], "--psm"))
+			psm = strtoul(argv[i + 1], NULL, 0);
 	command = default_command();
 	signal(SIGCHLD, SIG_DFL);
 	for (i = 0; i < MAX_CONNS; i++)
@@ -886,6 +1201,11 @@ int main(int argc, char **argv)
 
 	load_keys();
 	mgmt_setup();
+	build_table();
+	logmsg("GATT: %s at 0x%04x-0x%04x%s", "Nordic UART Service", tab[n_attr - 1].h > 0 ? h_tx - (psm ? 3 : 1) : 0,
+	       last_end, ll_privacy ? "" : " (no LL Privacy: GAP has 5 handles)");
+	if (psm)
+		chan_fd = chan_listen();
 	att = att_fd = att_listen();
 	sdp = sdp_fd = sdp_listen();
 	if (decoy) {
@@ -910,9 +1230,11 @@ int main(int argc, char **argv)
 	logmsg("minigatt: GATT on the ATT channel, SDP %s", sdp >= 0 ? "with a Serial Port record for channel 22" : "not available");
 
 	for (;;) {
-		struct pollfd fds[3 + 2 * MAX_CONNS] = {
+		struct pollfd fds[4 + 2 * MAX_CONNS] = {
 			{ .fd = mgmt, .events = POLLIN }, { .fd = att, .events = POLLIN }, { .fd = sdp, .events = POLLIN },
+			{ .fd = chan_fd, .events = POLLIN },
 		};
+		pid_t pid;
 		struct pollfd dp = { .fd = decoy_fd, .events = POLLIN };
 
 		if (decoy_fd >= 0 && poll(&dp, 1, 0) > 0) {
@@ -930,13 +1252,19 @@ int main(int argc, char **argv)
 		ssize_t n;
 
 		for (i = 0; i < MAX_CONNS; i++) {
-			fds[3 + 2 * i] = (struct pollfd){ .fd = conns[i].fd, .events = POLLIN };
-			fds[4 + 2 * i] = (struct pollfd){ .fd = conns[i].subscribed ? conns[i].sess : -1, .events = POLLIN };
+			fds[4 + 2 * i] = (struct pollfd){ .fd = conns[i].fd, .events = POLLIN };
+			fds[5 + 2 * i] = (struct pollfd){ .fd = conns[i].subscribed ? conns[i].sess : -1, .events = POLLIN };
 		}
-		if (poll(fds, 3 + 2 * MAX_CONNS, decoy_fd >= 0 ? 100 : -1) < 0)
+		if (poll(fds, 4 + 2 * MAX_CONNS, decoy_fd >= 0 ? 100 : -1) < 0)
 			continue;
-		while (waitpid(-1, NULL, WNOHANG) > 0)
-			;
+		while ((pid = waitpid(-1, NULL, WNOHANG)) > 0)
+			for (i = 0; i < MAX_CHAN; i++)
+				if (chans[i] == pid) {
+					chans[i] = 0;
+					n_chan--;
+				}
+		if (fds[3].revents)
+			chan_accept();
 		if (fds[0].revents && (n = read(mgmt, buf, sizeof(buf))) >= 6)
 			mgmt_event(buf, n);
 		if (fds[1].revents) {
@@ -950,6 +1278,7 @@ int main(int argc, char **argv)
 				conns[i] = (struct conn){ .fd = c, .sess = -1, .mtu = 23 };
 				ba2str(&peer.l2_bdaddr, conns[i].peer);
 				logmsg("%s: ATT channel open", conns[i].peer);
+				att_connected(&conns[i]);
 			} else if (c >= 0) {
 				close(c);
 			}
@@ -967,15 +1296,15 @@ int main(int argc, char **argv)
 		for (i = 0; i < MAX_CONNS; i++) {
 			struct conn *c = &conns[i];
 
-			if (c->fd >= 0 && fds[3 + 2 * i].revents) {
+			if (c->fd >= 0 && fds[4 + 2 * i].revents) {
 				n = read(c->fd, buf, sizeof(buf));
 				if (n <= 0)
 					drop(c, "disconnected");
 				else
 					att_pdu(c, buf, n);
 			}
-			if (c->fd >= 0 && c->sess >= 0 && fds[4 + 2 * i].revents) {
-				buf[0] = 0x1b; buf[1] = ext(H_TX); buf[2] = 0;
+			if (c->fd >= 0 && c->sess >= 0 && fds[5 + 2 * i].revents) {
+				buf[0] = 0x1b; buf[1] = h_tx & 0xff; buf[2] = h_tx >> 8;
 				n = read(c->sess, buf + 3, c->mtu - 3);
 				if (n <= 0)
 					drop(c, "session over");
