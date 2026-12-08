@@ -29,7 +29,7 @@ Read this first. The radio tests were done on 2026-12-08.
 ### What the radio tests found
 
 - **Only the first session of a bonded device worked** (fixed). bluetoothd keeps a bonded device's subscription when it disconnects; when the device comes back and subscribes again, bluetoothd sees no change and doesn't ask the server for a notification socket, so no session started. `bleconsole serve` now registers its service anew after every session, which makes bluetoothd forget the subscriptions. The mock behaves like bluetoothd in this now.
-- **The service's handles moved at each registration** (fixed), and macOS remembers a paired device's handles. After one connection that broke off, a Mac kept writing its subscription to where it used to be (`The handle is invalid`), even after looking the services up again, until the box was forgotten on the Mac and paired anew. The service now asks bluetoothd for the handles it had (its `Handle` property), so they stay the same for as long as bluetoothd runs. After a restart of bluetoothd they can differ; the macOS client then says what to do.
+- **The service's handles moved at each registration** (fixed), and macOS remembers a paired device's handles. After one connection that broke off, a Mac kept writing its subscription to where it used to be (`The handle is invalid`), even after looking the services up again, until the box was forgotten on the Mac and paired anew. The service now asks bluetoothd for the handles it had (its `Handle` property), and keeps the number in `/var/lib/btconsole/ble-handle`, so they also stay the same when the server or bluetoothd restarts. Restarting the server was tested; a restart of bluetoothd and a reboot weren't. If bluetoothd has given those handles to something else they move after all, and the macOS client then says what to do.
 - **A Mac that is paired for btconsole** can't pair for bleconsole with the same adapter. macOS derives a Low Energy key from the classic pairing and uses it; the box has no such key, and macOS gives up with `Peer removed pairing information`. Forget the box in the Mac's Bluetooth settings, then connect during pairing mode.
 - **Pairing again** with a device the box still knows is refused by bluetoothd (`JustWorksRepairing` is `never` by default): the client sees `Encryption is insufficient`. Remove it on the box first (`btconsole devices remove NAME`), then pair during pairing mode.
 - **A phone that isn't paired** and connects outside pairing mode is dropped; Android apps report that as GATT status 19.
@@ -130,7 +130,7 @@ sudo systemctl enable --now bleconsole     # or: the installer with --ble
 
 ### One session, and no other central
 
-bluetoothd's GATT server has one notification stream per characteristic, not per device: every central that subscribed receives what a session prints. `bleconsole serve` therefore:
+Before BlueZ 5.69, bluetoothd's GATT server has one notification stream per characteristic, not per device: every central that subscribed receives what a session prints. From 5.69 on each device gets its own, but a second session still can't be had (see below). `bleconsole serve` therefore:
 
 - runs **one session at a time**;
 - **withdraws the advertisement** while a session is open, so nobody new can connect;
@@ -139,13 +139,15 @@ bluetoothd's GATT server has one notification stream per characteristic, not per
 
 What remains: if something else on the box advertises (another GATT service, an LE audio role), a second central can connect during a session. It is disconnected only when the next session starts, and until then it could subscribe and read along, if it is bonded: the characteristic needs encryption. Don't run other connectable LE services on a box whose console matters. [SECURITY.md](SECURITY.md#bluetooth-low-energy) has the rest.
 
+**Why not several sessions on BlueZ 5.69 and later:** a session can only start when bluetoothd asks for a notification socket, and for a bonded device that has been connected before it doesn't ask (it remembers the subscription). The way around that is to register the service anew after a session, which drops every subscription to it, so it can only be done when nobody else is in a session. Several sessions would need bluetoothd to ask again when a bonded device reconnects.
+
 ### How a session runs
 
 ```
 bluetoothd ── datagram sockets ── bridge ── stream socket ── session (pty, getty)
 ```
 
-`AcquireNotify` on the TX characteristic starts a session: bluetoothd hands over a socket and the MTU. A bridge process (`src/blebridge.c`) turns the session's byte stream into packets of at most MTU − 3 bytes, 8 ms apart (`--gap`), since bluetoothd drops notifications when its queue is full and doesn't say so. The session itself is btconsole's (`src/session.c`): pty, getty, terminal size, idle timeout, ping, enrolment passkey. When it ends, the device is disconnected, the service is registered anew with the handles it had (bluetoothd would otherwise remember the device's subscription and not start its next session) and the advertisement returns.
+`AcquireNotify` on the TX characteristic starts a session: bluetoothd hands over a socket and the MTU. A bridge process (`src/blebridge.c`) turns the session's byte stream into packets of at most MTU − 3 bytes, 8 ms apart (`--gap`), since bluetoothd drops notifications when its queue is full and doesn't say so. The session itself is btconsole's (`src/session.c`): pty, getty, terminal size, idle timeout, ping, enrolment passkey. When it ends, the device is disconnected, the service is registered anew with the handles it had, which it keeps in `/var/lib/btconsole/ble-handle` (bluetoothd would otherwise remember the device's subscription and not start its next session) and the advertisement returns.
 
 Throughput is a few kB/s at best: enough for a console, slow for `dmesg`.
 

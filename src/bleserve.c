@@ -29,6 +29,7 @@
 #include <sys/ioctl.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -72,6 +73,41 @@ struct serve {
 };
 
 static struct serve *serving;	/* for on_registered, which only gets an adapter's state */
+
+/*
+ * The service's handle outlives this process: bluetoothd gives a service that registers again a
+ * place after the last one it gave out, so a restarted server would move, and a paired Mac
+ * would write to where it was.
+ */
+#ifndef STATE_DIR
+#define STATE_DIR	"/var/lib/btconsole"
+#endif
+#define HANDLE_FILE	STATE_DIR "/ble-handle"
+
+static uint16_t load_handle(void)
+{
+	FILE *f = fopen(HANDLE_FILE, "r");
+	unsigned h = 0;
+
+	if (!f)
+		return 0;
+	if (fscanf(f, "%u", &h) != 1 || h > 0xffff)
+		h = 0;
+	fclose(f);
+	return h;
+}
+
+static void save_handle(uint16_t h)
+{
+	FILE *f;
+
+	mkdir(STATE_DIR, 0700);
+	f = fopen(HANDLE_FILE, "w");
+	if (!f)
+		return;
+	fprintf(f, "%u\n", h);
+	fclose(f);
+}
 
 /* ---- bluetoothd ---- */
 
@@ -708,6 +744,8 @@ static int set_handle(sd_bus *bus, const char *path, const char *iface, const ch
 	r = sd_bus_message_read(value, "q", &h);
 	if (r < 0)
 		return r;
+	if (h != s->handle)
+		save_handle(h);
 	s->handle = h;
 	return 0;
 }
@@ -851,6 +889,7 @@ int ble_serve(int argc, char **argv)
 	struct serve s = { .storage = "/var/lib/bluetooth", .gap_ms = DEFAULT_GAP_MS, .in_fd = -1 };
 
 	serving = &s;
+	s.handle = load_handle();
 	sigset_t sigs;
 	int opt, sfd, r, stop = 0;
 
