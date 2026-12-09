@@ -18,6 +18,7 @@ struct access_rule {
 	int deny;		/* users "-" */
 	int prompt;		/* users other than "*": btconsole asks the name, login(1) the password */
 	int sc, mitm;		/* the link must be Secure Connections / authenticated pairing */
+	int nopasswd;		/* the one user, logged in without a password (login -f) */
 	char users[256];	/* the users field as written ("*", "remco,ops", "*,!root", "-") */
 	char forced[64];	/* one plain name: that user, no name prompt */
 	char command[512];	/* command=: the session command for this device; "" if none */

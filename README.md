@@ -247,6 +247,7 @@ Without one, every paired device gets the same `login:` prompt. The access list,
 ```
 $ sudo btconsole devices allow "Kim's MacBook" --users kim,ops    # only these; root isn't one
 $ sudo btconsole devices allow 11:22:33:44:55:66 --users remco --sc  # remco, no name prompt; Secure Connections only
+$ sudo btconsole devices allow my-phone --users remco --nopasswd --sc  # remco, no password either
 $ sudo btconsole devices allow lab-tablet --command "/usr/bin/picocom -b 115200 /dev/ttyUSB0"
 $ sudo btconsole devices deny old-laptop
 $ sudo btconsole devices allow "*" --users "*,!root"   # every other device: anyone but root
@@ -273,6 +274,7 @@ AB:CD:EF:01:23:45   kim,ops
 - **options:**
   - `sc`: only over a link paired with Secure Connections;
   - `mitm`: only over a link whose pairing was authenticated (a passkey or a comparison, not Just Works);
+  - `nopasswd`: no password: the device is logged in as its one user straight away (`login -f`, as a getty's autologin). Only with a single user name. The device is then the only key, so keep it to devices you'd trust with that account unlocked, and consider `sc` with it;
   - `command=`: this device's sessions run that command instead, the rest of the line, split at spaces. Its users field is `*`: the command decides who gets in.
 - **No file:** every paired device gets in, as before.
 - **A file, but no line for the device** (and no `*` line): refused. So pairing mode on its own no longer gives a new device a console; an administrator has to allow it.

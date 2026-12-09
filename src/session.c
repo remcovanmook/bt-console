@@ -112,8 +112,14 @@ static void login_as(const struct access_rule *r, const char *peer, const char *
 				_exit(0);
 		}
 	}
-	dprintf(logfd, "%s: login as %s\n", peer, name);
-	execl(login, "login", "-p", name, (char *)NULL);
+	if (r->nopasswd) {
+		/* the access list vouches for this device: no password (login -f, as a getty's autologin) */
+		dprintf(logfd, "%s: logged in as %s without a password (access list line %d)\n", peer, name, r->line);
+		execl(login, "login", "-p", "-f", name, (char *)NULL);
+	} else {
+		dprintf(logfd, "%s: login as %s\n", peer, name);
+		execl(login, "login", "-p", name, (char *)NULL);
+	}
 	dprintf(logfd, "exec %s: %s\n", login, strerror(errno));
 	_exit(127);
 }

@@ -711,6 +711,8 @@ static void test_access(void)
 			"ab:cd:ef:01:23:45\n", "ab:cd:ef:01:23   *\n", "ab:cd:ef:01:23:45  !root\n",
 			"ab:cd:ef:01:23:45  remco,\n", "ab:cd:ef:01:23:45  -root\n", "ab:cd:ef:01:23:45  remco  command=x\n",
 			"ab:cd:ef:01:23:45  *  command=\n", "ab:cd:ef:01:23:45  a;b\n",
+			"ab:cd:ef:01:23:45  *  nopasswd\n", "ab:cd:ef:01:23:45  remco,ops  nopasswd\n",
+			"ab:cd:ef:01:23:45  *,!root  nopasswd\n", "ab:cd:ef:01:23:45  -  nopasswd\n",
 		};
 		size_t i;
 		int all = 1;
@@ -740,6 +742,11 @@ static void test_access(void)
 	      access_lookup(file, "AB:CD:EF:01:23:45", &r) == 0 && r.deny);
 	CHECK("access: unlist", access_unset(file, "AB:CD:EF:01:23:45") == 1 && access_unset(file, "AB:CD:EF:01:23:45") == 0 &&
 	      access_lookup(file, "AB:CD:EF:01:23:45", &r) == 1 && access_user_ok(&r, "remco") && !access_user_ok(&r, "root"));
+	CHECK("access: nopasswd with one user", access_set(file, "AB:CD:EF:01:23:45", "remco", "sc nopasswd") == 0 &&
+	      access_lookup(file, "AB:CD:EF:01:23:45", &r) == 1 && r.nopasswd && r.sc && !strcmp(r.forced, "remco") &&
+	      !strcmp(access_describe(file, "AB:CD:EF:01:23:45", buf, sizeof(buf)), "remco sc nopasswd"));
+	CHECK("access: and not without one", access_set(file, "AB:CD:EF:01:23:45", "remco,ops", "nopasswd") < 0 &&
+	      access_lookup(file, "AB:CD:EF:01:23:45", &r) == 1 && r.nopasswd);
 	CHECK("access: a bad line isn't written", access_set(file, "AB:CD:EF:01:23:45", "a;b", NULL) < 0 &&
 	      access_lookup(file, "AB:CD:EF:01:23:45", &r) == 1);
 	unlink(file);

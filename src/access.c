@@ -22,6 +22,8 @@
  * options:
  *   sc           only over a link paired with Secure Connections
  *   mitm         only over a link whose pairing was authenticated (not Just Works)
+ *   nopasswd     no password: the device is logged in as its one user (login -f); needs a
+ *                single user name
  *   command=...  this device's session runs this instead (the rest of the line; {pty} for the
  *                pty's name); its users field must be *
  *
@@ -158,10 +160,16 @@ static int parse_line(char *line, char *dev, size_t devlen, struct access_rule *
 			r->sc = 1;
 		else if (!strcmp(tok[2], "mitm"))
 			r->mitm = 1;
+		else if (!strcmp(tok[2], "nopasswd"))
+			r->nopasswd = 1;
 		else {
 			snprintf(r->why, sizeof(r->why), "unknown option \"%.40s\"", tok[2]);
 			return -1;
 		}
+	}
+	if (r->nopasswd && !r->forced[0]) {
+		snprintf(r->why, sizeof(r->why), "nopasswd goes with a single user name");
+		return -1;
 	}
 	if (r->command[0] && (r->prompt || r->deny)) {
 		snprintf(r->why, sizeof(r->why), "command= goes with users *: the command decides who logs in");
@@ -273,7 +281,8 @@ const char *access_describe(const char *file, const char *peer, char *buf, size_
 	else if (r.command[0])
 		snprintf(buf, len, "command%s%s", r.sc ? " sc" : "", r.mitm ? " mitm" : "");
 	else
-		snprintf(buf, len, "%s%s%s", r.users, r.sc ? " sc" : "", r.mitm ? " mitm" : "");
+		snprintf(buf, len, "%s%s%s%s", r.users, r.sc ? " sc" : "", r.mitm ? " mitm" : "",
+			 r.nopasswd ? " nopasswd" : "");
 	return buf;
 }
 
