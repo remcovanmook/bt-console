@@ -27,6 +27,13 @@ struct console_io console_stream(int *fd);
  * sent anything and NO_OUTPUT_HINT (printed then) isn't NULL, else 0.
  */
 int console_loop(const struct console_io *io, const char *no_output_hint);
+
+/*
+ * What the client saw of the link itself (link_local), for console_loop: it warns at once if that
+ * says unencrypted, and again when the server's report (link.h) says it's weak.
+ */
+struct link_info;
+extern struct link_info console_link;
 void restore_tty(void);
 
 /* "btconsole-pong k=v ..." -> a readable description. */

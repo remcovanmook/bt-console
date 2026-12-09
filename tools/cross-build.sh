@@ -161,9 +161,9 @@ for name in win-x86_64 win-aarch64; do
 	ble=dist/bleconsole-windows-${name#win-}.exe
 	# shellcheck disable=SC2086
 	if $ZIG cc -target "$target" -Os -s -Wall -Wextra ${WERROR:+-Werror} -DVERSION="\"$VERSION\"" \
-		-o "$out" windows/btconsole.c windows/wincon.c src/term.c -lws2_32 &&
+		-o "$out" windows/btconsole.c windows/wincon.c src/term.c src/linkreport.c -lws2_32 &&
 	   $ZIG cc -target "$target" -Os -s -Wall -Wextra ${WERROR:+-Werror} -DVERSION="\"$VERSION\"" \
-		-o "$ble" windows/bleconsole.c windows/wincon.c src/term.c src/telnet.c \
+		-o "$ble" windows/bleconsole.c windows/wincon.c src/term.c src/linkreport.c src/telnet.c \
 		-lsetupapi -lbluetoothapis -lcfgmgr32; then
 		rm -f "${out%.exe}.pdb" "${ble%.exe}.pdb"
 		printf '%-11s %6s + %6s bytes  %s\n' "$name" "$(wc -c < "$out")" "$(wc -c < "$ble")" "$target"

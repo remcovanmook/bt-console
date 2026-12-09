@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../src/link.h"
 #include "wincon.h"
 
 #ifndef VERSION
@@ -417,9 +418,12 @@ static int ping_once(const char *who, const char *address, int channel, long *co
 		if ((pong = strstr(line, "btconsole-pong")) && strchr(pong, '\n')) {
 			ULONGLONG t2 = GetTickCount64();
 
+			struct link_info none = LINK_UNKNOWN;
+
 			closesocket(s);
 			describe_pong(pong, desc, sizeof(desc));
 			printf("  pong in %llu ms: %s\n", t2 - t1, desc);
+			link_ping_line(pong, &none);
 			*connect_ms = (long)(t1 - t0);
 			return 1;
 		}

@@ -78,6 +78,127 @@ final class CSIScanner {
     }
 }
 
+let progName = "btconsole"
+
+// ---- how the link is protected: as src/link.c (keep the two in step) ----
+// The server reports it, first thing in a session and in the pong: ESC ] btconsole;link k=v ... BEL. This client
+// takes it out of the output, and warns, loudly, when the link isn't encrypted or only weakly.
+struct LinkInfo { var le = -1, encrypted = -1, sc = -1, mitm = -1, keysize = 0 }
+enum LinkVerdict: Int { case good = 0, weak, none, unsure }
+
+func parseLink(_ s: String) -> LinkInfo {
+    var kv: [String: String] = [:]
+    for f in s.split(separator: " ") { let p = f.split(separator: "=", maxSplits: 1); if p.count == 2 { kv[String(p[0])] = String(p[1]) } }
+    var li = LinkInfo()
+    if let v = kv["link"] { li.le = v == "le" ? 1 : v == "classic" ? 0 : -1 }
+    if let v = kv["encryption"] { li.encrypted = v == "none" ? 0 : v == "?" ? -1 : 1; li.sc = v == "sc" ? 1 : v == "legacy" ? 0 : -1 }
+    if let v = kv["keysize"] { li.keysize = Int(v) ?? 0 }
+    if let v = kv["mitm"] { li.mitm = v == "yes" ? 1 : v == "no" ? 0 : -1 }
+    return li
+}
+
+func linkVerdict(_ li: LinkInfo) -> (LinkVerdict, String, String) {
+    let key = li.keysize > 0 ? ", \(li.keysize)-byte key" : ""
+    if li.encrypted == 0 {
+        return (.none, "NOT encrypted", "This connection is not encrypted: anyone within radio range can read it, passwords included.")
+    }
+    if li.encrypted < 0 {
+        return (.unsure, "encryption not known", "This client can't tell whether the connection is encrypted, and the far end "
+                + "doesn't say (a btconsole or bleconsole server does). Assume it isn't: don't type a password you use anywhere else.")
+    }
+    if li.sc == 0 {
+        return (.weak, "encrypted, but paired the legacy way\(key)", li.le == 1
+            ? "The devices paired with LE legacy pairing: anyone who recorded that pairing over the air can decrypt this "
+              + "connection, passwords included. Remove the pairing on both sides and pair again; it takes Secure Connections on both."
+            : "The devices paired without Secure Connections (P-192 keys, E0 encryption), which is weak. Remove the pairing "
+              + "on both sides and pair again; it takes Secure Connections on both.")
+    }
+    if li.keysize > 0 && li.keysize < 16 {
+        return (.weak, "encrypted, but with a short key\(key)", "The encryption key is only \(li.keysize) bytes, where 16 is normal: "
+                + "short keys can be broken (the KNOB attack). One of the two devices asked for it, or someone in between did.")
+    }
+    if li.sc == 1 { return (.good, "encrypted: Secure Connections\(key), \(li.mitm == 1 ? "authenticated" : "Just Works") pairing", "") }
+    return (.good, "encrypted\(key) (how it paired: not known)", "")
+}
+
+// The warning on stderr, hard to miss: a box, in red where stderr is a terminal.
+func linkWarn(_ v: LinkVerdict, _ why: String) {
+    guard v != .good else { return }
+    let title = v == .none ? "WARNING: THIS CONNECTION IS NOT ENCRYPTED"
+        : v == .weak ? "WARNING: THIS CONNECTION IS ONLY WEAKLY ENCRYPTED" : "WARNING: THIS CONNECTION MAY NOT BE ENCRYPTED"
+    let w = 72, on = isatty(STDERR_FILENO) != 0 ? "\u{1b}[1;97;41m" : "", off = on.isEmpty ? "" : "\u{1b}[0m"
+    let bar = on + String(repeating: "!", count: w + 6) + off + "\r\n"
+    func row(_ s: String) -> String { on + "!!  " + s.padding(toLength: w - 2, withPad: " ", startingAt: 0) + "  !!" + off + "\r\n" }
+    var lines: [String] = [], cur = ""
+    for word in why.split(separator: " ") {
+        if !cur.isEmpty && cur.count + 1 + word.count > w - 2 { lines.append(cur); cur = "" }
+        cur += (cur.isEmpty ? "" : " ") + word
+    }
+    if !cur.isEmpty { lines.append(cur) }
+    FileHandle.standardError.write(("\r\n" + bar + row(title) + row("") + lines.map(row).joined() + bar + "\r\n").data(using: .utf8)!)
+}
+
+// The report in the output: kept back while it may be one, taken out when it is.
+final class LinkScanner {
+    static let prefix = Array("\u{1b}]btconsole;link ".utf8)
+    var held: [UInt8] = [], report: [UInt8] = [], inReport = false
+    var holding: Bool { !held.isEmpty && !inReport }
+
+    func feed(_ input: [UInt8]) -> (out: [UInt8], report: String?) {
+        var out: [UInt8] = [], found: String?
+        for c in input {
+            if inReport {
+                if c == 7 { found = String(decoding: report, as: UTF8.self); report = []; inReport = false }
+                else if report.count < 159 { report.append(c) }
+                continue
+            }
+            if c == LinkScanner.prefix[held.count] {
+                held.append(c)
+                if held.count == LinkScanner.prefix.count { inReport = true; held = [] }
+                continue
+            }
+            if !held.isEmpty {   // not ours after all
+                out += held; held = []
+                if c == LinkScanner.prefix[0] { held.append(c); continue }
+            }
+            out.append(c)
+        }
+        return (out, found)
+    }
+
+    func flush() -> [UInt8] { defer { held = [] }; return inReport ? [] : held }
+}
+
+// Say how the link is protected once the report comes, or the first output without one. LOCAL is what this
+// client saw itself, used when there's no report. At most one warning of a kind.
+final class LinkWatch {
+    var local = LinkInfo(), shown = -1, done = false
+    func news(_ report: String?) {
+        let (v, what, why) = linkVerdict(report.map(parseLink) ?? local)
+        if v == .good {
+            if report != nil { FileHandle.standardError.write("[\(progName)] link \(what)\r\n".data(using: .utf8)!) }
+        } else if v.rawValue != shown {
+            linkWarn(v, why)
+        }
+        shown = v.rawValue
+        done = true
+    }
+    // a chunk of output: the report taken out, the rest returned
+    func feed(_ scanner: LinkScanner, _ bytes: [UInt8]) -> [UInt8] {
+        let (out, report) = scanner.feed(bytes)
+        if let r = report { news(r) } else if !done && !scanner.holding && !scanner.inReport { news(nil) }
+        return out
+    }
+}
+
+// ping: a line on how the link is protected, and a warning if it's weak
+func linkPingLines(_ pong: String, _ local: LinkInfo) -> String {
+    let report = pong.contains("encryption=") ? parseLink(pong) : nil
+    if report == nil && local.encrypted != 0 { return "" }
+    let (v, what, why) = linkVerdict(report ?? local)
+    return "\n  link: \(what)" + (v == .good ? "" : "\n  WARNING: \(why)")
+}
+
 // Our terminal's size as a CSI 8 (reply to CSI 18 t) or CSI 48 (mode 2048) report.
 func sizeReport(_ kind: Int) -> [UInt8]? {
     var ws = winsize()
@@ -94,6 +215,7 @@ final class Console: NSObject, IOBluetoothRFCOMMChannelDelegate {
     var gotData = false
     var mode2048 = false
     var flushGeneration = 0
+    let linkScanner = LinkScanner(), link = LinkWatch()
     lazy var scanner = CSIScanner { [unowned self] c in
         if c.priv == 0 && !c.inter && c.final == UInt8(ascii: "t") && c.params == [18] {
             if let r = sizeReport(8) { DispatchQueue.main.async { self.send(r) } }
@@ -125,13 +247,15 @@ final class Console: NSObject, IOBluetoothRFCOMMChannelDelegate {
         let d = Data(bytes: dataPointer, count: dataLength)
         gotData = true
         if probe || ping { received.append(d); onData?(); return }
-        let out = scanner.feed([UInt8](d))
+        let out = scanner.feed(link.feed(linkScanner, [UInt8](d)))
         if !out.isEmpty { FileHandle.standardOutput.write(Data(out)) }
-        if !scanner.buf.isEmpty {   // unfinished: if nothing follows soon, it wasn't one of ours (e.g. a lone ESC)
+        if !scanner.buf.isEmpty || linkScanner.holding {   // unfinished: if nothing follows soon, it wasn't one of ours (e.g. a lone ESC)
             flushGeneration += 1
             let gen = flushGeneration
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
-                if gen == self.flushGeneration { let b = self.scanner.flush(); if !b.isEmpty { FileHandle.standardOutput.write(Data(b)) } }
+                guard gen == self.flushGeneration else { return }
+                let b = self.scanner.feed(self.linkScanner.flush()) + self.scanner.flush()
+                if !b.isEmpty { FileHandle.standardOutput.write(Data(b)) }
             }
         }
     }
@@ -216,7 +340,20 @@ func linuxAddress(_ s: String) -> String { s.replacingOccurrences(of: "-", with:
 // CFBundleShortVersionString of the Info.plist linked into the binary; the Makefile fills it in.
 let btconsoleVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "unknown"
 
+let usage = """
+    btconsole \(btconsoleVersion) (macOS client): a login console over Bluetooth RFCOMM
+
+    usage: btconsole NAME|ADDRESS [channel]           connect ("~." at the start of a line quits)
+           btconsole ping [-c N] NAME|ADDRESS [channel]  is the console there? (-c, --count: N rounds)
+           btconsole --probe NAME|ADDRESS [channel]   send one CR, print what comes back for 8 s
+           btconsole -l, --list                       ~/.btconsole/hosts and the Mac's paired devices
+           btconsole -V, --version
+    NAME is a name from ~/.btconsole/hosts ("name address [channel]" lines) or of a device paired with
+    this Mac; one found that way is added to the hosts file. The default channel is 22.
+    """
 var args = Array(CommandLine.arguments.dropFirst())
+if args.isEmpty { fail(usage) }
+if args.first == "-h" || args.first == "--help" { print(usage); exit(0) }
 if args.first == "--version" || args.first == "-V" {
     print("btconsole \(btconsoleVersion) (macOS client)")
     exit(0)
@@ -243,11 +380,9 @@ let pingMode = args.first == "ping"
 var pingCount = 1
 if pingMode {
     args.removeFirst()
-    if args.first == "-c", args.count > 1, let n = Int(args[1]), n > 0 { pingCount = n; args.removeFirst(2) }
+    if args.first == "-c" || args.first == "--count", args.count > 1, let n = Int(args[1]), n > 0 { pingCount = n; args.removeFirst(2) }
 }
-guard let who = args.first, !who.hasPrefix("-") else {
-    fail("usage: btconsole [--probe] NAME|ADDRESS [channel]\n       btconsole ping [-c N] NAME|ADDRESS [channel]\n       btconsole --list")
-}
+guard let who = args.first, !who.hasPrefix("-"), args.count <= 2 else { fail(usage) }
 let channelArg = args.count > 1 ? Int(args[1]) : nil
 var channel = channelArg ?? 22
 var address = who
@@ -475,7 +610,10 @@ if pingMode {
             let line = String(decoding: got[start..<nl], as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             let connect = Int(t2.timeIntervalSince(t1) * 1000)
             connects.append(connect)
-            finish(true, "  pong in \(ms(t2)) ms: \(describe(line))")
+            var local = LinkInfo()
+            local.le = 0
+            local.encrypted = device.getEncryptionMode() == 0 ? 0 : 1   // kEncryptionDisabled
+            finish(true, "  pong in \(ms(t2)) ms: \(describe(line))" + linkPingLines(line, local))
         }
         console.onClosed = {
             console.onData?()   // the pong may have come in with the close
@@ -503,6 +641,9 @@ func start(_ opened: IOBluetoothRFCOMMChannel) {
         return
     }
     FileHandle.standardError.write("[btconsole] connected to \(address) channel \(channelID); ~. to quit\r\n".data(using: .utf8)!)
+    console.link.local.le = 0
+    console.link.local.encrypted = device.getEncryptionMode() == 0 ? 0 : 1   // kEncryptionDisabled; a report wins
+    dbg("encryption mode \(device.getEncryptionMode())")
     if isatty(STDIN_FILENO) != 0 {
         tcgetattr(STDIN_FILENO, &savedTermios); termiosSaved = true
         var raw = savedTermios

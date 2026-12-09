@@ -34,6 +34,7 @@
 #include <string.h>
 
 #include "../src/ble-profiles.h"
+#include "../src/link.h"
 #include "../src/telnet.h"
 #include "wincon.h"
 
@@ -765,8 +766,11 @@ static int ping(const char *who, const struct want *want)
 		len += n;
 		line[len] = 0;
 		if ((pong = strstr(line, "btconsole-pong")) && strchr(pong, '\n')) {
+			struct link_info none = LINK_UNKNOWN;
+
 			describe_pong(pong, desc, sizeof(desc));
 			printf("  pong in %llu ms: %s\n", GetTickCount64() - t1, desc);
+			link_ping_line(pong, &none);
 			return 0;
 		}
 	}

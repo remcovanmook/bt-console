@@ -4,7 +4,7 @@
 //
 //   bleconsole [options] NAME|ID          interactive; "~." at the start of a line quits
 //   bleconsole scan [-a] [-t SECONDS]     BLE serial adapters in range (-a: every device)
-//   bleconsole ping NAME|ID               is a bleconsole server there? (no login; see src/session.c)
+//   bleconsole ping [-c N] NAME|ID        is a bleconsole server there? (no login; see src/session.c)
 //   bleconsole --list | --profiles | --version
 //
 // macOS doesn't show a BLE device's address: CoreBluetooth gives each a UUID of its own, valid on this Mac
@@ -224,15 +224,137 @@ var termiosSaved = false
 func restoreTerminal() { if termiosSaved { tcsetattr(STDIN_FILENO, TCSANOW, &savedTermios); termiosSaved = false } }
 var winchSource: DispatchSourceSignal?
 
+let progName = "bleconsole"
+
+// ---- how the link is protected: as src/link.c (keep the two in step) ----
+// The server reports it, first thing in a session and in the pong: ESC ] btconsole;link k=v ... BEL. This client
+// takes it out of the output, and warns, loudly, when the link isn't encrypted or only weakly.
+struct LinkInfo { var le = -1, encrypted = -1, sc = -1, mitm = -1, keysize = 0 }
+enum LinkVerdict: Int { case good = 0, weak, none, unsure }
+
+func parseLink(_ s: String) -> LinkInfo {
+    var kv: [String: String] = [:]
+    for f in s.split(separator: " ") { let p = f.split(separator: "=", maxSplits: 1); if p.count == 2 { kv[String(p[0])] = String(p[1]) } }
+    var li = LinkInfo()
+    if let v = kv["link"] { li.le = v == "le" ? 1 : v == "classic" ? 0 : -1 }
+    if let v = kv["encryption"] { li.encrypted = v == "none" ? 0 : v == "?" ? -1 : 1; li.sc = v == "sc" ? 1 : v == "legacy" ? 0 : -1 }
+    if let v = kv["keysize"] { li.keysize = Int(v) ?? 0 }
+    if let v = kv["mitm"] { li.mitm = v == "yes" ? 1 : v == "no" ? 0 : -1 }
+    return li
+}
+
+func linkVerdict(_ li: LinkInfo) -> (LinkVerdict, String, String) {
+    let key = li.keysize > 0 ? ", \(li.keysize)-byte key" : ""
+    if li.encrypted == 0 {
+        return (.none, "NOT encrypted", "This connection is not encrypted: anyone within radio range can read it, passwords included.")
+    }
+    if li.encrypted < 0 {
+        return (.unsure, "encryption not known", "This client can't tell whether the connection is encrypted, and the far end "
+                + "doesn't say (a btconsole or bleconsole server does). Assume it isn't: don't type a password you use anywhere else.")
+    }
+    if li.sc == 0 {
+        return (.weak, "encrypted, but paired the legacy way\(key)", li.le == 1
+            ? "The devices paired with LE legacy pairing: anyone who recorded that pairing over the air can decrypt this "
+              + "connection, passwords included. Remove the pairing on both sides and pair again; it takes Secure Connections on both."
+            : "The devices paired without Secure Connections (P-192 keys, E0 encryption), which is weak. Remove the pairing "
+              + "on both sides and pair again; it takes Secure Connections on both.")
+    }
+    if li.keysize > 0 && li.keysize < 16 {
+        return (.weak, "encrypted, but with a short key\(key)", "The encryption key is only \(li.keysize) bytes, where 16 is normal: "
+                + "short keys can be broken (the KNOB attack). One of the two devices asked for it, or someone in between did.")
+    }
+    if li.sc == 1 { return (.good, "encrypted: Secure Connections\(key), \(li.mitm == 1 ? "authenticated" : "Just Works") pairing", "") }
+    return (.good, "encrypted\(key) (how it paired: not known)", "")
+}
+
+// The warning on stderr, hard to miss: a box, in red where stderr is a terminal.
+func linkWarn(_ v: LinkVerdict, _ why: String) {
+    guard v != .good else { return }
+    let title = v == .none ? "WARNING: THIS CONNECTION IS NOT ENCRYPTED"
+        : v == .weak ? "WARNING: THIS CONNECTION IS ONLY WEAKLY ENCRYPTED" : "WARNING: THIS CONNECTION MAY NOT BE ENCRYPTED"
+    let w = 72, on = isatty(STDERR_FILENO) != 0 ? "\u{1b}[1;97;41m" : "", off = on.isEmpty ? "" : "\u{1b}[0m"
+    let bar = on + String(repeating: "!", count: w + 6) + off + "\r\n"
+    func row(_ s: String) -> String { on + "!!  " + s.padding(toLength: w - 2, withPad: " ", startingAt: 0) + "  !!" + off + "\r\n" }
+    var lines: [String] = [], cur = ""
+    for word in why.split(separator: " ") {
+        if !cur.isEmpty && cur.count + 1 + word.count > w - 2 { lines.append(cur); cur = "" }
+        cur += (cur.isEmpty ? "" : " ") + word
+    }
+    if !cur.isEmpty { lines.append(cur) }
+    FileHandle.standardError.write(("\r\n" + bar + row(title) + row("") + lines.map(row).joined() + bar + "\r\n").data(using: .utf8)!)
+}
+
+// The report in the output: kept back while it may be one, taken out when it is.
+final class LinkScanner {
+    static let prefix = Array("\u{1b}]btconsole;link ".utf8)
+    var held: [UInt8] = [], report: [UInt8] = [], inReport = false
+    var holding: Bool { !held.isEmpty && !inReport }
+
+    func feed(_ input: [UInt8]) -> (out: [UInt8], report: String?) {
+        var out: [UInt8] = [], found: String?
+        for c in input {
+            if inReport {
+                if c == 7 { found = String(decoding: report, as: UTF8.self); report = []; inReport = false }
+                else if report.count < 159 { report.append(c) }
+                continue
+            }
+            if c == LinkScanner.prefix[held.count] {
+                held.append(c)
+                if held.count == LinkScanner.prefix.count { inReport = true; held = [] }
+                continue
+            }
+            if !held.isEmpty {   // not ours after all
+                out += held; held = []
+                if c == LinkScanner.prefix[0] { held.append(c); continue }
+            }
+            out.append(c)
+        }
+        return (out, found)
+    }
+
+    func flush() -> [UInt8] { defer { held = [] }; return inReport ? [] : held }
+}
+
+// Say how the link is protected once the report comes, or the first output without one. LOCAL is what this
+// client saw itself, used when there's no report. At most one warning of a kind.
+final class LinkWatch {
+    var local = LinkInfo(), shown = -1, done = false
+    func news(_ report: String?) {
+        let (v, what, why) = linkVerdict(report.map(parseLink) ?? local)
+        if v == .good {
+            if report != nil { FileHandle.standardError.write("[\(progName)] link \(what)\r\n".data(using: .utf8)!) }
+        } else if v.rawValue != shown {
+            linkWarn(v, why)
+        }
+        shown = v.rawValue
+        done = true
+    }
+    // a chunk of output: the report taken out, the rest returned
+    func feed(_ scanner: LinkScanner, _ bytes: [UInt8]) -> [UInt8] {
+        let (out, report) = scanner.feed(bytes)
+        if let r = report { news(r) } else if !done && !scanner.holding && !scanner.inReport { news(nil) }
+        return out
+    }
+}
+
+// ping: a line on how the link is protected, and a warning if it's weak
+func linkPingLines(_ pong: String, _ local: LinkInfo) -> String {
+    let report = pong.contains("encryption=") ? parseLink(pong) : nil
+    if report == nil && local.encrypted != 0 { return "" }
+    let (v, what, why) = linkVerdict(report ?? local)
+    return "\n  link: \(what)" + (v == .good ? "" : "\n  WARNING: \(why)")
+}
+
 // ---- options ----
 
 let bleVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "unknown"
 let usage = """
     usage: bleconsole [options] NAME|ID       connect ("~." at the start of a line quits)
            bleconsole scan [-a] [-t SECONDS]  BLE serial adapters in range (-a: every device)
-           bleconsole ping NAME|ID            is a bleconsole server there?
-           bleconsole --list                  the hosts file
+           bleconsole ping [-c N] NAME|ID     is a bleconsole server there? (-c, --count: N rounds)
+           bleconsole -l, --list              the hosts file
            bleconsole --profiles              the adapters it knows
+           bleconsole -V, --version
     NAME is a name from ~/.bleconsole/hosts ("name ID [profile]" lines) or the name a device advertises;
     one found in a scan is added to the hosts file. ID is the UUID macOS gives the device (bleconsole scan).
     options:
@@ -248,7 +370,7 @@ let usage = """
 enum Mode { case connect, scan, ping }
 var mode = Mode.connect
 var wantProfile: String?, wantService: CBUUID?, wantWrite: CBUUID?, wantNotify: CBUUID?
-var baud = 0, raw = false, sendCR = true, scanAll = false, scanSeconds = 8.0
+var baud = 0, raw = false, sendCR = true, scanAll = false, scanSeconds = 8.0, pingCount = 1
 var useChannel = true   // a bleconsole server that names an L2CAP channel: use that, not its service
 var who: String?
 
@@ -298,8 +420,11 @@ while i < args.count {
     case "--raw": raw = true
     case "--no-cr": sendCR = false
     case "--no-channel": useChannel = false
-    case "-a" where mode == .scan: scanAll = true
-    case "-t" where mode == .scan: scanSeconds = Double(value()) ?? 8
+    case "-a" where mode == .scan, "--all" where mode == .scan: scanAll = true
+    case "-t" where mode == .scan, "--time" where mode == .scan: scanSeconds = Double(value()) ?? 8
+    case "-c" where mode == .ping, "--count" where mode == .ping:
+        guard let n = Int(value()), n > 0 else { fail("bleconsole: --count takes a number, 1 or more") }
+        pingCount = n
     default:
         if a.hasPrefix("-") || who != nil { fail(usage) }
         who = a
@@ -338,8 +463,11 @@ final class Console: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, S
     var telnet: Telnet?
     var outQueue: [UInt8] = [], writing = false, ready = false
     var gotData = false, mode2048 = false, flushGeneration = 0
+    let linkScanner = LinkScanner(), link = LinkWatch()   // CoreBluetooth says nothing of encryption: the report does
     var received: [UInt8] = []             // ping: what came back
     var connectStart = Date(), connectedAt = Date()
+    var pingRound = 0, pongs = 0, connects: [Int] = [], roundOver = false, betweenRounds = false
+    var connectGen = 0
     lazy var scanner: CSIScanner = CSIScanner { [unowned self] c in
         if c.priv == 0 && !c.inter && c.final == UInt8(ascii: "t") && c.params == [18] {
             if let r = sizeReport(8) { self.send(r) }
@@ -454,11 +582,18 @@ final class Console: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, S
         targetName = name.isEmpty ? who! : name
         p.delegate = self
         connectStart = Date()
+        connectGen += 1
+        let gen = connectGen
         central.connect(p, options: nil)
         DispatchQueue.main.asyncAfter(deadline: .now() + 20) {   // a connect never times out by itself
-            guard !self.ready else { return }
+            guard !self.ready, gen == self.connectGen else { return }
             self.central.cancelPeripheralConnection(p)
-            if mode == .ping { print("no answer from \(self.targetName!): no connection within 20 s"); exit(1) }
+            if mode == .ping {
+                print("no answer from \(self.targetName!): no connection within 20 s")
+                self.pingRound += 1
+                self.pingDone(ok: false)
+                return
+            }
             fail("bleconsole: no connection to \(self.targetName!) within 20 s\n  (out of range, switched off, or connected to someone else)", 1)
         }
     }
@@ -672,22 +807,34 @@ final class Console: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, S
         }
         gotData = true
         if mode == .ping { received += bytes; checkPong(); return }
-        let out = scanner.feed(bytes)
+        let out = scanner.feed(link.feed(linkScanner, bytes))
         if !out.isEmpty { FileHandle.standardOutput.write(Data(out)) }
-        if !scanner.buf.isEmpty {   // unfinished: if nothing follows soon, it wasn't one of ours (e.g. a lone ESC)
+        if !scanner.buf.isEmpty || linkScanner.holding {   // unfinished: if nothing follows soon, it wasn't one of ours (e.g. a lone ESC)
             flushGeneration += 1
             let gen = flushGeneration
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
-                if gen == self.flushGeneration { let b = self.scanner.flush(); if !b.isEmpty { FileHandle.standardOutput.write(Data(b)) } }
+                guard gen == self.flushGeneration else { return }
+                let b = self.scanner.feed(self.linkScanner.flush()) + self.scanner.flush()
+                if !b.isEmpty { FileHandle.standardOutput.write(Data(b)) }
             }
         }
     }
 
-    func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) { ended(error) }
+    func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
+        if betweenRounds { return }   // ping -c: the last round's link going, the next one comes
+        ended(error)
+    }
 
     // The link dropped, or the server closed its end of the channel (the link may stay up a while).
     func ended(_ error: Error?) {
-        if mode == .ping { checkPong(); print(ready ? "  closed without a pong" : "no answer from \(targetName ?? "?"): \(error?.localizedDescription ?? "disconnected")"); exit(1) }
+        if mode == .ping {
+            checkPong()
+            if roundOver || betweenRounds { return }
+            if !ready { pingRound += 1 }
+            print(ready ? "  closed without a pong" : "no answer from \(targetName ?? "?"): \(error?.localizedDescription ?? "disconnected")")
+            pingDone(ok: false)
+            return
+        }
         restoreTerminal()
         guard ready else { fail("bleconsole: \(targetName ?? "?"): disconnected: \(error?.localizedDescription ?? "by the device")", 1) }
         err("\r\n[bleconsole] connection closed\r\n")
@@ -703,18 +850,49 @@ final class Console: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, S
     // ---- ping (see ping_check in src/session.c) ----
 
     func startPing() {
-        print("connected to \(targetName!) (\(channel != nil ? "L2CAP channel" : profileName)) in \(Int(connectedAt.timeIntervalSince(connectStart) * 1000)) ms")
+        pingRound += 1
+        roundOver = false
+        let round = pingRound, ms = Int(connectedAt.timeIntervalSince(connectStart) * 1000)
+        connects.append(ms)
+        print("connected to \(targetName!) (\(channel != nil ? "L2CAP channel" : profileName)) in \(ms) ms")
         send(Array("\u{1b}]btconsole;ping\u{07}".utf8))
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+            guard round == self.pingRound, !self.roundOver else { return }
             print("  no pong within 3 s: not a bleconsole server (a serial adapter doesn't answer a ping)")
-            self.close(1)
+            self.pingDone(ok: false)
+        }
+    }
+
+    // One round over: the next after a second, on a new connection (as the Linux client does),
+    // or the sums and the exit.
+    func pingDone(ok: Bool) {
+        guard !roundOver else { return }
+        roundOver = true
+        if ok { pongs += 1 } else if !connects.isEmpty && connects.count == pingRound { connects.removeLast() }
+        guard pingRound < pingCount, let p = peripheral else {
+            if pingCount > 1 {
+                var s = "\(pingCount) pings, \(pongs) pongs"
+                if !connects.isEmpty { s += ", connect min/avg/max \(connects.min()!)/\(connects.reduce(0, +) / connects.count)/\(connects.max()!) ms" }
+                print(s)
+            }
+            close(pongs > 0 ? 0 : 1)
+        }
+        betweenRounds = true
+        if let ch = channel { ch.inputStream.close(); ch.outputStream.close() }
+        channel = nil; channelTries = 0
+        ready = false; received = []; outQueue = []; writing = false
+        writeChar = nil; notifyChar = nil
+        central.cancelPeripheralConnection(p)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+            self.betweenRounds = false
+            self.connect(p, name: self.targetName ?? "")
         }
     }
 
     func checkPong() {
         // bytes, not String: Swift counts "\r\n" as one Character, so a search for "\n" misses it
         let tag = Array("btconsole-pong".utf8)
-        guard received.count >= tag.count,
+        guard !roundOver, received.count >= tag.count,
               let s = (0...(received.count - tag.count)).first(where: { Array(received[$0..<($0 + tag.count)]) == tag }),
               let nl = received[s...].firstIndex(of: 10) else { return }
         let line = String(decoding: received[s..<nl], as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -731,8 +909,9 @@ final class Console: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, S
             let n = Int(kv["sessions"] ?? "") ?? -1
             desc += ", btconsole \(kv["version"] ?? "?"), up \(up), \(n) session\(n == 1 ? "" : "s") open"
         }
-        print("  pong in \(Int(Date().timeIntervalSince(connectedAt) * 1000)) ms: \(desc)")
-        close(0)
+        print("  pong in \(Int(Date().timeIntervalSince(connectedAt) * 1000)) ms: \(desc)" + linkPingLines(line, LinkInfo()))
+        received = []
+        pingDone(ok: true)
     }
 
     // ---- the session ----

@@ -29,6 +29,7 @@
 
 #include "ble.h"
 #include "console.h"
+#include "link.h"
 #include "minigatt.h"
 #include "session.h"
 #include "util.h"
@@ -284,10 +285,11 @@ static void usage(FILE *f)
 		"bleconsole " VERSION ": a serial console over Bluetooth Low Energy\n"
 		"\n"
 		"usage: bleconsole [options] NAME|ADDRESS      connect (\"~.\" at the start of a line quits)\n"
-		"       bleconsole scan [-a] [-t SECONDS]      BLE serial adapters in range (-a: every LE device)\n"
+		"       bleconsole scan [-a] [-t SECONDS] [-i ADAPTER]   BLE serial adapters in range (-a: every LE device)\n"
 		"       bleconsole ping [-c N] NAME|ADDRESS    is a bleconsole server there?\n"
-		"       bleconsole --list                      the hosts file\n"
+		"       bleconsole -l, --list                  the hosts file\n"
 		"       bleconsole --profiles                  the adapters it knows\n"
+		"       bleconsole -V, --version\n"
 		"       bleconsole serve [options] [-- command ...]   run the server (bleconsole serve --help)\n"
 		"\n"
 		"NAME is a name from ~/.bleconsole/hosts (\"name address public|random [profile]\" lines)\n"
@@ -408,6 +410,9 @@ static int client_main(int argc, char **argv)
 	else
 		fprintf(stderr, "[bleconsole] connected to %s (%s, %u bytes a packet); ~. to quit\r\n", t.host.address,
 			g.profile, (unsigned)g.chunk);
+	link_local(g.fd, &console_link);
+	if (console_link.le < 0)
+		console_link.le = 1;
 	if (!t.no_cr)
 		gatt_send(&g, "\r", 1);
 	io = gatt_console(&g);
@@ -445,11 +450,14 @@ static int ping_once(struct target *t, long *connect_ms)
 		len += n;
 		line[len] = 0;
 		if ((pong = strstr(line, "btconsole-pong")) && strchr(pong, '\n')) {
+			struct link_info li = LINK_UNKNOWN;
 			long t2 = now_ms();
 
+			link_local(g.fd, &li);
 			close(g.fd);
 			describe_pong(pong, desc, sizeof(desc));
 			printf("  pong in %ld ms: %s\n", t2 - t1, desc);
+			link_ping_line(pong, &li);
 			*connect_ms = t1 - t0;
 			return 1;
 		}
@@ -505,7 +513,15 @@ static int scan_main(int argc, char **argv)
 	const char *adapter = NULL;
 	int seconds = SCAN_SECONDS, all = 0, c, n, i;
 
-	while ((c = getopt(argc, argv, "+ai:t:h")) != -1) {
+	static const struct option opts[] = {
+		{ "all", no_argument, NULL, 'a' },
+		{ "adapter", required_argument, NULL, 'i' },
+		{ "time", required_argument, NULL, 't' },
+		{ "help", no_argument, NULL, 'h' },
+		{ NULL, 0, NULL, 0 }
+	};
+
+	while ((c = getopt_long(argc, argv, "+ai:t:h", opts, NULL)) != -1) {
 		switch (c) {
 		case 'a': all = 1; break;
 		case 'i': adapter = optarg; break;
@@ -513,8 +529,10 @@ static int scan_main(int argc, char **argv)
 		default:
 			fprintf(c == 'h' ? stdout : stderr,
 				"usage: bleconsole scan [-a] [-t SECONDS] [-i ADAPTER]\n"
-				"  lists the BLE devices in range that advertise a serial service it knows;\n"
-				"  -a lists every LE device (many adapters don't advertise their service).\n");
+				"  lists the BLE devices in range that advertise a serial service it knows.\n"
+				"  -a, --all              every LE device (many adapters don't advertise their service)\n"
+				"  -t, --time SECONDS     how long to scan (default %d)\n"
+				"  -i, --adapter ADAPTER  with this adapter (hciN or its address)\n", SCAN_SECONDS);
 			return c == 'h' ? 0 : 2;
 		}
 	}
@@ -549,7 +567,7 @@ int main(int argc, char **argv)
 		usage(argc < 2 ? stderr : stdout);
 		return argc < 2 ? 2 : 0;
 	}
-	if (!strcmp(argv[1], "--version")) {
+	if (!strcmp(argv[1], "--version") || !strcmp(argv[1], "-V")) {
 		puts("bleconsole " VERSION);
 		return 0;
 	}
