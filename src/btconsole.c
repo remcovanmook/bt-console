@@ -49,6 +49,7 @@
 #include "bt.h"
 #include "console.h"
 #include "enrol.h"
+#include "link.h"
 #include "session.h"
 #include "util.h"
 #include "devices.h"
@@ -445,7 +446,8 @@ static void usage(FILE *f)
 		"\n"
 		"usage: btconsole [-i ADAPTER] NAME|ADDRESS [channel]   connect to a console\n"
 		"       btconsole ping [-c N] [-i ADAPTER] NAME|ADDRESS [channel]   is the console there?\n"
-		"       btconsole --list                       known hosts and paired devices\n"
+		"       btconsole -l, --list                   known hosts and paired devices\n"
+		"       btconsole -V, --version\n"
 		"       btconsole serve [options] [-- command ...]   run the server (below)\n"
 		"       btconsole pairing [options]            pairing mode (btconsole pairing --help)\n"
 		"       btconsole devices [untrust|remove|enrol ...] paired devices (btconsole devices --help)\n"
@@ -717,7 +719,17 @@ static int serve(int argc, char **argv)
 				close(sfd);
 				if (mfd >= 0)
 					close(mfd);
-				session(nsk, peer, command, sessions);
+				{
+					struct sockaddr_rc laddr;
+					socklen_t llen = sizeof(laddr);
+					char link[128];
+
+					if (getsockname(nsk, (struct sockaddr *)&laddr, &llen) < 0)
+						laddr.rc_bdaddr = bt_addr_any;
+					link_describe(link, sizeof(link), storage, -1, &laddr.rc_bdaddr,
+						      &raddr.rc_bdaddr, 0, -1);
+					session(nsk, peer, link, command, sessions);
+				}
 			}
 			if (pid > 0) {
 				for (i = 0; kids[i]; i++)
@@ -1063,11 +1075,14 @@ static int ping_once(const char *who, const char *address, int channel, char fro
 			len += got;
 			line[len] = 0;
 			if ((nl = strstr(line, "btconsole-pong")) && strchr(nl, '\n')) {
+				struct link_info li = LINK_UNKNOWN;
 				long t2 = now_ms();
 
+				link_local(sk, &li);
 				close(sk);
 				describe_pong(nl, desc, sizeof(desc));
 				printf("  pong in %ld ms: %s\n", t2 - t1, desc);
+				link_ping_line(nl, &li);
 				*connect_ms = t1 - t0;
 				return 1;
 			}
@@ -1116,7 +1131,14 @@ static int ping_main(int argc, char **argv)
 	int count = 1, channel = DEFAULT_CHANNEL, channel_arg = -1, n, i, pongs = 0, c;
 	long ms, min = -1, max = 0, sum = 0;
 
-	while ((c = getopt(argc, argv, "+c:i:h")) != -1) {
+	static const struct option opts[] = {
+		{ "count", required_argument, NULL, 'c' },
+		{ "adapter", required_argument, NULL, 'i' },
+		{ "help", no_argument, NULL, 'h' },
+		{ NULL, 0, NULL, 0 }
+	};
+
+	while ((c = getopt_long(argc, argv, "+c:i:h", opts, NULL)) != -1) {
 		switch (c) {
 		case 'c':
 			count = atoi(optarg);
@@ -1126,15 +1148,17 @@ static int ping_main(int argc, char **argv)
 			break;
 		default:
 			fprintf(c == 'h' ? stdout : stderr,
-				"usage: btconsole ping [-c COUNT] [-i hciN] NAME|ADDRESS [channel]\n"
+				"usage: btconsole ping [-c COUNT] [-i ADAPTER] NAME|ADDRESS [channel]\n"
 				"  connects, asks the console for a pong without starting a login, and says how long\n"
-				"  it took. Without an answer, an SDP query says whether the box itself is there.\n"
-				"  Exit status 0 if any pong came back.\n");
+				"  it took and how the link is protected. Without an answer, an SDP query says whether\n"
+				"  the box itself is there. Exit status 0 if any pong came back.\n"
+				"  -c, --count N          N rounds, a second apart\n"
+				"  -i, --adapter ADAPTER  from this adapter (hciN or its address)\n");
 			return c == 'h' ? 0 : 2;
 		}
 	}
 	if (optind >= argc || count < 1) {
-		fprintf(stderr, "usage: btconsole ping [-c COUNT] [-i hciN] NAME|ADDRESS [channel]\n");
+		fprintf(stderr, "usage: btconsole ping [-c COUNT] [-i ADAPTER] NAME|ADDRESS [channel]\n");
 		return 2;
 	}
 	if (optind + 1 < argc)
@@ -1228,6 +1252,7 @@ static int client(const char *who, int channel_arg, const char *adapter)
 		fprintf(stderr, "[btconsole] from adapter %s\r\n", from[i]);
 	fprintf(stderr, "[btconsole] connected to %s channel %d; ~. to quit\r\n", address, channel);
 
+	link_local(sk, &console_link);
 	write_all(sk, "\r", 1);
 	io = console_stream(&sk);
 	return console_loop(&io, "before any output: is this device paired with the server? Its log says why");
@@ -1239,7 +1264,7 @@ int main(int argc, char **argv)
 		usage(argc < 2 ? stderr : stdout);
 		return argc < 2 ? 2 : 0;
 	}
-	if (!strcmp(argv[1], "--version")) {
+	if (!strcmp(argv[1], "--version") || !strcmp(argv[1], "-V")) {
 		puts("btconsole " VERSION);
 		return 0;
 	}
@@ -1254,7 +1279,25 @@ int main(int argc, char **argv)
 	if (!strcmp(argv[1], "pairing") || !strcmp(argv[1], "devices")) {
 		return (argv[1][0] == 'p' ? pairing_main : devices_main)(argc - 1, argv + 1);
 	}
-	if ((!strcmp(argv[1], "-i") || !strcmp(argv[1], "--adapter")) && argc > 3)
-		return client(argv[3], argc > 4 ? atoi(argv[4]) : -1, argv[2]);
-	return client(argv[1], argc > 2 ? atoi(argv[2]) : -1, NULL);
+	{
+		static const struct option opts[] = {
+			{ "adapter", required_argument, NULL, 'i' },
+			{ NULL, 0, NULL, 0 }
+		};
+		const char *adapter = NULL;
+		int c;
+
+		while ((c = getopt_long(argc, argv, "+i:", opts, NULL)) != -1) {
+			if (c != 'i') {
+				usage(stderr);
+				return 2;
+			}
+			adapter = optarg;
+		}
+		if (optind >= argc || optind + 2 < argc) {
+			usage(stderr);
+			return 2;
+		}
+		return client(argv[optind], optind + 1 < argc ? atoi(argv[optind + 1]) : -1, adapter);
+	}
 }

@@ -36,6 +36,7 @@
 #include <unistd.h>
 
 #include "ble.h"
+#include "link.h"
 #include "minigatt.h"
 #include "sdbus.h"
 #include "session.h"
@@ -640,7 +641,17 @@ static int tx_acquire_notify(sd_bus_message *m, void *ud, sd_bus_error *err)
 			close(sp[1]);
 			close(out[0]);
 			close(in[0]);
-			session(sp[0], s->peer, s->command, 0);
+			{
+				char link[128];
+				bdaddr_t la, pa;
+
+				/* bluetoothd has the link: LE, or ATT over classic */
+				if (str2ba(a->address, &la) == 0 && str2ba(s->peer, &pa) == 0)
+					link_describe(link, sizeof(link), s->storage, -1, &la, &pa, -1, -1);
+				else
+					link[0] = 0;
+				session(sp[0], s->peer, link[0] ? link : NULL, s->command, 0);
+			}
 		}
 		close(sp[0]);
 		sigemptyset(&none);
@@ -900,7 +911,16 @@ static void chan_accept(struct serve *s)
 		if (pid == 0) {
 			close(sd_bus_get_fd(s->bus));	/* not ours: no sd-bus calls in this process */
 			close(s->chan_fd);
-			session(c, who, s->command, s->n_chan);
+			{
+				char link[128];
+				bdaddr_t la, pa;
+
+				if (str2ba(a->address, &la) == 0 && str2ba(who, &pa) == 0)
+					link_describe(link, sizeof(link), s->storage, -1, &la, &pa, -1, c);
+				else
+					link[0] = 0;
+				session(c, who, link[0] ? link : NULL, s->command, s->n_chan);
+			}
 		}
 		if (pid > 0) {
 			s->chan[s->n_chan] = pid;

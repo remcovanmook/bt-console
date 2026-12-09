@@ -38,6 +38,7 @@
 
 #include "bt.h"
 #include "enrol.h"
+#include "link.h"
 #include "minigatt.h"
 #include "session.h"
 #include "util.h"
@@ -124,29 +125,6 @@ static void set_addr(uint8_t a[7], const char *str, int type)
 static void info_path(const char *peer, char *out, size_t len, const char *file)
 {
 	snprintf(out, len, "%s/%s/%s%s%s", storage, adapter_str, peer, file ? "/" : "", file ? file : "");
-}
-
-/* One value of a key file (bluetoothd's are GLib's) into out; 0, or -1 when it isn't there. */
-static int keyfile_get(const char *path, const char *group, const char *key, char *out, size_t len)
-{
-	char line[1024], sect[64] = "";
-	size_t kl = strlen(key);
-	int found = -1;
-	FILE *f = fopen(path, "re");
-
-	if (!f)
-		return -1;
-	while (found < 0 && fgets(line, sizeof(line), f)) {
-		line[strcspn(line, "\r\n")] = 0;
-		if (line[0] == '[')
-			sscanf(line, "[%63[^]]", sect);
-		else if (!strcmp(sect, group) && !strncmp(line, key, kl) && line[kl] == '=') {
-			snprintf(out, len, "%s", line + kl + 1);
-			found = 0;
-		}
-	}
-	fclose(f);
-	return found;
 }
 
 /* One value of a device's info file. */
@@ -819,12 +797,23 @@ static int control(int argc, char **argv)
 	char line[64], buf[128];
 	int fd;
 
+	const char *arg = argc > 2 ? argv[2] : NULL;
+
+	if (arg && (!strcmp(arg, "-h") || !strcmp(arg, "--help"))) {
+		printf(!strcmp(argv[1], "pair") ? "usage: minigatt pair [-w SECONDS]   open pairing mode (default 120 s)\n"
+						: "usage: minigatt remove ADDRESS   unpair a device\n");
+		return 0;
+	}
+	if (arg && argc > 3 && (!strcmp(arg, "-w") || !strcmp(arg, "--window")))
+		arg = argv[3];		/* as btconsole pairing's; a bare number works too */
 	if (!strcmp(argv[1], "pair"))
-		snprintf(line, sizeof(line), "pair %s\n", argc > 2 ? argv[2] : "120");
-	else if (argc > 2)
-		snprintf(line, sizeof(line), "remove %s\n", argv[2]);
-	else
+		snprintf(line, sizeof(line), "pair %s\n", arg ? arg : "120");
+	else if (arg)
+		snprintf(line, sizeof(line), "remove %s\n", arg);
+	else {
+		fprintf(stderr, "usage: minigatt remove ADDRESS\n");
 		return 2;
+	}
 	if ((fd = mg_request(line)) < 0) {
 		fprintf(stderr, "minigatt: %s: %s\n", CONTROL_PATH, strerror(errno));
 		return 1;
@@ -1126,15 +1115,19 @@ static void att_error(struct conn *c, uint8_t op, uint16_t h, uint8_t code)
 /* Is there a key for this device from an LE pairing? An encrypted link alone doesn't say so. */
 #define bonded(peer)	has_keys(peer, 1)
 
-/* A process for one session on fd; the caller closes its copy. */
-static pid_t run_session(int fd, const char *peer, int others)
+/* A process for one session on fd, over the L2CAP socket link_fd; the caller closes its copy. */
+static pid_t run_session(int fd, int link_fd, const char *peer, int others)
 {
+	char link[128];
+	bdaddr_t pa;
 	sigset_t block;
 	pid_t pid = fork();
 	int i;
 
 	if (pid != 0)
 		return pid;
+	str2ba(peer, &pa);
+	link_describe(link, sizeof(link), storage, hci_index, &adapter, &pa, -1, link_fd);
 	sigemptyset(&block);
 	sigaddset(&block, SIGCHLD);
 	sigaddset(&block, SIGTERM);
@@ -1144,7 +1137,7 @@ static pid_t run_session(int fd, const char *peer, int others)
 	for (i = 3; i < 1024; i++)	/* this process is the session only: none of the daemon's sockets */
 		if (i != fd)
 			close(i);
-	session(fd, peer, command, others);
+	session(fd, peer, link, command, others);
 }
 
 static int open_sessions(void)
@@ -1162,7 +1155,7 @@ static void start_session(struct conn *c)
 
 	if (c->sess >= 0 || socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) < 0)
 		return;
-	c->pid = run_session(sp[0], c->peer, open_sessions());
+	c->pid = run_session(sp[0], c->fd, c->peer, open_sessions());
 	close(sp[0]);
 	c->sess = sp[1];
 	logmsg("%s: session started (packets of %u)", c->peer, c->mtu - 3);
@@ -2026,7 +2019,7 @@ static void chan_accept(void)
 	} else {
 		for (i = 0; chans[i]; i++)
 			;
-		chans[i] = run_session(c, who, open_sessions());
+		chans[i] = run_session(c, c, who, open_sessions());
 		n_chan += chans[i] > 0;
 		logmsg("%s: connected on the L2CAP channel", who);
 	}
@@ -2232,9 +2225,12 @@ static void serve_stop(const char *why)
 static void usage(FILE *f)
 {
 	fprintf(f,
-		"usage: minigatt [options]        be bluetoothd for btconsole and bleconsole, without D-Bus\n"
-		"       minigatt pair [SECONDS]  open pairing mode (default 120 s)\n"
-		"       minigatt remove ADDRESS  unpair a device\n"
+		"minigatt " VERSION ": bluetoothd for btconsole and bleconsole, without D-Bus\n"
+		"\n"
+		"usage: minigatt [options]                 run (as a service: minigatt.service)\n"
+		"       minigatt pair [-w SECONDS]         open pairing mode (default 120 s; as btconsole pairing --now)\n"
+		"       minigatt remove ADDRESS            unpair a device (as btconsole devices remove)\n"
+		"       minigatt -V, --version\n"
 		"\n"
 		"  -i, --adapter ADAPTER  hciN or its address (default hci0); minigatt owns it: not with bluetoothd\n"
 		"      --storage DIR      bluetoothd's state directory, for the keys (default /var/lib/bluetooth)\n"
@@ -2287,6 +2283,10 @@ int main(int argc, char **argv)
 
 	if (argc >= 2 && (!strcmp(argv[1], "pair") || !strcmp(argv[1], "remove")))
 		return control(argc, argv);
+	if (argc >= 2 && (!strcmp(argv[1], "-V") || !strcmp(argv[1], "--version"))) {
+		puts("minigatt " VERSION);
+		return 0;
+	}
 	while ((opt = getopt_long(argc, argv, "+i:h", opts, NULL)) != -1) {
 		switch (opt) {
 		case 'i': want = optarg; break;

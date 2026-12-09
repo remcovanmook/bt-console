@@ -11,7 +11,7 @@ nanopi login:
 
 The server runs on Linux. The client runs on Linux, macOS and Windows.
 
-Only devices you've paired get a prompt, and the link is encrypted. [Security](#security) says what that covers and what it doesn't.
+Only devices you've paired get a prompt, and the link is encrypted. The client tells you how well, and warns you loudly when it isn't. [Security](#security) says what that covers and what it doesn't.
 
 **`bleconsole`** is the same for Bluetooth Low Energy: a terminal on BLE serial adapters (Airconsole LE, HM-10, anything with a Nordic UART Service), and the box's console for clients without RFCOMM, such as iPhones. It is installed alongside; see [Bluetooth Low Energy](#bluetooth-low-energy).
 
@@ -72,7 +72,8 @@ Type `~.` at the start of a line to quit. A name is looked up among the computer
 
 ```
 connected to nanopi (AA:BB:CC:DD:EE:FF) channel 22 in 125 ms
-  pong in 61 ms: host nanopi, btconsole 0.2.0, up 3d 4h, 0 sessions open
+  pong in 61 ms: host nanopi, btconsole 0.2.3, up 3d 4h, 0 sessions open
+  link: encrypted: Secure Connections, Just Works pairing
 ```
 
 If the console doesn't answer, an SDP query says whether the box itself is there ("the box answers, but channel 22 doesn't"). Exit status 0 means a pong came back. A server older than the client connects but doesn't answer; to it, the ping looks like a short session.
@@ -159,11 +160,60 @@ $ sudo btconsole devices
 Compare it with a serial console: a serial port gives a login prompt to anyone who can plug into it. btconsole gives one only to devices you've paired, over an encrypted link.
 
 - **Closed by default:** outside pairing mode the box doesn't show up in scans and accepts no new pairings. A device needs a bond made while pairing mode was open, which takes an administrator or someone pressing the box's button.
-- **Encrypted:** the keys come from the pairing, so recording the pairing or the session gives a listener nothing.
+- **Encrypted:** the keys come from the pairing. With Secure Connections, recording the pairing or the session gives a listener nothing; see [Encryption](#encryption) for when that isn't so, and how you can tell.
 - **Then the password:** every session starts at the system's own `login:`. An optional [enrolment passkey](#enrolment-passkey) adds a gate before it.
 - **The weak moment is pairing:** the box has no screen to confirm a code on, so the pairing itself isn't authenticated. An attacker in radio range who actively interferes during the 2 minutes you open could get in the middle. Open pairing mode when you mean to pair, and check `btconsole devices` afterwards.
 - **A forgotten session stays logged in** until the link drops. Set `--idle-timeout` to log it out after a while without input.
 - **Bluetooth is code that radio can reach:** keep the kernel and the controller's firmware current.
+
+### Encryption
+
+Bluetooth comes in two kinds, and a box usually speaks both:
+
+- **Classic** (BR/EDR): what `btconsole` uses, over RFCOMM. Every laptop has it; phones don't let apps use it.
+- **Low Energy** (BLE): what `bleconsole` uses. Phones and BLE serial adapters only speak this.
+
+Each pairs and encrypts in its own way, and how strong the result is depends on how the two devices paired:
+
+| Pairing | Classic | Low Energy | What a listener can do |
+|---|---|---|---|
+| **Secure Connections** (P-256) | Bluetooth 4.1+ on both sides; AES-CCM | Bluetooth 4.2+ on both sides; AES-CCM | Nothing, even if they recorded the pairing. |
+| **Legacy** | P-192 Secure Simple Pairing, E0 encryption | LE legacy pairing | Classic: E0 is weak. LE: someone who recorded the pairing can work out the key and **decrypt everything**, later too. |
+| **None** | `--insecure` | a BLE serial adapter that doesn't pair | Read it all, passwords included. |
+
+Two more things matter:
+- **Key size:** 16 bytes is normal. A shorter key can be forced on a link by someone in range (the KNOB attack) and broken.
+- **Just Works:** the box has no screen to confirm a code on, so its pairing is never authenticated. That protects against listeners, but not against an attacker who interferes actively *while you pair* (see above). Pairing mode keeps that window short.
+
+minigatt and bluetoothd turn Secure Connections on. A device that paired the legacy way stays that way until it pairs again: remove it on both sides (`btconsole devices remove NAME`, and "Forget" on the other device), open pairing mode and pair once more.
+
+**The client tells you.** The server knows how each device paired, from the keys it stored, and reports it at the start of each session and in `ping`. The client adds what it can see itself. A good link gets one line:
+
+```
+[btconsole] link encrypted: Secure Connections, 16-byte key, Just Works pairing
+```
+
+A link that isn't encrypted, or only weakly, gets a warning in red that is hard to miss, before the login prompt:
+
+```
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+!!  WARNING: THIS CONNECTION IS ONLY WEAKLY ENCRYPTED                       !!
+!!                                                                          !!
+!!  The devices paired with LE legacy pairing: anyone who recorded that     !!
+!!  pairing over the air can decrypt this connection, passwords included.   !!
+!!  Remove the pairing on both sides and pair again; it takes Secure        !!
+!!  Connections on both.                                                    !!
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+```
+
+What each client can check for itself:
+- **Linux:** whether the link is encrypted, and over LE the key size, from the kernel.
+- **macOS:** over classic, whether the link is encrypted; over BLE, nothing (CoreBluetooth doesn't say).
+- **Windows:** nothing.
+
+So where the far end doesn't report it, a BLE serial adapter for instance, the Mac and Windows clients warn that the connection **may not be encrypted**, and Linux says what the kernel sees. Assume a serial adapter isn't encrypted unless you paired with it.
+
+The report is an escape sequence before the login prompt, which terminals ignore. For a client that isn't a terminal, `--no-winsize` turns it off along with the size question.
 
 ### Enrolment passkey
 
@@ -205,7 +255,9 @@ From outside the box, a device can't tell the two daemons apart. Either can take
 
 The installer and the packages decide for you: with `bluetoothd` installed, it is the daemon. Without it, they enable the `minigatt` service, which never starts where `bluetoothd` exists. The packages suggest `bluez` but don't depend on it.
 
-minigatt runs on one adapter: `hci0`, unless `MINIGATT_OPTS="--adapter hci1"` (in `/etc/default/btconsole`; on OpenWrt `minigatt_opts`). It offers no audio, keyboards or networking: a box that needs those needs bluetoothd. `minigatt pair` and `minigatt remove ADDRESS` talk to the running daemon directly.
+minigatt runs on one adapter: `hci0`, unless `MINIGATT_OPTS="--adapter hci1"` (in `/etc/default/btconsole`; on OpenWrt `minigatt_opts`). It offers no audio, keyboards or networking: a box that needs those needs bluetoothd. `minigatt pair [-w SECONDS]` and `minigatt remove ADDRESS` talk to the running daemon directly; `minigatt --version` says which it is.
+
+**Removing BlueZ** to switch a Debian or Ubuntu box to minigatt: `apt remove bluez` deletes `/var/lib/bluetooth`, and with it every pairing. Copy it first (`tar czf ~/bluetooth.tgz /var/lib/bluetooth`) and put it back before minigatt starts.
 
 ## More
 

@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include "enrol.h"
+#include "link.h"
 #include "session.h"
 #include "term.h"
 #include "util.h"
@@ -181,7 +182,7 @@ static int output_csi(void *ud, const struct csi *c)
  */
 #define PING_WAIT_MS	300
 
-static int ping_check(int sk, const char *peer, int sessions, char *pre, size_t prelen, ssize_t *npre)
+static int ping_check(int sk, const char *peer, const char *link, int sessions, char *pre, size_t prelen, ssize_t *npre)
 {
 	static const char marker[] = PING_MARKER;
 	const size_t mlen = sizeof(marker) - 1;
@@ -220,12 +221,12 @@ pong:
 	gethostname(host, sizeof(host) - 1);
 	if (enrol_required() && !enrol_check(peer)) {
 		/* paired, but hasn't entered the enrolment passkey: no more than its name */
-		len = snprintf(msg, sizeof(msg), "\r\nbtconsole-pong host=%s enrolled=no\r\n", host);
+		len = snprintf(msg, sizeof(msg), "\r\nbtconsole-pong host=%s enrolled=no %s\r\n", host, link ? link : "");
 	} else {
 		if (sysinfo(&si) < 0)
 			si.uptime = -1;
-		len = snprintf(msg, sizeof(msg), "\r\nbtconsole-pong host=%s version=%s uptime=%ld sessions=%d\r\n",
-			       host, VERSION, (long)si.uptime, sessions);
+		len = snprintf(msg, sizeof(msg), "\r\nbtconsole-pong host=%s version=%s uptime=%ld sessions=%d %s\r\n",
+			       host, VERSION, (long)si.uptime, sessions, link ? link : "");
 	}
 	write_all(sk, msg, len);
 	logmsg("%s: ping", peer);
@@ -249,7 +250,7 @@ pong:
 	return 1;
 }
 
-void session(int sk, const char *peer, char **command, int sessions)
+void session(int sk, const char *peer, const char *link, char **command, int sessions)
 {
 	struct winsize ws = { .ws_row = 24, .ws_col = 80 };
 	struct csi_scan in_scan = { .hold = 1 }, out_scan = { .hold = 0 };
@@ -262,9 +263,20 @@ void session(int sk, const char *peer, char **command, int sessions)
 	sigset_t sigs;
 	pid_t pid;
 
-	if (ping_check(sk, peer, sessions, pre, sizeof(pre), &npre)) {
+	if (ping_check(sk, peer, link, sessions, pre, sizeof(pre), &npre)) {
 		shutdown(sk, SHUT_RDWR);
 		_exit(0);
+	}
+
+	/*
+	 * How the link is protected, for the client to warn about before anything is typed (link.h);
+	 * a terminal ignores it. Not for a client that isn't a terminal (--no-winsize).
+	 */
+	if (link && winsize_enabled) {
+		char osc[200];
+		int len = snprintf(osc, sizeof(osc), LINK_OSC "%s\a", link);
+
+		write_all(sk, osc, len);
 	}
 
 	/* With an enrolment passkey set, a paired device enters it once before its first login. */

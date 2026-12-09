@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../src/link.h"
 #include "../src/term.h"
 #include "wincon.h"
 
@@ -37,6 +38,10 @@ static UINT in_cp, out_cp;
 static int in_console, out_console, console_set;
 static volatile LONG mode_2048;
 static struct csi_scan scan = { .hold = 1 };
+static struct link_scan ls;
+static int link_shown = -1, link_done;
+/* Windows says nothing of the link's encryption here: the server's report does */
+static const struct link_info link_local_none = LINK_UNKNOWN;
 
 void wincon_restore(void)
 {
@@ -280,20 +285,33 @@ int wincon_start_input(void)
 
 void wincon_receive(const void *buf, size_t n)
 {
-	uint8_t obuf[4096 + CSI_SCAN_SLACK];
+	static char lbuf[4096 + LINK_SCAN_SLACK];
+	static uint8_t obuf[4096 + LINK_SCAN_SLACK + CSI_SCAN_SLACK];
+	int found = 0;
 
-	out_bytes(obuf, csi_feed(&scan, buf, n, obuf, client_csi, NULL));
+	n = link_scan_feed(&ls, buf, n, lbuf, &found);
+	if (found) {
+		link_news(prog, &link_local_none, ls.report, &link_shown);
+		link_done = 1;
+	} else if (!link_done && !ls.have && !ls.in_report) {
+		link_news(prog, &link_local_none, NULL, &link_shown);	/* output, and no report before it */
+		link_done = 1;
+	}
+	out_bytes(obuf, csi_feed(&scan, (uint8_t *)lbuf, n, obuf, client_csi, NULL));
 }
 
 int wincon_held(void)
 {
-	return scan.len > 0;
+	return scan.len > 0 || (ls.have && !ls.in_report);
 }
 
 void wincon_flush(void)
 {
-	uint8_t obuf[CSI_SCAN_SLACK];
+	char lbuf[LINK_SCAN_SLACK];
+	uint8_t obuf[LINK_SCAN_SLACK + CSI_SCAN_SLACK];
+	size_t n = link_scan_flush(&ls, lbuf);
 
+	out_bytes(obuf, csi_feed(&scan, (uint8_t *)lbuf, n, obuf, client_csi, NULL));
 	out_bytes(obuf, csi_flush(&scan, obuf));
 }
 

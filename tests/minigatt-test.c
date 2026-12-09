@@ -545,6 +545,104 @@ static void test_links(void)
 	link_change(ev, 0);
 }
 
+/* link.c: what the stored keys say, the report, the verdicts, the report in the output. */
+static void test_link(void)
+{
+	struct link_info li, back;
+	char path[700], out[300], what[128], why[512];
+	struct link_scan ls = { 0 };
+	bdaddr_t here, peer;
+	size_t n;
+	int found = 0;
+	FILE *f;
+
+	str2ba("28:A4:4A:34:1A:AB", &here);
+	str2ba("20:91:DF:E0:D2:FC", &peer);
+	snprintf(path, sizeof(path), "%s/bluetooth/28:A4:4A:34:1A:AB/20:91:DF:E0:D2:FC", dir);
+	mkdir(path, 0700);
+	strcat(path, "/info");
+
+	f = fopen(path, "w");
+	fprintf(f, "[LinkKey]\nKey=00\nType=4\nPINLength=0\n");
+	fclose(f);
+	li = (struct link_info)LINK_UNKNOWN;
+	li.le = 0;
+	link_keys(storage, &here, &peer, &li);
+	CHECK("link: classic P-192 key: legacy", li.sc == 0 && li.mitm == 0);
+
+	f = fopen(path, "w");
+	fprintf(f, "[LinkKey]\nKey=00\nType=7\nPINLength=0\n\n[PeripheralLongTermKey]\nKey=00\nAuthenticated=0\nEncSize=7\n");
+	fclose(f);
+	li = (struct link_info)LINK_UNKNOWN;
+	li.le = 0;
+	link_keys(storage, &here, &peer, &li);
+	CHECK("link: classic P-256 key: Secure Connections, Just Works", li.sc == 1 && li.mitm == 0 && li.keysize == 0);
+	li = (struct link_info)LINK_UNKNOWN;
+	li.le = 1;
+	link_keys(storage, &here, &peer, &li);
+	CHECK("link: the LE key of the same device: legacy, 7 bytes", li.sc == 0 && li.keysize == 7);
+
+	f = fopen(path, "w");
+	fprintf(f, "[SlaveLongTermKey]\nKey=00\nAuthenticated=3\nEncSize=16\n");
+	fclose(f);
+	li = (struct link_info)LINK_UNKNOWN;
+	link_keys(storage, &here, &peer, &li);
+	CHECK("link: an authenticated P-256 LTK, link type found from it", li.le == 1 && li.sc == 1 && li.mitm == 1 && li.keysize == 16);
+	unlink(path);
+
+	link_format(&li, out, sizeof(out));
+	CHECK("link: report", !strcmp(out, "link=le encryption=sc keysize=16 mitm=yes"));
+	link_parse(out, &back);
+	CHECK("link: report read back", back.le == 1 && back.encrypted == 1 && back.sc == 1 && back.mitm == 1 && back.keysize == 16);
+
+	li.encrypted = 1;
+	CHECK("link: Secure Connections, 16 bytes: good", link_verdict(&li, what, sizeof(what), why, sizeof(why)) == LINK_GOOD &&
+	      strstr(what, "Secure Connections"));
+	li.keysize = 7;
+	CHECK("link: a 7-byte key: weak", link_verdict(&li, what, sizeof(what), why, sizeof(why)) == LINK_WEAK && strstr(why, "7 bytes"));
+	li.keysize = 16;
+	li.sc = 0;
+	CHECK("link: legacy LE pairing: weak", link_verdict(&li, what, sizeof(what), why, sizeof(why)) == LINK_WEAK && strstr(why, "LE legacy"));
+	link_parse("btconsole-pong host=x link=le encryption=none keysize=0 mitm=?", &back);
+	link_merge(&li, &back);
+	CHECK("link: the far end says not encrypted: that wins", link_verdict(&li, what, sizeof(what), why, sizeof(why)) == LINK_NONE);
+	li = (struct link_info)LINK_UNKNOWN;
+	CHECK("link: nothing known: unsure", link_verdict(&li, what, sizeof(what), why, sizeof(why)) == LINK_UNSURE);
+	li.encrypted = 1;
+	link_parse("btconsole-pong host=x version=v0.2.2 uptime=1 sessions=0", &back);
+	link_merge(&li, &back);
+	CHECK("link: encrypted, an older server: good, how not known", link_verdict(&li, what, sizeof(what), why, sizeof(why)) == LINK_GOOD &&
+	      strstr(what, "not known"));
+
+	/* the report in the output, cut anywhere; other escape sequences pass */
+	{
+		static const char stream[] = "\033[1m" LINK_OSC "link=le encryption=sc keysize=16 mitm=no\a\033]0;title\a\033[18tlogin: ";
+		char got[300] = "";
+		size_t i, o = 0, step;
+
+		for (step = 1; step <= 7; step += 3) {
+			memset(&ls, 0, sizeof(ls));
+			found = 0;
+			o = 0;
+			for (i = 0; i < sizeof(stream) - 1; i += step) {
+				size_t len = sizeof(stream) - 1 - i < step ? sizeof(stream) - 1 - i : step;
+
+				o += link_scan_feed(&ls, stream + i, len, got + o, &found);
+			}
+			o += link_scan_flush(&ls, got + o);
+			got[o] = 0;
+			CHECK("link: report found in pieces", found && !strcmp(ls.report, "link=le encryption=sc keysize=16 mitm=no"));
+			CHECK("link: the rest passed on as it was", !strcmp(got, "\033[1m\033]0;title\a\033[18tlogin: "));
+		}
+		memset(&ls, 0, sizeof(ls));
+		found = 0;
+		n = link_scan_feed(&ls, "\033]btcon", 7, got, &found);
+		CHECK("link: a start held back", n == 0 && ls.have == 7);
+		n = link_scan_flush(&ls, got);
+		CHECK("link: and passed on when nothing follows", n == 7 && !memcmp(got, "\033]btcon", 7));
+	}
+}
+
 int main(void)
 {
 	snprintf(dir, sizeof(dir), "%s", getenv("T") ? getenv("T") : "/tmp/minigatt-test");
@@ -566,6 +664,7 @@ int main(void)
 	test_remove();
 	test_setup();
 	test_links();
+	test_link();
 	printf(fails ? "%d failed\n" : "all passed\n", fails);
 	return fails != 0;
 }

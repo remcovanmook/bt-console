@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include "console.h"
+#include "link.h"
 #include "term.h"
 #include "util.h"
 
@@ -90,11 +91,16 @@ static int client_csi(void *ud, const struct csi *c)
 	return 0;
 }
 
+struct link_info console_link = LINK_UNKNOWN;
+
 int console_loop(const struct console_io *io, const char *no_output_hint)
 {
+	struct link_scan ls = { 0 };
+	int link_shown = -1, link_done = 0;
 	int at_line_start = 1, tilde = 0, received = 0, wfd;
 	char buf[4096];
-	uint8_t obuf[sizeof(buf) + CSI_SCAN_SLACK];
+	uint8_t obuf[sizeof(buf) + LINK_SCAN_SLACK + CSI_SCAN_SLACK];
+	char lbuf[sizeof(buf) + LINK_SCAN_SLACK];
 	struct csi_scan scan = { .hold = 1 };
 	struct cterm term = { .io = io };
 	struct esc_track et = { 0 };
@@ -116,6 +122,9 @@ int console_loop(const struct console_io *io, const char *no_output_hint)
 	sigprocmask(SIG_BLOCK, &winch, NULL);
 	wfd = signalfd(-1, &winch, SFD_CLOEXEC);
 
+	if (console_link.encrypted == 0)	/* no need to wait for the server to say so */
+		link_news(prog, &console_link, NULL, &link_shown);
+
 	for (;;) {
 		struct pollfd p[3] = {
 			{ .fd = STDIN_FILENO, .events = POLLIN },
@@ -124,7 +133,7 @@ int console_loop(const struct console_io *io, const char *no_output_hint)
 		};
 		int more = io->pending && io->pending(io->ud);
 		ssize_t n;
-		int r = poll(p, wfd >= 0 ? 3 : 2, more ? 0 : scan.len ? FLUSH_MS : -1);
+		int r = poll(p, wfd >= 0 ? 3 : 2, more ? 0 : scan.len || (ls.have && !ls.in_report) ? FLUSH_MS : -1);
 
 		if (r < 0) {
 			if (errno == EINTR)
@@ -132,6 +141,9 @@ int console_loop(const struct console_io *io, const char *no_output_hint)
 			break;
 		}
 		if (r == 0 && !more) {	/* an unfinished escape sequence: it wasn't one of ours */
+			n = link_scan_flush(&ls, lbuf);
+			n = csi_feed(&scan, (uint8_t *)lbuf, n, obuf, client_csi, &term);
+			write_all(STDOUT_FILENO, obuf, n);
 			n = csi_flush(&scan, obuf);
 			write_all(STDOUT_FILENO, obuf, n);
 			continue;
@@ -152,8 +164,19 @@ int console_loop(const struct console_io *io, const char *no_output_hint)
 				return received || !no_output_hint ? 0 : 1;
 			}
 			if (n > 0) {
+				int found = 0;
+
 				received = 1;
-				n = csi_feed(&scan, (uint8_t *)buf, n, obuf, client_csi, &term);
+				n = link_scan_feed(&ls, buf, n, lbuf, &found);
+				if (found) {
+					link_news(prog, &console_link, ls.report, &link_shown);
+					link_done = 1;
+				} else if (!link_done && !ls.have && !ls.in_report) {
+					/* output, and no report before it: all we know is what we saw */
+					link_news(prog, &console_link, NULL, &link_shown);
+					link_done = 1;
+				}
+				n = csi_feed(&scan, (uint8_t *)lbuf, n, obuf, client_csi, &term);
 				write_all(STDOUT_FILENO, obuf, n);
 			}
 		}
