@@ -353,6 +353,32 @@ static void ctl_say(int fd, const char *fmt, const char *arg);
 
 static int adapter_added;	/* Index Added for ours: set it up (again) */
 
+/*
+ * The links that are up, address and type: some kernels (Rockchip's 6.1, with an RTL8822CS)
+ * send Device Connected again for a link already up, dozens of times; log it once.
+ */
+static struct { uint8_t addr[7]; int up; } links[16];
+
+/* Note a link up (up 1) or down (0); whether that is news. */
+static int link_change(const uint8_t *addr, int up)
+{
+	int i, free = -1;
+
+	for (i = 0; i < 16; i++) {
+		if (links[i].up && !memcmp(links[i].addr, addr, 7)) {
+			links[i].up = up;
+			return !up;
+		}
+		if (!links[i].up && free < 0)
+			free = i;
+	}
+	if (up && free >= 0) {
+		memcpy(links[free].addr, addr, 7);
+		links[free].up = 1;
+	}
+	return up;
+}
+
 static void mgmt_event(const uint8_t *buf, ssize_t n)
 {
 	unsigned ev = buf[0] | buf[1] << 8, index = buf[2] | buf[3] << 8;
@@ -440,7 +466,8 @@ static void mgmt_event(const uint8_t *buf, ssize_t n)
 		int end = 13 + (p[11] | p[12] << 8), i;
 
 		addr_str(p, who);
-		logmsg("%s: link up (%s)", who, p[6] ? "LE" : "classic");
+		if (link_change(p, 1))
+			logmsg("%s: link up (%s)", who, p[6] ? "LE" : "classic");
 		for (i = 13; i + 1 < end && 6 + end <= n && p[i]; i += p[i] + 1)
 			if (p[i + 1] == 0x09 && i + p[i] < end) {	/* its complete name */
 				snprintf(names[next_name].peer, 18, "%s", who);
@@ -453,6 +480,7 @@ static void mgmt_event(const uint8_t *buf, ssize_t n)
 	}
 	case 0x000c:
 		addr_str(p, who);
+		link_change(p, 0);
 		logmsg("%s: link down", who);
 		break;
 	}
@@ -2351,6 +2379,7 @@ int main(int argc, char **argv)
 			mgmt_event(buf, n);
 		if (adapter_added) {	/* bound again, or out of a reset: it has forgotten everything */
 			logmsg("hci%u: back: setting it up again", hci_index);
+			memset(links, 0, sizeof(links));
 			adapter_wait();
 			load_keys();
 			adapter_setup();

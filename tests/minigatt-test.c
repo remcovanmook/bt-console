@@ -527,6 +527,24 @@ static void test_setup(void)
 	adapter_added = 0;
 }
 
+/* A link logged up once, however often the kernel says so; again after it went down. */
+static void test_links(void)
+{
+	uint8_t buf[64], ev[13] = { 0xfb, 0xd2, 0xe0, 0xdf, 0x91, 0x20, 0 };
+
+	memset(links, 0, sizeof(links));	/* what the tests before left up */
+	CHECK("links: first Device Connected is news", link_change(ev, 1));
+	CHECK("links: the same again is not", !link_change(ev, 1) && !link_change(ev, 1));
+	ev[6] = 1;
+	CHECK("links: the same address over LE is a link of its own", link_change(ev, 1));
+	ev[6] = 0;
+	mgmt_event(buf, event(buf, 0x000c, ev, 8));
+	CHECK("links: up again after Device Disconnected", link_change(ev, 1));
+	link_change(ev, 0);
+	ev[6] = 1;
+	link_change(ev, 0);
+}
+
 int main(void)
 {
 	snprintf(dir, sizeof(dir), "%s", getenv("T") ? getenv("T") : "/tmp/minigatt-test");
@@ -547,6 +565,7 @@ int main(void)
 	test_serve();
 	test_remove();
 	test_setup();
+	test_links();
 	printf(fails ? "%d failed\n" : "all passed\n", fails);
 	return fails != 0;
 }
