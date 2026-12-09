@@ -39,7 +39,7 @@ It installs `btconsole`, sets it up for the box's init system (systemd, OpenWrt,
 **Notes:**
 - **The installer needs bash and openssl.** On OpenWrt: `opkg install bash openssl-util`; on Alpine: `apk add bash openssl`. Without `curl`, use `wget` for the first line.
 - **Connecting from a Mac:** macOS also needs the box to publish its Serial Port record. With BlueZ, install the server with `sudo bash btconsole-install.ps1 -- --sdp` (on systemd); minigatt always publishes it.
-- **Windows** installs for your user only, no administrator needed. Smart App Control blocks the client for now, as it isn't code-signed yet.
+- **Windows** installs for your user only, no administrator needed. The client isn't code-signed, so Smart App Control blocks it.
 - **Packages:** each [release](https://github.com/remcovanmook/bt-console/releases) also has `.deb`, `.rpm` and Alpine `.apk` packages.
 - **Uninstall:** run the installer again with `-- --uninstall`. Your settings are kept.
 
@@ -76,13 +76,13 @@ connected to nanopi (AA:BB:CC:DD:EE:FF) channel 22 in 125 ms
   link: encrypted: Secure Connections, Just Works pairing
 ```
 
-If the console doesn't answer, an SDP query says whether the box itself is there ("the box answers, but channel 22 doesn't"). Exit status 0 means a pong came back. A server older than the client connects but doesn't answer; to it, the ping looks like a short session.
+If the console doesn't answer, an SDP query says whether the box itself is there ("the box answers, but channel 22 doesn't"). Exit status 0 means a pong came back.
 
 **Nothing appears before the connection closes:** the box refused you, usually because this computer isn't paired with it. The box's log says why: `journalctl -u btconsole`, or `logread` on OpenWrt.
 
 ## Bluetooth Low Energy
 
-`bleconsole` comes with `btconsole` on every platform. **It is new:** pairing and login sessions were tested on real hardware from the Linux client, macOS and an Android phone against one kind of box (BlueZ 5.85, an Intel controller), and those tests found and fixed bugs that had stopped every session after the first. Two other boxes had Bluetooth controller or driver trouble with Low Energy, and the Windows client and most serial adapters are still untested. [docs/BLE.md](docs/BLE.md#what-is-and-isnt-tested) says exactly what was tested and what was found.
+`bleconsole` comes with `btconsole` on every platform.
 
 **A BLE serial adapter** on a switch's or router's console port:
 
@@ -101,7 +101,7 @@ sudo btconsole pairing --now                 # pairing, devices and the passkey 
 laptop$ bleconsole --encrypt nanopi          # the first time, to pair; then: bleconsole nanopi
 ```
 
-A phone connects with any BLE terminal app that knows the Nordic UART Service, one session at a time. `bleconsole` itself, on Linux and macOS, uses an L2CAP channel the server offers next to it: quicker to connect, and several sessions at once. [docs/BLE.md](docs/BLE.md) has the adapters, the differences between the three clients, and how the server works.
+A phone connects with any BLE terminal app that knows the Nordic UART Service, one session at a time. `bleconsole` itself, on Linux and macOS, uses an L2CAP channel the server offers next to it: quicker to connect, and several sessions at once. [docs/BLE.md](docs/BLE.md) has the adapters, the differences between the three clients, how the server works, and troubleshooting.
 
 ## Settings
 
@@ -154,6 +154,7 @@ $ sudo btconsole devices
 
 - **`btconsole devices remove 1`:** that device no longer gets a console, until it pairs again.
 - **`btconsole devices untrust 2`:** takes away "trusted", which btconsole doesn't need (see [Security](#security)).
+- **Which device may log in as whom:** the [access list](#access-list).
 
 ## Security
 
@@ -276,8 +277,8 @@ AB:CD:EF:01:23:45   kim,ops
   - `mitm`: only over a link whose pairing was authenticated (a passkey or a comparison, not Just Works);
   - `nopasswd`: no password: the device is logged in as its one user straight away (`login -f`, as a getty's autologin). Only with a single user name. The device is then the only key, so keep it to devices you'd trust with that account unlocked, and consider `sc` with it;
   - `command=`: this device's sessions run that command instead, the rest of the line, split at spaces. Its users field is `*`: the command decides who gets in.
-- **No file:** every paired device gets in, as before.
-- **A file, but no line for the device** (and no `*` line): refused. So pairing mode on its own no longer gives a new device a console; an administrator has to allow it.
+- **No file:** every paired device gets in.
+- **A file, but no line for the device** (and no `*` line): refused. Pairing mode on its own then gives a new device nothing; an administrator has to allow it.
 - **A line that doesn't parse, or a file that can't be read:** everyone is refused, and the log says which line, until it's fixed. A typo mustn't let anyone in.
 - **Changes count from the next connection;** nothing needs restarting. `btconsole devices remove` takes a device's line out with its pairing; `btconsole devices unlist` takes out only the line.
 - **The same list** is used by `btconsole serve`, `bleconsole serve` and minigatt.
@@ -288,7 +289,7 @@ AB:CD:EF:01:23:45   kim,ops
 
 ## Without BlueZ: minigatt
 
-On a box that is only a console, BlueZ's `bluetoothd` and the D-Bus it needs are most of the Bluetooth stack's size. `minigatt` is a stand-in for it, a single static binary of 120–200 KB (a release build; mips is the largest) that does only what btconsole and bleconsole use:
+On a box that is only a console, BlueZ's `bluetoothd` and the D-Bus it needs are most of the Bluetooth stack's size. `minigatt` is a stand-in for it, a single static binary of 120–200 KB that does only what btconsole and bleconsole use:
 
 - **Pairing:** the kernel pairs. minigatt keeps the keys where bluetoothd keeps them (`/var/lib/bluetooth`), in the same format.
 - **SDP:** bluetoothd's SDP server, so `btconsole serve` publishes its Serial Port record as before.
@@ -306,7 +307,7 @@ minigatt runs on one adapter: `hci0`, unless `MINIGATT_OPTS="--adapter hci1"` (i
 ## More
 
 - **[docs/BLE.md](docs/BLE.md):** bleconsole: the adapters it knows, its clients and its server.
-- **[docs/DESIGN.md](docs/DESIGN.md):** how it works, why not BlueZ's `rfcomm`, and what it was tested on.
+- **[docs/DESIGN.md](docs/DESIGN.md):** how it works, why not BlueZ's `rfcomm`, and the hardware it runs on.
 - **[docs/BUILDING.md](docs/BUILDING.md):** building from source, and making a release.
 
 ## Licence
