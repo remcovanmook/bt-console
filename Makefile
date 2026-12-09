@@ -13,7 +13,7 @@ override CFLAGS += -Wall -Wextra -Wno-unused-parameter -DVERSION='"$(VERSION)"'
 #   DBUS=0     without them
 DBUS      ?= 1
 # What btconsole and bleconsole share: sessions, the terminal loop, the enrolment passkey.
-COMMON    := src/console.c src/enrol.c src/link.c src/linkreport.c src/mgclient.c src/session.c src/sha512crypt.c src/term.c src/util.c
+COMMON    := src/access.c src/console.c src/enrol.c src/link.c src/linkreport.c src/mgclient.c src/session.c src/sha512crypt.c src/term.c src/util.c
 # pairing and devices: over D-Bus with bluetoothd, or without it through minigatt (DBUS=0: only that)
 SRCS      := src/btconsole.c src/pairing.c src/devices.c $(COMMON)
 BLE_SRCS  := src/bleconsole.c src/gatt.c src/telnet.c src/devices.c $(COMMON)
