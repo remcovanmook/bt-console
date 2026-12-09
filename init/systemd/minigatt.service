@@ -6,7 +6,6 @@ ConditionPathExists=!/usr/lib/bluetooth/bluetoothd
 ConditionPathExists=!/usr/libexec/bluetooth/bluetoothd
 ConditionPathExists=!/usr/sbin/bluetoothd
 ConditionPathExists=!/usr/bin/bluetoothd
-Conflicts=bluetooth.service
 
 [Service]
 # MINIGATT_OPTS, e.g. "--adapter hci1"; see minigatt --help
