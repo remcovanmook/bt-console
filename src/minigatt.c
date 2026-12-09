@@ -464,7 +464,7 @@ static int mgmt_cmd(uint16_t op, const void *data, size_t len, const char *what)
 		if (n < 9)
 			continue;
 		if ((buf[0] | buf[1] << 8) <= 2 && (buf[6] | buf[7] << 8) == op) {
-			if (buf[8])
+			if (buf[8] && what)	/* NULL: a failure is expected */
 				logmsg("%s: status 0x%02x", what, buf[8]);
 			memset(mgmt_rsp, 0, sizeof(mgmt_rsp));
 			memcpy(mgmt_rsp, buf + 9, n - 9 > (ssize_t)sizeof(mgmt_rsp) ? sizeof(mgmt_rsp) : (size_t)(n - 9));
@@ -472,7 +472,7 @@ static int mgmt_cmd(uint16_t op, const void *data, size_t len, const char *what)
 		}
 		mgmt_event(buf, n);
 	}
-	logmsg("%s: no answer", what);
+	logmsg("%s: no answer", what ? what : "mgmt");
 	return -1;
 }
 
@@ -518,7 +518,7 @@ static void mgmt_setup(void)
 	mgmt_cmd(0x000f, name, sizeof(name), "name");
 
 	buf[0] = 0;
-	mgmt_cmd(0x003f, buf, 1, "remove advertising");	/* whatever bluetoothd left */
+	mgmt_cmd(0x003f, buf, 1, NULL);	/* whatever bluetoothd left, if anything */
 	advertise(0);
 }
 
