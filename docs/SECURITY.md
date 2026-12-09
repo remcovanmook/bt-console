@@ -3,9 +3,10 @@
 A serial port gives a login prompt to anyone who can plug into it. btconsole gives one only to devices that paired while you had pairing mode open, over an encrypted link. Outside pairing mode the box doesn't show up in scans and accepts no new pairings (bluetoothd's defaults; btconsole doesn't change them). What protects it:
 
 1. **Bonding:** only devices with a stored link key get a session. `btconsole devices` lists them; `btconsole devices remove` revokes one.
-2. **The enrolment passkey,** if you set one: a newly paired device must know it before it gets a login prompt.
-3. **Link encryption,** with keys from that pairing.
-4. **The login password.**
+2. **The access list,** if you have one: which device may log in as whom, and over what kind of link.
+3. **The enrolment passkey,** if you set one: a newly paired device must know it before it gets a login prompt.
+4. **Link encryption,** with keys from that pairing.
+5. **The login password.**
 
 Here is what that does and doesn't protect against.
 
@@ -21,7 +22,7 @@ Here is what that does and doesn't protect against.
 - **Range is further than you think.** A class 2 radio reaches about 10 m to a phone, but an attacker with a directional antenna can be much further away.
 - **The password is the last line of defence.** A paired device, legitimate or not, gets a `login:` prompt. Login attempts are slow: PAM's default delay is about 3 s after a failure, across up to `--max-sessions` sessions. They aren't rate-limited beyond that.
   - **Use strong passwords.**
-  - **Consider keeping `root` out:** for example `pam_access` in `/etc/pam.d/login`. That also covers a real serial console; ssh uses its own PAM service.
+  - **Keep `root` out:** with the access list (`*,!root`, or root only for some devices with `sc`), or with `pam_access` in `/etc/pam.d/login`, which also covers a real serial console.
 - **Every paired device gets the same console unless you say otherwise.** The access list (`/etc/btconsole/access`, [README](../README.md#access-list)) limits a device to some users, keeps root to devices paired with Secure Connections, or refuses a device outright. With a list, a device that paired during pairing mode gets nothing until an administrator allows it, which closes the pairing-mode gap without a passkey. It goes by the device's address, which can't be used without the key from that pairing.
 - **Don't mark devices trusted.** `btconsole` doesn't need it, and `btconsole pairing` doesn't do it. A trusted device may use the box's other Bluetooth profiles without asking: audio, or input devices that act as a keyboard on the box. `btconsole devices` shows which devices are trusted; `btconsole devices untrust` takes trust away. Turn off what you don't use with `bluetoothd --noplugin=input,hog,a2dp,avrcp,network` in the `bluetooth.service` drop-in.
 - **`--insecure` admits any device, paired or not, and doesn't require encryption.** Don't use it outside a lab.
@@ -44,20 +45,21 @@ On the box:
 
 ```
 # btconsole devices
- #  name                 address            console  trusted  connected
- 1  workstation          AA:BB:CC:00:00:01  yes      no       no
- 2  Laptop               AA:BB:CC:00:00:02  yes      yes      yes
+ #  name                 address            console  trusted  connected  access
+ 1  workstation          AA:BB:CC:00:00:01  yes      no       no         *,!root
+ 2  Laptop               AA:BB:CC:00:00:02  yes      yes      yes        remco sc
 ```
 
 **The columns:**
 - **console:** the device has a stored key, so `btconsole serve` lets it in. It shows `passkey` when an enrolment passkey is set and the device hasn't entered it yet.
 - **trusted:** the device may use the box's other Bluetooth profiles without asking (see above). `btconsole` doesn't need trust.
+- **access:** its line in the access list, shown only when there is one: the users it may log in as and its options, or `no (…)` and why when it is refused.
 
 **Commands:**
 - **`btconsole devices untrust 2`:** takes trust away. `untrust --all` does it for every device.
 - **`btconsole devices remove work`:** deletes the bond, so that device no longer gets a console until it pairs again. It asks first; `--yes` skips the question.
-
 - **`btconsole devices enrol 2`:** enrols a device without it entering the passkey.
+- **`btconsole devices allow`, `deny` and `unlist`:** change the access list ([README](../README.md#access-list)).
 
 **Choosing a device:** use a number from the list, the name, a unique part of the name (at least 3 characters), or the address.
 
