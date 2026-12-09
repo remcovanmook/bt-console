@@ -48,7 +48,11 @@ static int fake_mgmt(void)
 		snprintf(path, sizeof(path), "%s/mgmt.log", dir);
 		while ((n = read(sv[1], req, sizeof(req))) >= 6) {
 			log = fopen(path, "a");
-			fprintf(log, "0x%04x\n", req[0] | req[1] << 8);
+			fprintf(log, "0x%04x", req[0] | req[1] << 8);
+			if ((req[0] | req[1] << 8) == 0x003e)	/* the advertisement: its parameters too */
+				for (int i = 6; i < n; i++)
+					fprintf(log, "%s%02x", i == 6 ? " " : "", req[i]);
+			fprintf(log, "\n");
 			fclose(log);
 			memset(rsp, 0, sizeof(rsp));
 			rsp[0] = 0x01;			/* Command Complete */
@@ -136,12 +140,26 @@ static void test_keys(void)
 	CHECK("keys: read back as the kernel takes them", lks[0].type == 7 && lks[0].val[0] == 0xab && !ltks[0].central &&
 	      ltks[0].type == 2 && le64toh(ltks[0].rand) == 12345678901234ULL && ltks[0].addr[6] == BDADDR_LE_PUBLIC);
 	CHECK("keys: bonded", bonded(MAC) && has_keys(MAC, 0) && has_keys(MAC, BDADDR_LE_PUBLIC));
+
+	/* Device Connected: address, type, flags (4), EIR length (2), EIR with the complete name */
+	memset(p, 0, sizeof(p));
+	memcpy(p, mac, 6);
+	p[11] = 10;
+	memcpy(p + 13, "\x09\x09New name", 10);
+	mgmt_event(ev, event(ev, 0x000b, p, 23));
+	CHECK("keys: a bonded device's new name, as bluetoothd stores it", file_has(info, "Name=New name\n"));
+	memcpy(p, "\x01\x02\x03\x04\x05\x06", 6);
+	mgmt_event(ev, event(ev, 0x000b, p, 23));
+	snprintf(v, sizeof(v), "%s/%s/06:05:04:03:02:01", storage, adapter_str);
+	CHECK("keys: ... and no file for a device that isn't bonded", access(v, F_OK) < 0);
 }
 
 /* What minigatt answered the kernel's question with: the opcode of the last command it sent. */
+static char last[128];
+
 static unsigned last_command(void)
 {
-	char path[600], line[16] = "", last[16] = "";
+	char path[600], line[128] = "";
 	FILE *f;
 
 	usleep(100000);
@@ -172,6 +190,9 @@ static void test_pairing(void)
 	CHECK("pairing: no PIN", last_command() == 0x0017);
 	pairing_done("01:02:03:04:05:06");
 	CHECK("pairing: closes at the first pairing", !pair_until && last_command() == 0x003e);
+	/* bluetoothd's of bleconsole serve's: flags connectable and local name, the UUID alone, no scan response */
+	CHECK("pairing: the advertisement bluetoothd makes", !strcmp(last, "0x003e 0141000000000000001200"
+	      "1107" "9ecadc240ee5a9e093f3a3b50100406e\n"));
 }
 
 static const char *hex(const uint8_t *p, size_t n)
@@ -229,10 +250,12 @@ static size_t att(struct conn *c, int peer, const uint8_t *req, size_t n, uint8_
 static void test_att(void)
 {
 	struct conn c = { .sess = -1, .mtu = 23 };
+	char info_path[700];
 	uint8_t rsp[600];
 	int sv[2];
 	size_t n;
 
+	snprintf(info_path, sizeof(info_path), "%s/%s/%s/info", storage, adapter_str, MAC);
 	socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv);
 	c.fd = sv[0];
 	strcpy(c.peer, MAC);
@@ -260,6 +283,14 @@ static void test_att(void)
 	CHECK("att: no such handle", n == 5 && rsp[4] == 0x01);
 	drop(&c, "test over");
 	CHECK("att: a bonded device's subscription is kept", info_get(MAC, "ServiceChanged", "CCC_LE", (char[8]){ 0 }, 8) == 0);
+	close(sv[1]);
+
+	socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv);
+	c = (struct conn){ .fd = sv[0], .sess = -1, .mtu = 517, .bredr = 1 };
+	strcpy(c.peer, MAC);
+	n = att(&c, sv[1], (uint8_t[]){ 0x12, 0x0b, 0x00, 0x02, 0x00 }, 5, rsp);
+	drop(&c, "test over");
+	CHECK("att: over classic, kept apart, as bluetoothd", n == 1 && file_has(info_path, "CCC_BR/EDR=2"));
 	close(sv[1]);
 }
 

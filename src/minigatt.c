@@ -48,7 +48,7 @@
 #define MAX_KEYS		32
 #define ATT_MTU_MAX		517	/* bluetoothd's: BT_ATT_MAX_LE_MTU */
 
-static int mgmt = -1, att_fd = -1, sdp_fd = -1, sdp_unix = -1;
+static int mgmt = -1, att_fd = -1, att_br_fd = -1, sdp_fd = -1, sdp_unix = -1;
 #define MAX_SDP_CLIENTS	8
 static struct { int fd, local; uint16_t mtu; } sdp_clients[MAX_SDP_CLIENTS];	/* on PSM 1 and /run/sdp */
 #define MAX_HOLDS	16	/* listeners for what is held and refused (hold_listen) */
@@ -297,20 +297,25 @@ static void load_keys(void)
 	closedir(d);
 }
 
-/* What the kernel called the devices that connected lately, for the Name in a new device's file. */
+/*
+ * What the kernel called the devices that connected lately, for the Name in a bonded device's
+ * file: written when it differs, as bluetoothd's btd_device_device_set_name() does. An LE link
+ * brings no name (bluetoothd reads it over GATT, profiles/gap); a classic one does.
+ */
 static struct { char peer[18], name[64]; } names[8];
 static int next_name;
 
 static void store_name(const char *peer)
 {
-	char v[8];
-	int i;
+	char v[64];
+	int i, had = info_get(peer, "General", "Name", v, sizeof(v)) == 0;
 
-	if (info_get(peer, "General", "Name", v, sizeof(v)) == 0)
-		return;
-	for (i = 0; i < 8; i++)
-		if (!strcmp(names[i].peer, peer) && names[i].name[0])
-			info_set(peer, "General", "Name", names[i].name);
+	for (i = next_name + 7; i > next_name - 1; i--)	/* the latest first */
+		if (!strcmp(names[i % 8].peer, peer) && names[i % 8].name[0]) {
+			if (!had || strcmp(v, names[i % 8].name))
+				info_set(peer, "General", "Name", names[i % 8].name);
+			return;
+		}
 }
 
 /* ---- the management socket ---- */
@@ -427,6 +432,8 @@ static void mgmt_event(const uint8_t *buf, ssize_t n)
 				snprintf(names[next_name].name, sizeof(names[0].name), "%.*s", p[i] - 1, (const char *)p + i + 2);
 				next_name = (next_name + 1) % 8;
 			}
+		if (has_keys(who, 0) || has_keys(who, 1))
+			store_name(who);
 		break;
 	}
 	case 0x000c:
@@ -501,8 +508,7 @@ static void mgmt_setup(void)
 	mgmt_cmd(0x0006, (uint8_t[3]){ 0 }, 3, "discoverable off");
 	mgmt_cmd(0x0018, &io, 1, "io capability");
 	memset(name, 0, sizeof(name));
-	snprintf((char *)name, 249, "%s", dev_name);
-	snprintf((char *)name + 249, 11, "%.10s", dev_name);
+	snprintf((char *)name, 249, "%s", dev_name);	/* no short name, as bluetoothd's set_name() */
 	mgmt_cmd(0x000f, name, sizeof(name), "name");
 
 	buf[0] = 0;
@@ -511,38 +517,18 @@ static void mgmt_setup(void)
 }
 
 /*
- * The advertisement: connectable, with the service and the name. Discoverable (the flag the kernel
- * puts in) only while the adapter is, as bluetoothd's get_adv_flags() does.
+ * The advertisement bluetoothd makes of bleconsole serve's (Type peripheral, the service's UUID,
+ * Includes local-name): the UUID alone, and flags connectable, discoverable while the adapter is,
+ * and local name (0x40), with which the kernel puts the adapter's name in the scan response,
+ * shortened if it doesn't fit (advertising.c: get_adv_flags(), generate_scan_rsp()).
  */
 static void advertise(int discoverable)
 {
-	static const uint8_t nus[16] = { 0x9e, 0xca, 0xdc, 0x24, 0x0e, 0xe5, 0xa9, 0xe0, 0x93, 0xf3, 0xa3, 0xb5, 0x01, 0x00, 0x40, 0x6e };
-	uint8_t buf[80];
-	size_t len;
+	uint8_t buf[11 + 18] = { 1, 0x01 | (discoverable ? 0x02 : 0) | 0x40, 0, 0, 0, 0, 0, 0, 0, 18, 0,
+				 17, 0x07, 0x9e, 0xca, 0xdc, 0x24, 0x0e, 0xe5, 0xa9, 0xe0, 0x93, 0xf3, 0xa3, 0xb5,
+				 0x01, 0x00, 0x40, 0x6e };	/* instance 1, flags, ..., advert length 18: the UUID */
 
-	/*
-	 * 31 bytes: the kernel's flags (3), the service's UUID (18), and what is left for the name: 8
-	 * characters, so that a scan that misses the scan response still learns who this is. The whole
-	 * name goes in the scan response. (With the kernel's own name flag, 0x40, it is there only.)
-	 */
-	{
-		size_t nl = strlen(dev_name), sl = nl > 8 ? 8 : nl, fl = nl > 29 ? 29 : nl;
-		uint8_t *d = buf + 11;
-
-		memset(buf, 0, 11);
-		buf[0] = 1;				/* instance */
-		buf[1] = 0x01 | (discoverable ? 0x02 : 0);	/* connectable, discoverable */
-		*d++ = 17; *d++ = 0x07;
-		memcpy(d, nus, 16); d += 16;
-		*d++ = sl + 1; *d++ = sl < nl ? 0x08 : 0x09;	/* shortened, or complete */
-		memcpy(d, dev_name, sl); d += sl;
-		buf[9] = d - (buf + 11);
-		*d++ = fl + 1; *d++ = 0x09;
-		memcpy(d, dev_name, fl); d += fl;
-		buf[10] = fl + 2;
-		len = d - buf;
-	}
-	if (mgmt_cmd(0x003e, buf, len, "advertising") == 0)
+	if (mgmt_cmd(0x003e, buf, sizeof(buf), "advertising") == 0)
 		logmsg("hci%u: advertising as %s%s", hci_index, dev_name, discoverable ? ", discoverable" : "");
 }
 
@@ -784,9 +770,12 @@ struct conn {
 	pid_t pid;
 	uint16_t mtu;
 	uint16_t sc_ccc, sc_stored;	/* its Service Changed CCC, and what its info file has */
-	uint8_t subscribed, cli_feat;
+	uint8_t subscribed, cli_feat, bredr;	/* bredr: on PSM 31 over classic, not on LE */
 	char peer[18];
 };
+
+/* bluetoothd keeps a Service Changed subscription for each bearer (device.c: store_services) */
+#define CCC_KEY(c)	((c)->bredr ? "CCC_BR/EDR" : "CCC_LE")
 
 static struct conn conns[MAX_CONNS];
 static char **command;
@@ -1045,6 +1034,8 @@ static pid_t run_session(int fd, const char *peer, int others)
 	sigprocmask(SIG_BLOCK, &block, NULL);
 	close(mgmt);		/* this process is the session only: none of the daemon's sockets */
 	close(att_fd);
+	if (att_br_fd >= 0)
+		close(att_br_fd);
 	close(sdp_fd);
 	if (sdp_unix >= 0)
 		close(sdp_unix);
@@ -1097,7 +1088,7 @@ static void drop(struct conn *c, const char *why)
 	logmsg("%s: %s", c->peer, why);
 	/* a bonded device's Service Changed subscription outlives the connection (att_disconnected()) */
 	if (c->sc_ccc && c->sc_ccc != c->sc_stored && bonded(c->peer))
-		info_set_num(c->peer, "ServiceChanged", "CCC_LE", c->sc_ccc);
+		info_set_num(c->peer, "ServiceChanged", CCC_KEY(c), c->sc_ccc);
 	if (c->pid > 0)
 		kill(c->pid, SIGTERM);
 	if (c->sess >= 0)
@@ -1113,7 +1104,7 @@ static void drop(struct conn *c, const char *why)
  * (btd_gatt_database_restore_svc_chng_ccc). That is what makes a client look again after the
  * daemon changed, and so also after bluetoothd and this took over from each other.
  */
-static char told[MAX_KEYS][18];
+static struct { char peer[18]; uint8_t bredr; } told[2 * MAX_KEYS];
 static int n_told;
 
 static void att_connected(struct conn *c)
@@ -1121,18 +1112,20 @@ static void att_connected(struct conn *c)
 	char v[16];
 	int i;
 
-	if (info_get(c->peer, "ServiceChanged", "CCC_LE", v, sizeof(v)) == 0)
+	if (info_get(c->peer, "ServiceChanged", CCC_KEY(c), v, sizeof(v)) == 0)
 		c->sc_ccc = c->sc_stored = atoi(v);
 	for (i = 0; i < n_told; i++)
-		if (!strcmp(told[i], c->peer))
+		if (!strcmp(told[i].peer, c->peer) && told[i].bredr == c->bredr)
 			return;
 	if (c->sc_ccc & 2) {
 		uint8_t ind[7] = { 0x1d, h_sc & 0xff, h_sc >> 8, 0x01, 0x00, 0xff, 0xff };
 
 		if (write(c->fd, ind, 7) < 0) { }
 	}
-	if (n_told < MAX_KEYS)
-		snprintf(told[n_told++], 18, "%s", c->peer);
+	if (n_told < 2 * MAX_KEYS) {
+		snprintf(told[n_told].peer, 18, "%s", c->peer);
+		told[n_told++].bredr = c->bredr;
+	}
 }
 
 static void att_pdu(struct conn *c, const uint8_t *p, ssize_t n)
@@ -1968,17 +1961,64 @@ static void chan_accept(void)
 	close(c);
 }
 
-static int att_listen(void)
+/*
+ * The ATT channel on LE, or ATT over classic on PSM 31, as bluetoothd's btd_gatt_database_new()
+ * listens: security medium, MTU 517. Over classic the L2CAP MTU is the ATT MTU, with no exchange
+ * (shared/att.c). Classic is no reason not to start: -1 then, and the kernel refuses PSM 31.
+ */
+static int att_listen(int bredr)
 {
-	struct sockaddr_l2 a = { .l2_family = AF_BLUETOOTH, .l2_cid = htole16(4), .l2_bdaddr = adapter,
-				 .l2_bdaddr_type = BDADDR_LE_PUBLIC };
+	struct sockaddr_l2 a = { .l2_family = AF_BLUETOOTH, .l2_bdaddr = adapter };
+	struct bt_security sec = { .level = BT_SECURITY_MEDIUM };
+	struct l2cap_options o;
+	socklen_t ol = sizeof(o);
 	int fd = socket(AF_BLUETOOTH, SOCK_SEQPACKET | SOCK_CLOEXEC, BTPROTO_L2CAP);
 
-	if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0 || listen(fd, 4) < 0) {
-		logmsg("ATT channel: %s", strerror(errno));
+	if (bredr) {
+		a.l2_psm = htole16(31);
+		a.l2_bdaddr_type = BDADDR_BREDR;
+	} else {
+		a.l2_cid = htole16(4);
+		a.l2_bdaddr_type = BDADDR_LE_PUBLIC;
+	}
+	if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0 ||
+	    (bredr && (setsockopt(fd, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec)) < 0 ||
+		       getsockopt(fd, SOL_L2CAP, L2CAP_OPTIONS, &o, &ol) < 0 ||
+		       (o.imtu = o.omtu = ATT_MTU_MAX, setsockopt(fd, SOL_L2CAP, L2CAP_OPTIONS, &o, sizeof(o))) < 0)) ||
+	    listen(fd, 4) < 0) {
+		logmsg("ATT %s: %s", bredr ? "over classic (PSM 31)" : "channel", strerror(errno));
+		if (bredr) {
+			if (fd >= 0)
+				close(fd);
+			return -1;
+		}
 		exit(1);
 	}
 	return fd;
+}
+
+/* A device opened ATT on one of them: a connection, with the MTU over classic from L2CAP. */
+static void att_accept(int lfd, int bredr)
+{
+	struct sockaddr_l2 peer;
+	struct l2cap_options o;
+	socklen_t len = sizeof(peer), ol = sizeof(o);
+	int c = accept4(lfd, (struct sockaddr *)&peer, &len, SOCK_CLOEXEC), i;
+
+	for (i = 0; i < MAX_CONNS && conns[i].fd >= 0; i++)
+		;
+	if (c < 0)
+		return;
+	if (i == MAX_CONNS) {
+		close(c);
+		return;
+	}
+	conns[i] = (struct conn){ .fd = c, .sess = -1, .mtu = 23, .bredr = bredr };
+	if (bredr && getsockopt(c, SOL_L2CAP, L2CAP_OPTIONS, &o, &ol) == 0)
+		conns[i].mtu = o.omtu < 23 ? 23 : o.omtu > ATT_MTU_MAX ? ATT_MTU_MAX : o.omtu;
+	ba2str(&peer.l2_bdaddr, conns[i].peer);
+	logmsg("%s: ATT channel open%s", conns[i].peer, bredr ? " (classic)" : "");
+	att_connected(&conns[i]);
 }
 
 int main(int argc, char **argv)
@@ -2019,19 +2059,21 @@ int main(int argc, char **argv)
 	       ll_privacy ? "" : " (no LL Privacy: GAP has 5 handles)");
 	if (psm)
 		chan_fd = chan_listen();
-	att = att_fd = att_listen();
+	att = att_fd = att_listen(0);
+	att_br_fd = att_listen(1);
 	sdp = sdp_fd = sdp_listen();
 	sdp_records();
 	hold_listen();
 	ctl_listen();
-	logmsg("minigatt: GATT on the ATT channel, SDP %s", sdp >= 0 ? "on PSM 1 and /run/sdp" : "not available");
+	logmsg("minigatt: GATT on the ATT channel%s, SDP %s", att_br_fd >= 0 ? " and PSM 31" : "", sdp >= 0 ? "on PSM 1 and /run/sdp" : "not available");
 
 	for (;;) {
 		/* the listeners, the SDP clients, two for each ATT connection, control, then the holds */
-		enum { B = 5 + MAX_SDP_CLIENTS, C = B + 2 * MAX_CONNS, H = C + 2 };
+		enum { B = 6 + MAX_SDP_CLIENTS, C = B + 2 * MAX_CONNS, H = C + 2 };
 		struct pollfd fds[H + MAX_HOLDS] = {
 			{ .fd = mgmt, .events = POLLIN }, { .fd = att, .events = POLLIN }, { .fd = sdp, .events = POLLIN },
 			{ .fd = chan_fd, .events = POLLIN }, { .fd = sdp_unix, .events = POLLIN },
+			{ .fd = att_br_fd, .events = POLLIN },
 		};
 		pid_t pid;
 		uint8_t buf[1024];
@@ -2042,7 +2084,7 @@ int main(int argc, char **argv)
 			fds[B + 1 + 2 * i] = (struct pollfd){ .fd = conns[i].subscribed ? conns[i].sess : -1, .events = POLLIN };
 		}
 		for (i = 0; i < MAX_SDP_CLIENTS; i++)
-			fds[5 + i] = (struct pollfd){ .fd = sdp_clients[i].fd, .events = POLLIN };
+			fds[6 + i] = (struct pollfd){ .fd = sdp_clients[i].fd, .events = POLLIN };
 		for (i = 0; i < n_holds; i++)
 			fds[H + i] = (struct pollfd){ .fd = holds[i].fd, .events = POLLIN };
 		fds[C] = (struct pollfd){ .fd = ctl_fd, .events = POLLIN };
@@ -2076,28 +2118,16 @@ int main(int argc, char **argv)
 			chan_accept();
 		if (fds[0].revents && (n = read(mgmt, buf, sizeof(buf))) >= 6)
 			mgmt_event(buf, n);
-		if (fds[1].revents) {
-			struct sockaddr_l2 peer;
-			socklen_t len = sizeof(peer);
-			int c = accept4(att, (struct sockaddr *)&peer, &len, SOCK_CLOEXEC);
-
-			for (i = 0; i < MAX_CONNS && conns[i].fd >= 0; i++)
-				;
-			if (c >= 0 && i < MAX_CONNS) {
-				conns[i] = (struct conn){ .fd = c, .sess = -1, .mtu = 23 };
-				ba2str(&peer.l2_bdaddr, conns[i].peer);
-				logmsg("%s: ATT channel open", conns[i].peer);
-				att_connected(&conns[i]);
-			} else if (c >= 0) {
-				close(c);
-			}
-		}
+		if (fds[1].revents)
+			att_accept(att, 0);
+		if (fds[5].revents)
+			att_accept(att_br_fd, 1);
 		if (fds[2].revents)
 			sdp_accept(sdp, 0);
 		if (fds[4].revents)
 			sdp_accept(sdp_unix, 1);
 		for (i = 0; i < MAX_SDP_CLIENTS; i++)
-			if (fds[5 + i].revents && sdp_clients[i].fd == fds[5 + i].fd)
+			if (fds[6 + i].revents && sdp_clients[i].fd == fds[6 + i].fd)
 				sdp_client(i);
 		for (i = 0; i < MAX_CONNS; i++) {
 			struct conn *c = &conns[i];
