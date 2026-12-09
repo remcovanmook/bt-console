@@ -11,6 +11,7 @@
 #define HANDLE_FILE handle_file
 static char handle_file[600];
 #include "../src/minigatt.c"
+#include "../src/access.h"
 #undef main
 
 static int fails;
@@ -643,6 +644,114 @@ static void test_link(void)
 	}
 }
 
+/* The access list (src/access.c): parsing, the first match, users, link needs, and editing. */
+static void test_access(void)
+{
+	char file[600], buf[64];
+	struct access_rule r;
+	struct link_info sc = { 0, 1, 1, 0, 16 }, legacy = { 0, 1, 0, 0, 16 };
+	FILE *f;
+
+	snprintf(file, sizeof(file), "%s/access-test", dir);
+	unlink(file);
+	CHECK("access: no file lets everyone in", access_lookup(file, "AA:BB:CC:DD:EE:FF", &r) == 1 &&
+	      !r.prompt && !r.deny && !r.command[0] && access_user_ok(&r, "root"));
+	CHECK("access: no file, nothing in the list", access_describe(file, "AA:BB:CC:DD:EE:FF", buf, sizeof(buf)) == NULL);
+
+	f = fopen(file, "w");
+	fputs("# device            users        options\n"
+	      "\n"
+	      "ab:cd:ef:01:23:45   remco,ops\n"
+	      "11:22:33:44:55:66   remco        sc   # only Secure Connections\n"
+	      "22:33:44:55:66:77   *            command=/usr/bin/picocom -b 115200 /dev/ttyUSB0  \n"
+	      "33:44:55:66:77:88   -\n"
+	      "AB:CD:EF:01:23:45   -            # never reached: the first line counts\n"
+	      "*                   *,!root\n", f);
+	fclose(f);
+	CHECK("access: a listed device", access_lookup(file, "AB:CD:EF:01:23:45", &r) == 1 && r.prompt &&
+	      !r.forced[0] && r.line == 3);
+	CHECK("access: its users, and not others", access_user_ok(&r, "remco") && access_user_ok(&r, "ops") &&
+	      !access_user_ok(&r, "root") && !access_user_ok(&r, "remc"));
+	CHECK("access: one name is forced", access_lookup(file, "11:22:33:44:55:66", &r) == 1 &&
+	      !strcmp(r.forced, "remco") && r.sc && !r.mitm);
+	CHECK("access: sc wants a Secure Connections link", access_link_ok(&r, &sc, buf, sizeof(buf)) &&
+	      !access_link_ok(&r, &legacy, buf, sizeof(buf)));
+	{
+		struct link_info unknown = LINK_UNKNOWN;
+		char why[160];
+
+		CHECK("access: and an unknown link isn't one", !access_link_ok(&r, &unknown, why, sizeof(why)) &&
+		      strstr(why, "doesn't say"));
+	}
+	CHECK("access: command= takes the rest of the line", access_lookup(file, "22:33:44:55:66:77", &r) == 1 &&
+	      !r.prompt && !strcmp(r.command, "/usr/bin/picocom -b 115200 /dev/ttyUSB0"));
+	CHECK("access: - refuses", access_lookup(file, "33:44:55:66:77:88", &r) == 0 && r.deny && strstr(r.why, "line 6"));
+	CHECK("access: * for the rest", access_lookup(file, "99:99:99:99:99:99", &r) == 1 && r.prompt &&
+	      access_user_ok(&r, "remco") && !access_user_ok(&r, "root"));
+	CHECK("access: names a login wouldn't take aren't users", !access_user_ok(&r, "-froot") &&
+	      !access_user_ok(&r, "a b") && !access_user_ok(&r, "") && access_user_ok(&r, "host$"));
+	CHECK("access: the list says so", !strcmp(access_describe(file, "33:44:55:66:77:88", buf, sizeof(buf)), "no (refused)") &&
+	      !strcmp(access_describe(file, "11:22:33:44:55:66", buf, sizeof(buf)), "remco sc"));
+
+	f = fopen(file, "w");
+	fputs("ab:cd:ef:01:23:45   remco\n", f);
+	fclose(f);
+	CHECK("access: a file without a line for it refuses", access_lookup(file, "99:99:99:99:99:99", &r) == 0 &&
+	      strstr(r.why, "not on the access list"));
+
+	f = fopen(file, "w");
+	fputs("ab:cd:ef:01:23:45   remco\n"
+	      "*                   *\n"
+	      "11:22:33:44:55:66   remco  sudo\n", f);
+	fclose(f);
+	CHECK("access: a bad line anywhere refuses everyone", access_lookup(file, "AB:CD:EF:01:23:45", &r) == 0 &&
+	      strstr(r.why, "line 3") && strstr(r.why, "sudo"));
+	{
+		static const char *bad[] = {
+			"ab:cd:ef:01:23:45\n", "ab:cd:ef:01:23   *\n", "ab:cd:ef:01:23:45  !root\n",
+			"ab:cd:ef:01:23:45  remco,\n", "ab:cd:ef:01:23:45  -root\n", "ab:cd:ef:01:23:45  remco  command=x\n",
+			"ab:cd:ef:01:23:45  *  command=\n", "ab:cd:ef:01:23:45  a;b\n",
+			"ab:cd:ef:01:23:45  *  nopasswd\n", "ab:cd:ef:01:23:45  remco,ops  nopasswd\n",
+			"ab:cd:ef:01:23:45  *,!root  nopasswd\n", "ab:cd:ef:01:23:45  -  nopasswd\n",
+		};
+		size_t i;
+		int all = 1;
+
+		for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+			f = fopen(file, "w");
+			fputs(bad[i], f);
+			fclose(f);
+			if (access_lookup(file, "AB:CD:EF:01:23:45", &r) != 0 || r.line != 0) {
+				printf("      accepted: %s", bad[i]);
+				all = 0;
+			}
+		}
+		CHECK("access: lines that don't parse", all);
+	}
+
+	/* btconsole devices allow / deny / unlist */
+	unlink(file);
+	CHECK("access: allow makes the file", access_set(file, "*", "*,!root", NULL) == 0 &&
+	      access_set(file, "AB:CD:EF:01:23:45", "remco", "sc") == 0 &&
+	      file_has(file, "AB:CD:EF:01:23:45   remco        sc\n*                   *,!root\n"));
+	CHECK("access: a device's line goes before *", access_lookup(file, "AB:CD:EF:01:23:45", &r) == 1 &&
+	      !strcmp(r.forced, "remco") && r.line < 5);
+	CHECK("access: allow again replaces it", access_set(file, "ab:cd:ef:01:23:45", "*", "command=/bin/sh") == 0 &&
+	      access_lookup(file, "AB:CD:EF:01:23:45", &r) == 1 && !strcmp(r.command, "/bin/sh") && !file_has(file, "remco"));
+	CHECK("access: deny", access_set(file, "AB:CD:EF:01:23:45", "-", NULL) == 0 &&
+	      access_lookup(file, "AB:CD:EF:01:23:45", &r) == 0 && r.deny);
+	CHECK("access: unlist", access_unset(file, "AB:CD:EF:01:23:45") == 1 && access_unset(file, "AB:CD:EF:01:23:45") == 0 &&
+	      access_lookup(file, "AB:CD:EF:01:23:45", &r) == 1 && access_user_ok(&r, "remco") && !access_user_ok(&r, "root"));
+	CHECK("access: nopasswd with one user", access_set(file, "AB:CD:EF:01:23:45", "remco", "sc nopasswd") == 0 &&
+	      access_lookup(file, "AB:CD:EF:01:23:45", &r) == 1 && r.nopasswd && r.sc && !strcmp(r.forced, "remco") &&
+	      !strcmp(access_describe(file, "AB:CD:EF:01:23:45", buf, sizeof(buf)), "remco sc nopasswd"));
+	CHECK("access: and not without one", access_set(file, "AB:CD:EF:01:23:45", "remco,ops", "nopasswd") < 0 &&
+	      access_lookup(file, "AB:CD:EF:01:23:45", &r) == 1 && r.nopasswd);
+	CHECK("access: a bad line isn't written", access_set(file, "AB:CD:EF:01:23:45", "a;b", NULL) < 0 &&
+	      access_lookup(file, "AB:CD:EF:01:23:45", &r) == 1);
+	unlink(file);
+}
+
 int main(void)
 {
 	snprintf(dir, sizeof(dir), "%s", getenv("T") ? getenv("T") : "/tmp/minigatt-test");
@@ -665,6 +774,7 @@ int main(void)
 	test_setup();
 	test_links();
 	test_link();
+	test_access();
 	printf(fails ? "%d failed\n" : "all passed\n", fails);
 	return fails != 0;
 }

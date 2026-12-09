@@ -161,7 +161,7 @@ Compare it with a serial console: a serial port gives a login prompt to anyone w
 
 - **Closed by default:** outside pairing mode the box doesn't show up in scans and accepts no new pairings. A device needs a bond made while pairing mode was open, which takes an administrator or someone pressing the box's button.
 - **Encrypted:** the keys come from the pairing. With Secure Connections, recording the pairing or the session gives a listener nothing; see [Encryption](#encryption) for when that isn't so, and how you can tell.
-- **Then the password:** every session starts at the system's own `login:`. An optional [enrolment passkey](#enrolment-passkey) adds a gate before it.
+- **Then the password:** every session starts at the system's own `login:`. An optional [enrolment passkey](#enrolment-passkey) adds a gate before it, and an optional [access list](#access-list) says which device may log in as whom.
 - **The weak moment is pairing:** the box has no screen to confirm a code on, so the pairing itself isn't authenticated. An attacker in radio range who actively interferes during the 2 minutes you open could get in the middle. Open pairing mode when you mean to pair, and check `btconsole devices` afterwards.
 - **A forgotten session stays logged in** until the link drops. Set `--idle-timeout` to log it out after a while without input.
 - **Bluetooth is code that radio can reach:** keep the kernel and the controller's firmware current.
@@ -239,6 +239,50 @@ nanopi login:
 - **Only a hash is stored:** SHA-512-crypt in `/etc/btconsole/passkey`. The enrolled devices are in `/var/lib/btconsole/enrolled`.
 - **Enrol a device without the passkey:** `btconsole devices enrol NAME`. `btconsole devices remove` drops an enrolment along with the pairing.
 - **What it's for:** a stranger who pairs during the window. A stranger can keep reconnecting and guessing, so use a passphrase rather than a short code. (An attacker who got into the middle of the pairing itself already has the link, passkey or not.)
+
+### Access list
+
+Without one, every paired device gets the same `login:` prompt. The access list, `/etc/btconsole/access`, decides per device: which users it may log in as, whether it must have paired with Secure Connections, or that it gets a command instead of a login. A device's address is a sound thing to go by here: without the key from its pairing, no one else can use it.
+
+```
+$ sudo btconsole devices allow "Kim's MacBook" --users kim,ops    # only these; root isn't one
+$ sudo btconsole devices allow 11:22:33:44:55:66 --users remco --sc  # remco, no name prompt; Secure Connections only
+$ sudo btconsole devices allow my-phone --users remco --nopasswd --sc  # remco, no password either
+$ sudo btconsole devices allow lab-tablet --command "/usr/bin/picocom -b 115200 /dev/ttyUSB0"
+$ sudo btconsole devices deny old-laptop
+$ sudo btconsole devices allow "*" --users "*,!root"   # every other device: anyone but root
+$ btconsole devices                                    # the access column shows each device's line
+```
+
+It's a plain file, one line per device, and the first line that matches counts:
+
+```
+# device            users        options
+AB:CD:EF:01:23:45   kim,ops
+11:22:33:44:55:66   remco        sc
+22:33:44:55:66:77   *            command=/usr/bin/picocom -b 115200 /dev/ttyUSB0
+33:44:55:66:77:88   -
+*                   *,!root
+```
+
+- **users:**
+  - `*`: anyone, with the system's usual login, as without the list;
+  - names: btconsole asks the user name itself and hands only an allowed one to `login`, which asks the password. A name that isn't allowed gets `Login incorrect`, as a wrong password does; the log says which it was;
+  - one name: that user, with no name prompt;
+  - `*,!root`: anyone but those;
+  - `-`: no console for this device.
+- **options:**
+  - `sc`: only over a link paired with Secure Connections;
+  - `mitm`: only over a link whose pairing was authenticated (a passkey or a comparison, not Just Works);
+  - `nopasswd`: no password: the device is logged in as its one user straight away (`login -f`, as a getty's autologin). Only with a single user name. The device is then the only key, so keep it to devices you'd trust with that account unlocked, and consider `sc` with it;
+  - `command=`: this device's sessions run that command instead, the rest of the line, split at spaces. Its users field is `*`: the command decides who gets in.
+- **No file:** every paired device gets in, as before.
+- **A file, but no line for the device** (and no `*` line): refused. So pairing mode on its own no longer gives a new device a console; an administrator has to allow it.
+- **A line that doesn't parse, or a file that can't be read:** everyone is refused, and the log says which line, until it's fixed. A typo mustn't let anyone in.
+- **Changes count from the next connection;** nothing needs restarting. `btconsole devices remove` takes a device's line out with its pairing; `btconsole devices unlist` takes out only the line.
+- **The same list** is used by `btconsole serve`, `bleconsole serve` and minigatt.
+- **User names need a login.** Lines with names need sessions that run the system's login (no command after `--` on `btconsole serve`), and `login` installed; otherwise the device is refused, and the log says why. On OpenWrt that means busybox's `login`, not the root shell `login.sh` gives.
+- **Order of the gates:** the access list first, then the [enrolment passkey](#enrolment-passkey), then the password.
 
 [docs/SECURITY.md](docs/SECURITY.md) covers the details: known Bluetooth attacks, range, and what "trusted" means.
 

@@ -21,6 +21,7 @@
 #include <termios.h>
 #include <unistd.h>
 
+#include "access.h"
 #include "enrol.h"
 #include "link.h"
 #include "session.h"
@@ -53,12 +54,82 @@ char **default_command(void)
 
 /* ---- one console session: getty on a pty, relayed to the RFCOMM socket ---- */
 
-static void exec_command(char **command, const char *pty_path)
+static const char *const login_paths[] = { "/bin/login", "/usr/bin/login", "/sbin/login" };
+
+static const char *find_login(void)
+{
+	size_t i;
+
+	for (i = 0; i < sizeof(login_paths) / sizeof(login_paths[0]); i++)
+		if (access(login_paths[i], X_OK) == 0)
+			return login_paths[i];
+	return NULL;
+}
+
+/*
+ * An access list line with user names (access.c): ask the name here, as a getty would, and hand
+ * only an allowed one to login(1), which asks the password. A name that isn't allowed gets the
+ * same "Login incorrect" as a wrong password; the log says which it was. LOGFD: the server's log.
+ */
+static void login_as(const struct access_rule *r, const char *peer, const char *login, int logfd)
+{
+	char host[256] = "", name[128];
+	struct termios t;
+	int tries = 0;
+
+	if (tcgetattr(STDIN_FILENO, &t) == 0) {
+		t.c_lflag |= ICANON | ECHO | ECHOE | ECHOK | ISIG;
+		t.c_iflag |= ICRNL;
+		t.c_oflag |= OPOST | ONLCR;
+		tcsetattr(STDIN_FILENO, TCSANOW, &t);
+	}
+	gethostname(host, sizeof(host) - 1);
+	if (r->forced[0]) {
+		snprintf(name, sizeof(name), "%s", r->forced);
+	} else {
+		for (;;) {
+			char *nl;
+
+			printf("\n%s login: ", host);
+			fflush(stdout);
+			if (!fgets(name, sizeof(name), stdin))
+				_exit(0);
+			nl = strchr(name, '\n');
+			if (nl)
+				*nl = 0;
+			if (!name[0])
+				continue;	/* Enter on its own: ask again, as a getty does */
+			if (access_user_ok(r, name))
+				break;
+			if (access_valid_user(name))
+				dprintf(logfd, "%s: user %s isn't allowed from this device (access list line %d)\n",
+					peer, name, r->line);
+			else
+				dprintf(logfd, "%s: not a user name: refused\n", peer);
+			sleep(3);
+			printf("\nLogin incorrect\n");
+			if (++tries >= 3)
+				_exit(0);
+		}
+	}
+	if (r->nopasswd) {
+		/* the access list vouches for this device: no password (login -f, as a getty's autologin) */
+		dprintf(logfd, "%s: logged in as %s without a password (access list line %d)\n", peer, name, r->line);
+		execl(login, "login", "-p", "-f", name, (char *)NULL);
+	} else {
+		dprintf(logfd, "%s: login as %s\n", peer, name);
+		execl(login, "login", "-p", name, (char *)NULL);
+	}
+	dprintf(logfd, "exec %s: %s\n", login, strerror(errno));
+	_exit(127);
+}
+
+static void exec_command(char **command, const char *pty_path, const struct access_rule *users, const char *peer)
 {
 	const char *pty_name = pty_path + strlen("/dev/");
 	char *argv[64];
 	sigset_t none;
-	int i;
+	int i, logfd = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 3);
 
 	for (i = 0; command[i] && i < 63; i++)
 		argv[i] = strcmp(command[i], "{pty}") ? command[i] : (char *)pty_name;
@@ -83,6 +154,8 @@ static void exec_command(char **command, const char *pty_path)
 		if (i > STDERR_FILENO)
 			close(i);
 	}
+	if (users)
+		login_as(users, peer, find_login(), logfd);
 	execv(argv[0], argv);
 	logmsg("exec %s: %s", argv[0], strerror(errno));
 	_exit(127);
@@ -250,12 +323,39 @@ pong:
 	return 1;
 }
 
+/* Refused: say so to the client (MSG), say why in the log (WHY), and end. */
+static void __attribute__((noreturn)) deny(int sk, const char *peer, const char *why, const char *msg)
+{
+	char line[200];
+	int len = snprintf(line, sizeof(line), "\r\n[%s] %s\r\n", prog, msg);
+
+	logmsg("%s: refused: %s", peer, why);
+	write_all(sk, line, len);
+	sleep(1);		/* let it arrive before the link goes */
+	shutdown(sk, SHUT_RDWR);
+	_exit(0);
+}
+
+/* command= from the access list: split at spaces (no quoting), in place. */
+static void split_command(char *s, char **argv, int max)
+{
+	int n = 0;
+	char *save = NULL, *w;
+
+	for (w = strtok_r(s, " \t", &save); w && n < max - 1; w = strtok_r(NULL, " \t", &save))
+		argv[n++] = w;
+	argv[n] = NULL;
+}
+
 void session(int sk, const char *peer, const char *link, char **command, int sessions)
 {
 	struct winsize ws = { .ws_row = 24, .ws_col = 80 };
 	struct csi_scan in_scan = { .hold = 1 }, out_scan = { .hold = 0 };
 	struct sess st = { .peer = peer };
 	char buf[4096], pts[64], pre[256];
+	struct access_rule rule;
+	const struct access_rule *users = NULL;
+	static char *own_argv[64];
 	ssize_t npre = 0;
 	uint8_t fbuf[sizeof(buf) + CSI_SCAN_SLACK];
 	long probe_end = 0, last_input = now_ms(), first_end = first_input_ms ? last_input + first_input_ms : 0;
@@ -277,6 +377,31 @@ void session(int sk, const char *peer, const char *link, char **command, int ses
 		int len = snprintf(osc, sizeof(osc), LINK_OSC "%s\a", link);
 
 		write_all(sk, osc, len);
+	}
+
+	/* The access list: may this device have a console, and which (access.c)? */
+	if (access_lookup(ACCESS_FILE, peer, &rule)) {
+		struct link_info li = LINK_UNKNOWN;
+		char why[160];
+
+		if (link)
+			link_parse(link, &li);
+		if (!access_link_ok(&rule, &li, why, sizeof(why)))
+			deny(sk, peer, why, "This console needs a better pairing from this device.");
+		if (rule.command[0]) {
+			split_command(rule.command, own_argv, sizeof(own_argv) / sizeof(own_argv[0]));
+			command = own_argv;
+		} else if (rule.prompt) {
+			if (command != default_command())
+				deny(sk, peer, "the access list names users, but sessions run a command of their own, not a login",
+				     "This console isn't set up for this device.");
+			if (!find_login())
+				deny(sk, peer, "the access list names users, and there is no login(1)",
+				     "This console isn't set up for this device.");
+			users = &rule;
+		}
+	} else {
+		deny(sk, peer, rule.why, "This device has no access to this console.");
 	}
 
 	/* With an enrolment passkey set, a paired device enters it once before its first login. */
@@ -317,7 +442,7 @@ void session(int sk, const char *peer, const char *link, char **command, int ses
 	}
 	if (pid == 0) {
 		close(sk);
-		exec_command(command, pts);
+		exec_command(command, pts, users, peer);
 	}
 	logmsg("%s: session started on %s (pid %d)", peer, pts, pid);
 

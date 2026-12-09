@@ -6,6 +6,9 @@
  *   btconsole devices                      list paired devices: who has console access, who's trusted
  *   btconsole devices untrust WHO|--all    take away trust (other profiles without asking)
  *   btconsole devices remove WHO           delete the bond: no more console access
+ *   btconsole devices allow WHO [--users LIST] [--sc] [--mitm] [--nopasswd] [--command CMD]
+ *   btconsole devices deny WHO             the access list (access.c): who gets which console
+ *   btconsole devices unlist WHO
  * WHO is a number from the list, a name or a unique part of one, or an address.
  *
  * Client side: dbus_find_paired() resolves a name to an address from this machine's paired devices,
@@ -38,6 +41,7 @@ typedef struct { const char *name, *message; } sd_bus_error;
 #define sd_bus_error_set_const(e, n, m)		((e)->name = (n), (e)->message = (m))
 #endif
 
+#include "access.h"
 #include "bt.h"
 #include "devices.h"
 #include "minigatt.h"
@@ -337,22 +341,34 @@ static int utf8_len(const char *s)
 
 static void print_devices(const struct bt_device *devs, int n)
 {
-	int i, w = 4;
+	char acc[MAX_DEVICES][64];
+	int i, w = 4, list = 0, aw = 6;
 
-	for (i = 0; i < n; i++)
+	for (i = 0; i < n; i++) {
 		if (utf8_len(devs[i].name) > w)
 			w = utf8_len(devs[i].name);
+		if (access_describe(ACCESS_FILE, devs[i].address, acc[i], sizeof(acc[i])))
+			list = 1;
+		else
+			acc[i][0] = 0;
+		if ((int)strlen(acc[i]) > aw)
+			aw = strlen(acc[i]);
+	}
 	int passkey = enrol_required(), waiting = 0;
 
-	printf(" #  %-*s  %-17s  console  trusted  connected\n", w, "name", "address");
+	printf(" #  %-*s  %-17s  console  trusted  connected%s%s\n", w, "name", "address",
+	       list ? "  " : "", list ? "access" : "");
 	for (i = 0; i < n; i++)
-		printf("%2d  %s%*s  %-17s  %-7s  %-7s  %s\n", i + 1, devs[i].name,
+		printf("%2d  %s%*s  %-17s  %-7s  %-7s  %-9s%s%s\n", i + 1, devs[i].name,
 		       w - utf8_len(devs[i].name), "", devs[i].address,
-		       console_state(&devs[i], passkey), yesno(devs[i].trusted), yesno(devs[i].connected));
+		       console_state(&devs[i], passkey), yesno(devs[i].trusted), yesno(devs[i].connected),
+		       list ? "  " : "", acc[i]);
 	for (i = 0; i < n; i++)
 		waiting += !strcmp(console_state(&devs[i], passkey), "passkey");
 	if (waiting)
 		printf("(passkey: paired, but enters the enrolment passkey on its first connection)\n");
+	if (list)
+		printf("(access: the users this device may log in as, from %s)\n", ACCESS_FILE);
 }
 
 static void devices_usage(FILE *f)
@@ -362,12 +378,130 @@ static void devices_usage(FILE *f)
 		"       btconsole devices untrust WHO... | --all       take away trust\n"
 		"       btconsole devices remove [--yes] WHO...        delete the bond: no more console access\n"
 		"       btconsole devices enrol WHO...                 enrol without the passkey\n"
+		"       btconsole devices allow WHO [--users LIST] [--sc] [--mitm] [--nopasswd] [--command CMD]\n"
+		"       btconsole devices deny WHO                     no console for it\n"
+		"       btconsole devices unlist WHO                   take its line out of the access list\n"
 		"\n"
 		"WHO is a number from the list, an address, a name, or a unique part of a name\n"
 		"(3 characters or more). remove asks first when run at a terminal.\n"
 		"console: has a stored key, so \"btconsole serve\" lets it in.\n"
 		"trusted: may use this machine's other Bluetooth profiles (audio, input, ...) without\n"
-		"         asking; btconsole doesn't need it.\n");
+		"         asking; btconsole doesn't need it.\n"
+		"\n"
+		"The access list, " ACCESS_FILE ", says which paired device gets which console.\n"
+		"Without it every paired device gets the usual login; with it, only the devices it\n"
+		"lets in. allow, deny and unlist write it; WHO can also be an address of a device that\n"
+		"hasn't paired yet, or \"*\": the line for every device without one of its own.\n"
+		"  --users LIST   who it may log in as: * (anyone: the usual login), names (only those;\n"
+		"                 one name: that user, no name prompt), !names (anyone but those),\n"
+		"                 e.g. \"*,!root\". Default *.\n"
+		"  --sc           only over a link paired with Secure Connections\n"
+		"  --mitm         only over a link with authenticated pairing (not Just Works)\n"
+		"  --nopasswd     logged in as its one user (--users NAME) without a password\n"
+		"  --command CMD  its sessions run CMD (one argument; {pty} for the pty) instead of a login\n");
+}
+
+/* btconsole devices allow|deny|unlist WHO...: the access list (access.c). */
+static int access_main(const char *cmd, int argc, char **argv, const char *adapter)
+{
+	struct bt_device devs[MAX_DEVICES];
+	const char *users = "*", *command = NULL;
+	char options[600] = "", *who[MAX_DEVICES];
+	sd_bus *bus = NULL;
+	int i, n = -1, r, rc = 0, nwho = 0, sc = 0, mitm = 0, nopasswd = 0, allow = !strcmp(cmd, "allow");
+
+	for (i = 0; i < argc; i++) {
+		if (allow && !strcmp(argv[i], "--users") && i + 1 < argc)
+			users = argv[++i];
+		else if (allow && !strcmp(argv[i], "--command") && i + 1 < argc)
+			command = argv[++i];
+		else if (allow && !strcmp(argv[i], "--sc"))
+			sc = 1;
+		else if (allow && !strcmp(argv[i], "--mitm"))
+			mitm = 1;
+		else if (allow && !strcmp(argv[i], "--nopasswd"))
+			nopasswd = 1;
+		else if (argv[i][0] == '-' && argv[i][1]) {
+			devices_usage(stderr);
+			return 2;
+		} else if (nwho < MAX_DEVICES)
+			who[nwho++] = argv[i];
+	}
+	if (!nwho) {
+		devices_usage(stderr);
+		return 2;
+	}
+	/* in the file's order: flags, then command=, which takes the rest of the line */
+	snprintf(options, sizeof(options), "%s%s%s", sc ? " sc" : "", mitm ? " mitm" : "", nopasswd ? " nopasswd" : "");
+	memmove(options, options + (options[0] == ' '), strlen(options));
+	if (command)
+		snprintf(options + strlen(options), sizeof(options) - strlen(options), "%scommand=", options[0] ? " " : "");
+	if (command)
+		snprintf(options + strlen(options), sizeof(options) - strlen(options), "%s", command);
+
+	for (i = 0; i < nwho; i++) {
+		char addr[18], name[200];
+		int k;
+
+		if (!strcmp(who[i], "*")) {
+			snprintf(addr, sizeof(addr), "*");
+			snprintf(name, sizeof(name), "every device without a line of its own");
+		} else if (is_address(who[i])) {
+			for (k = 0; k < 17; k++)
+				addr[k] = k % 3 == 2 ? ':' : toupper((unsigned char)who[i][k]);
+			addr[17] = 0;
+			snprintf(name, sizeof(name), "%s", addr);
+		} else {
+			if (n < 0) {
+				r = mg_running() ? 0 : sd_bus_open_system(&bus);
+				n = r < 0 ? -1 : list_paired(bus, adapter, devs, MAX_DEVICES);
+				if (n < 0) {
+					fprintf(stderr, "btconsole: to find \"%s\" by name, bluetoothd or minigatt has to run; or give its address\n",
+						who[i]);
+					rc = 1;
+					continue;
+				}
+			}
+			k = select_device(devs, n, who[i], 0);
+			if (k == -1)
+				fprintf(stderr, "btconsole: no paired device \"%s\" (see btconsole devices; or give its address)\n", who[i]);
+			if (k < 0) {
+				rc = 1;
+				continue;
+			}
+			snprintf(addr, sizeof(addr), "%s", devs[k].address);
+			snprintf(name, sizeof(name), "%s (%s)", devs[k].name, devs[k].address);
+		}
+		if (!strcmp(cmd, "unlist")) {
+			r = access_unset(ACCESS_FILE, addr);
+			if (r < 0) {
+				fprintf(stderr, "btconsole: %s: %s\n", ACCESS_FILE, strerror(errno));
+				rc = 1;
+			} else {
+				printf("%s: %s\n", name, r ? "taken out of the access list" : "wasn't on the access list");
+			}
+			continue;
+		}
+		if (access_set(ACCESS_FILE, addr, allow ? users : "-", options) < 0) {
+			if (errno != EINVAL)
+				fprintf(stderr, "btconsole: %s: %s\n", ACCESS_FILE, strerror(errno));
+			rc = 1;
+			continue;
+		}
+		if (!allow)
+			printf("%s: no console\n", name);
+		else if (command)
+			printf("%s: runs %s%s%s\n", name, command, sc || mitm ? ", only with " : "", options[0] && (sc || mitm) ? (sc && mitm ? "sc mitm" : sc ? "sc" : "mitm") : "");
+		else if (nopasswd)
+			printf("%s: logged in as %s without a password%s%s\n", name, users, sc || mitm ? ", only with " : "",
+			       sc || mitm ? (sc && mitm ? "sc mitm" : sc ? "sc" : "mitm") : "");
+		else
+			printf("%s: %s%s%s%s\n", name, !strcmp(users, "*") ? "the usual login" : "may log in as ",
+			       !strcmp(users, "*") ? "" : users, sc || mitm ? ", only with " : "",
+			       sc || mitm ? (sc && mitm ? "sc mitm" : sc ? "sc" : "mitm") : "");
+	}
+	sd_bus_unref(bus);
+	return rc;
 }
 
 int devices_main(int argc, char **argv)
@@ -388,6 +522,8 @@ int devices_main(int argc, char **argv)
 		devices_usage(stdout);
 		return 0;
 	}
+	if (!strcmp(cmd, "allow") || !strcmp(cmd, "deny") || !strcmp(cmd, "unlist"))
+		return access_main(cmd, argc - argi, argv + argi, adapter[0] ? adapter : NULL);
 	if (strcmp(cmd, "list") && strcmp(cmd, "untrust") && strcmp(cmd, "remove") && strcmp(cmd, "enrol")) {
 		devices_usage(stderr);
 		return 2;
@@ -507,8 +643,11 @@ int devices_main(int argc, char **argv)
 				e.message ? e.message : strerror(-r));
 			rc = 1;
 		} else {
-			if (!strcmp(cmd, "remove"))
+			if (!strcmp(cmd, "remove")) {
 				enrol_remove(devs[k].address);
+				if (access_unset(ACCESS_FILE, devs[k].address) > 0)
+					printf("%s: taken out of the access list\n", devs[k].name);
+			}
 			printf("%s (%s): %s\n", devs[k].name, devs[k].address,
 			       !strcmp(cmd, "untrust") ? "no longer trusted" : "removed, no console access");
 		}
