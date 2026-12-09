@@ -57,7 +57,7 @@ static int mgmt = -1, att_fd = -1, att_br_fd = -1, sdp_fd = -1, sdp_unix = -1;
 static struct { int fd, local; uint16_t mtu; } sdp_clients[MAX_SDP_CLIENTS];	/* on PSM 1 and /run/sdp */
 #define MAX_HOLDS	16	/* listeners for what is held and refused (hold_listen) */
 #define MAX_HELD	16
-static struct { int fd; unsigned what; int rfcomm; } holds[MAX_HOLDS];
+static struct { int fd; unsigned channel; } holds[MAX_HOLDS];
 static struct { int fd; long until; } held[MAX_HELD];
 static int n_holds;
 static unsigned hci_index;
@@ -111,7 +111,6 @@ static const char *addr_str(const uint8_t *a, char *out)
 	sprintf(out, "%02X:%02X:%02X:%02X:%02X:%02X", a[5], a[4], a[3], a[2], a[1], a[0]);
 	return out;
 }
-
 
 static void set_addr(uint8_t a[7], const char *str, int type)
 {
@@ -376,15 +375,10 @@ static void mgmt_event(const uint8_t *buf, ssize_t n)
 			ctl_say(pair_client, "refused %s\n", who);
 		break;
 	}
-	case 0x000e:	/* PIN Code Request: a box with no keyboard can't */
-		addr_str(p, who);
-		logmsg("pairing: %s asks for a PIN: refused", who);
-		mgmt_send(0x0017, p, 7);
-		break;
-	case 0x0010:	/* User Passkey Request: likewise */
-		addr_str(p, who);
-		logmsg("pairing: %s asks for a passkey: refused", who);
-		mgmt_send(0x001f, p, 7);
+	case 0x000e:	/* PIN Code Request, User Passkey Request: a box with no keyboard can't */
+	case 0x0010:
+		logmsg("pairing: %s asks for a %s: refused", addr_str(p, who), ev == 0x000e ? "PIN" : "passkey");
+		mgmt_send(ev == 0x000e ? 0x0017 : 0x001f, p, 7);
 		break;
 	case 0x0009:	/* New Link Key: store hint, address, type, key, PIN length */
 		addr_str(p + 1, who);
@@ -1053,14 +1047,7 @@ static void att_error(struct conn *c, uint8_t op, uint16_t h, uint8_t code)
 }
 
 /* Is there a key for this device from an LE pairing? An encrypted link alone doesn't say so. */
-static int bonded(const char *peer)
-{
-	char v[40];
-
-	return info_get(peer, "PeripheralLongTermKey", "Key", v, sizeof(v)) == 0 ||
-	       info_get(peer, "SlaveLongTermKey", "Key", v, sizeof(v)) == 0 ||
-	       info_get(peer, "LongTermKey", "Key", v, sizeof(v)) == 0;
-}
+#define bonded(peer)	has_keys(peer, 1)
 
 /* A process for one session on fd; the caller closes its copy. */
 static pid_t run_session(int fd, const char *peer, int others)
@@ -1077,35 +1064,9 @@ static pid_t run_session(int fd, const char *peer, int others)
 	sigaddset(&block, SIGHUP);
 	sigaddset(&block, SIGINT);
 	sigprocmask(SIG_BLOCK, &block, NULL);
-	close(mgmt);		/* this process is the session only: none of the daemon's sockets */
-	close(att_fd);
-	if (att_br_fd >= 0)
-		close(att_br_fd);
-	close(sdp_fd);
-	if (sdp_unix >= 0)
-		close(sdp_unix);
-	for (i = 0; i < MAX_SDP_CLIENTS; i++)
-		if (sdp_clients[i].fd >= 0)
-			close(sdp_clients[i].fd);
-	if (chan_fd >= 0)
-		close(chan_fd);
-	for (i = 0; i < n_holds; i++)
-		close(holds[i].fd);
-	if (ctl_fd >= 0)
-		close(ctl_fd);
-	if (serve_client >= 0)
-		close(serve_client);
-	if (pair_client >= 0)
-		close(pair_client);
-	for (i = 0; i < MAX_HELD; i++)
-		if (held[i].fd >= 0)
-			close(held[i].fd);
-	for (i = 0; i < MAX_CONNS; i++) {
-		if (conns[i].fd >= 0)
-			close(conns[i].fd);
-		if (conns[i].sess >= 0 && conns[i].sess != fd)
-			close(conns[i].sess);
-	}
+	for (i = 3; i < 1024; i++)	/* this process is the session only: none of the daemon's sockets */
+		if (i != fd)
+			close(i);
 	session(fd, peer, command, others);
 }
 
@@ -1450,6 +1411,24 @@ static void add_rec(uint32_t handle, int owner, const uint8_t *data, size_t len)
 	db_state = time(NULL);
 }
 
+/* The records of an owner (a /run/sdp connection, or -2: bleconsole serve's), or the one with handle h. */
+static int drop_recs(int owner, uint32_t h)
+{
+	int k, n = 0;
+
+	for (k = 0; k < n_recs; )
+		if (recs[k].owner == owner && (!h || recs[k].handle == h)) {
+			if (owner >= 0)
+				logmsg("SDP: record 0x%05x removed", recs[k].handle);
+			recs[k] = recs[--n_recs];
+			db_state = time(NULL);
+			n++;
+		} else {
+			k++;
+		}
+	return n;
+}
+
 static uint32_t gatt_record(uint16_t start, uint16_t end, const uint8_t *uuid, int ulen, const char *name, int owner)
 {
 	uint8_t d[200], *p = d, *s, *t;
@@ -1618,6 +1597,17 @@ static size_t seq_wrap(uint8_t *at, size_t m)
 	return 3 + m;
 }
 
+/* bluetoothd's continuation state after o: 8 bytes, the timestamp and how far we got; its end. */
+static uint8_t *cont_state(uint8_t *o, uint32_t ts, unsigned sent)
+{
+	memset(o, 0, 9);
+	o[0] = 8;
+	o[1] = ts; o[2] = ts >> 8; o[3] = ts >> 16; o[4] = ts >> 24;
+	o[5] = sent & 0xff;
+	o[6] = sent >> 8;
+	return o + 9;
+}
+
 /* One request; the response's parameters into rsp + 5, their length returned. */
 static size_t sdp_request(int fd, uint16_t mtu, const uint8_t *req, size_t n, uint8_t *rsp)
 {
@@ -1656,15 +1646,9 @@ static size_t sdp_request(int fd, uint16_t mtu, const uint8_t *req, size_t n, ui
 	}
 	case 0x79:	/* remove, on the local socket */
 		handle = plen >= 4 ? (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3] : 0;
-		for (k = 0; k < n_recs && !(recs[k].handle == handle && recs[k].owner == fd); k++)
-			;
 		rsp[0] = 0x80;
 		rsp[5] = 0;
-		rsp[6] = k < n_recs ? 0 : 0x02;
-		if (k < n_recs) {
-			recs[k] = recs[--n_recs];
-			db_state = time(NULL);
-		}
+		rsp[6] = handle && drop_recs(fd, handle) ? 0 : 0x02;
 		return 2;
 	case 0x02:	/* ServiceSearch: pattern, maximum count, continuation */
 	case 0x06:	/* ServiceSearchAttribute: pattern, maximum bytes, attribute list, continuation */
@@ -1716,15 +1700,10 @@ static size_t sdp_request(int fd, uint16_t mtu, const uint8_t *req, size_t n, ui
 		rsp[0] = 0x03;
 		rsp[5] = found >> 8; rsp[6] = found;
 		rsp[7] = sent >> 8; rsp[8] = sent;
-		if (off + sent < found) {
-			memset(o, 0, 9);
-			o[0] = 8;
-			o[5] = (off + sent) & 0xff;
-			o[6] = (off + sent) >> 8;
-			o += 9;
-		} else {
+		if (off + sent < found)
+			o = cont_state(o, 0, off + sent);
+		else
 			*o++ = 0;
-		}
 		return o - (rsp + 5);
 	}
 	/* all of the answer, then the part of it that goes in this response */
@@ -1763,16 +1742,9 @@ static size_t sdp_request(int fd, uint16_t mtu, const uint8_t *req, size_t n, ui
 	rsp[5] = len >> 8; rsp[6] = len;
 	memcpy(rsp + 7, whole + off, len);
 	i = 7 + len;
-	if (off + len < total) {
-		memset(rsp + i, 0, 9);
-		rsp[i] = 8;
-		rsp[i + 1] = db_state; rsp[i + 2] = db_state >> 8; rsp[i + 3] = db_state >> 16; rsp[i + 4] = db_state >> 24;
-		rsp[i + 5] = (off + len) & 0xff;
-		rsp[i + 6] = (off + len) >> 8;
-		i += 9;
-	} else {
-		rsp[i++] = 0;
-	}
+	if (off + len < total)
+		return cont_state(rsp + i, db_state, off + len) - (rsp + 5);
+	rsp[i++] = 0;
 	return i - 5;
 }
 
@@ -1782,18 +1754,9 @@ static int sdp_client(int c)
 	uint8_t req[1024], rsp[1100];
 	ssize_t n = read(sdp_clients[c].fd, req, sizeof(req));
 	size_t len;
-	int k;
 
 	if (n <= 0) {
-		/* a local client's records go with it (sdp_svcdb_collect_all) */
-		for (k = 0; k < n_recs; )
-			if (recs[k].owner == sdp_clients[c].fd) {
-				logmsg("SDP: record 0x%05x removed", recs[k].handle);
-				recs[k] = recs[--n_recs];
-				db_state = time(NULL);
-			} else {
-				k++;
-			}
+		drop_recs(sdp_clients[c].fd, 0);	/* a local client's records go with it (sdp_svcdb_collect_all) */
 		close(sdp_clients[c].fd);
 		sdp_clients[c].fd = -1;
 		return -1;
@@ -1874,9 +1837,8 @@ static int sdp_listen(void)
  * queued authorisations, all at once and after channel 22 was open, not after a fixed time. A
  * second outlasts the Mac's round (tested: 200 ms doesn't, and the Mac gives up).
  * Deferred setup gives bluetoothd's answers: the kernel says "pending" itself, and closing the
- * socket before accepting it sends DM, or "security block". Held: the channels of BlueZ's own
- * profile table (src/profile.c *_DEFAULT_CHANNEL) and the audio PSMs (avctp.h, a2dp.c); one that
- * something else has bound already is left to it.
+ * socket before accepting it sends DM. Held: the channels of BlueZ's own profile table
+ * (src/profile.c *_DEFAULT_CHANNEL); one that something else has bound already is left to it.
  */
 #define BT_DEFER_SETUP		7
 #define HOLD_MS			1000
@@ -1887,40 +1849,27 @@ static const uint8_t held_channels[] = { 1, 3, 6, 7, 9, 10, 11, 12, 13, 14, 15, 
  * but a Mac held there for a second never opened channel 22, while one turned away at once ("PSM
  * not supported", as on a box whose bluetoothd has no audio) went straight on to it.
  */
-static const uint16_t held_psms[] = { 0 };
-
 
 static void hold_listen(void)
 {
-	int defer = 1, fd, ok;
-	size_t i, n = sizeof(held_channels);
+	int defer = 1, fd;
+	size_t i;
 
 	for (i = 0; i < MAX_HELD; i++)
 		held[i].fd = -1;
-	for (i = 0; i < n && n_holds < MAX_HOLDS; i++) {
-		int rfcomm = i < sizeof(held_channels);
+	for (i = 0; i < sizeof(held_channels) && n_holds < MAX_HOLDS; i++) {
+		struct sockaddr_rc a = { .rc_family = AF_BLUETOOTH, .rc_bdaddr = adapter, .rc_channel = held_channels[i] };
 
-		fd = socket(AF_BLUETOOTH, (rfcomm ? SOCK_STREAM : SOCK_SEQPACKET) | SOCK_CLOEXEC,
-			    rfcomm ? BTPROTO_RFCOMM : BTPROTO_L2CAP);
+		fd = socket(AF_BLUETOOTH, SOCK_STREAM | SOCK_CLOEXEC, BTPROTO_RFCOMM);
 		if (fd < 0)
 			continue;
-		if (rfcomm) {
-			struct sockaddr_rc a = { .rc_family = AF_BLUETOOTH, .rc_bdaddr = adapter, .rc_channel = held_channels[i] };
-
-			ok = bind(fd, (struct sockaddr *)&a, sizeof(a)) == 0;
-		} else {
-			struct sockaddr_l2 a = { .l2_family = AF_BLUETOOTH, .l2_bdaddr = adapter,
-						 .l2_psm = htole16(held_psms[i - sizeof(held_channels)]) };
-
-			ok = bind(fd, (struct sockaddr *)&a, sizeof(a)) == 0;
-		}
-		if (!ok || setsockopt(fd, SOL_BLUETOOTH, BT_DEFER_SETUP, &defer, sizeof(defer)) < 0 || listen(fd, 4) < 0) {
+		if (bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0 ||
+		    setsockopt(fd, SOL_BLUETOOTH, BT_DEFER_SETUP, &defer, sizeof(defer)) < 0 || listen(fd, 4) < 0) {
 			close(fd);
 			continue;
 		}
 		holds[n_holds].fd = fd;
-		holds[n_holds].rfcomm = rfcomm;
-		holds[n_holds++].what = rfcomm ? held_channels[i] : held_psms[i - sizeof(held_channels)];
+		holds[n_holds++].channel = held_channels[i];
 	}
 }
 
@@ -1936,8 +1885,7 @@ static void hold_accept(int i)
 		close(fd);
 		return;
 	}
-	logmsg("%s %u: held, refused in %d ms, as bluetoothd does", holds[i].rfcomm ? "RFCOMM channel" : "L2CAP PSM",
-	       holds[i].what, HOLD_MS);
+	logmsg("RFCOMM channel %u: held, refused in %d ms, as bluetoothd does", holds[i].channel, HOLD_MS);
 	held[k].fd = fd;
 	held[k].until = now_ms() + HOLD_MS;
 }
@@ -2168,11 +2116,13 @@ static void serve_start(int fd, char *req)
 
 static void serve_stop(const char *why)
 {
-	uint16_t start = tab[nus_at].h, end = tab[nus_at].end;
+	uint16_t start, end;
 	int i;
 
 	if (serve_client < 0)
 		return;
+	start = tab[nus_at].h;
+	end = tab[nus_at].end;
 	close(serve_client);
 	serve_client = -1;
 	for (i = 0; i < MAX_CONNS; i++)
@@ -2197,12 +2147,7 @@ static void serve_stop(const char *why)
 		;
 	last_end = tab[i].end;
 	hash_table(0);
-	for (i = 0; i < n_recs; )
-		if (recs[i].owner == -2)
-			recs[i] = recs[--n_recs];
-		else
-			i++;
-	db_state = time(NULL);
+	drop_recs(-2, 0);
 	sc_indicate(start, end);
 	logmsg("the console over BLE is off (%s)", why);
 }
