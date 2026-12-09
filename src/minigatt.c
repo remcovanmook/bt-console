@@ -298,6 +298,7 @@ static void load_keys(void)
 	struct dirent *e;
 	DIR *d;
 
+	n_lk = n_ltk = n_irk = 0;
 	snprintf(dir, sizeof(dir), "%s/%s", storage, adapter_str);
 	d = opendir(dir);
 	if (!d)
@@ -350,6 +351,8 @@ static int pair_client = -1;
 static void pairing_done(const char *who);
 static void ctl_say(int fd, const char *fmt, const char *arg);
 
+static int adapter_added;	/* Index Added for ours: set it up (again) */
+
 static void mgmt_event(const uint8_t *buf, ssize_t n)
 {
 	unsigned ev = buf[0] | buf[1] << 8, index = buf[2] | buf[3] << 8;
@@ -359,6 +362,12 @@ static void mgmt_event(const uint8_t *buf, ssize_t n)
 	if (index != hci_index)
 		return;
 	switch (ev) {
+	case 0x0004:	/* Index Added: after its driver's setup (firmware) is done, or bound again */
+		adapter_added = 1;
+		break;
+	case 0x0005:	/* Index Removed */
+		logmsg("hci%u: gone: waiting for it to come back", hci_index);
+		break;
 	case 0x000f: {	/* User Confirmation Request: address (7), "just works" hint, value */
 		/*
 		 * As bluetoothd's device_confirm_passkey(): a device that has keys already doesn't pair
@@ -478,21 +487,59 @@ static int mgmt_cmd(uint16_t op, const void *data, size_t len, const char *what)
 
 static void advertise(int discoverable);
 
-static void mgmt_setup(void)
+static void mgmt_open(void)
 {
 	struct sockaddr_hci a = { .hci_family = AF_BLUETOOTH, .hci_dev = HCI_DEV_NONE, .hci_channel = HCI_CHANNEL_CONTROL };
-	uint8_t on = 1, off = 0, io = 3, buf[1024], name[260];
 
 	mgmt = socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC, BTPROTO_HCI);
 	if (mgmt < 0 || bind(mgmt, (struct sockaddr *)&a, sizeof(a)) < 0) {
 		logmsg("management socket: %s", strerror(errno));
 		exit(1);
 	}
+}
+
+static int sc_supported;
+
+/*
+ * Wait until the kernel offers the adapter: systemd starts minigatt when the device appears,
+ * while its driver may still be loading firmware, and until that is done every command gets
+ * Invalid Index. bluetoothd waits for Index Added the same way. Then its address, as the kernel
+ * has it (the device's own may still read 00:00:00:00:00:00 at that point).
+ */
+static void adapter_wait(void)
+{
+	struct pollfd p = { .fd = mgmt, .events = POLLIN };
+	uint8_t buf[1024];
+	int st, said = 0;
+	ssize_t n;
+
 	/* Read Info: address (6), version, manufacturer (2), supported and current settings (4 each), class (3) */
-	if (mgmt_cmd(0x0004, NULL, 0, "read info") == 0) {
-		ll_privacy = mgmt_rsp[15] >> 6 & 1;	/* setting 22, as populate_gap_service() asks */
-		dev_class = mgmt_rsp[17] | mgmt_rsp[18] << 8 | mgmt_rsp[19] << 16;
+	while ((st = mgmt_cmd(0x0004, NULL, 0, NULL)) != 0) {
+		if (!said++)
+			logmsg("hci%u: not ready (status 0x%02x): waiting for it", hci_index, st < 0 ? 0xff : st);
+		adapter_added = 0;
+		while (!adapter_added && poll(&p, 1, 2000) > 0 && (n = read(mgmt, buf, sizeof(buf))) >= 6)
+			mgmt_event(buf, n);
 	}
+	adapter_added = 0;
+	memcpy(&adapter, mgmt_rsp, 6);
+	sc_supported = mgmt_rsp[10] >> 3 & 1;		/* supported setting 11 */
+	ll_privacy = mgmt_rsp[15] >> 6 & 1;		/* current setting 22, as populate_gap_service() asks */
+	dev_class = mgmt_rsp[17] | mgmt_rsp[18] << 8 | mgmt_rsp[19] << 16;
+	if (said)
+		logmsg("hci%u: ready", hci_index);
+}
+
+/*
+ * Keys, settings, the advertisement, then power: in bluetoothd's order, so an adapter that comes
+ * up powered off has them all before it goes on. It is never powered off here: some controllers
+ * (an RTL8822CS on UART) lose the firmware patch their driver loaded when they are, and run
+ * their ROM code after.
+ */
+static void adapter_setup(void)
+{
+	uint8_t on = 1, off = 0, io = 3, buf[1024], name[260];
+
 	buf[0] = 0;	/* no debug keys */
 	buf[1] = n_lk; buf[2] = 0;
 	memcpy(buf + 3, lks, n_lk * sizeof(lks[0]));
@@ -505,9 +552,10 @@ static void mgmt_setup(void)
 	mgmt_cmd(0x0030, buf, 2 + n_irk * sizeof(irks[0]), "load identity keys");
 	logmsg("keys loaded: %d link keys, %d long-term keys, %d identity keys", n_lk, n_ltk, n_irk);
 
-	mgmt_cmd(0x0005, &on, 1, "power on");
 	mgmt_cmd(0x000b, &on, 1, "simple pairing");
 	mgmt_cmd(0x000d, &on, 1, "low energy");
+	if (sc_supported)	/* bluetoothd's SecureConnections = on */
+		mgmt_cmd(0x002d, &on, 1, "secure connections");
 	mgmt_cmd(0x0007, &on, 1, "connectable");
 	/* not pairable but in pairing mode: bluetoothd's Pairable=false, which leaves bondable off */
 	mgmt_cmd(0x0009, &off, 1, "bondable off");
@@ -519,7 +567,8 @@ static void mgmt_setup(void)
 
 	buf[0] = 0;
 	mgmt_cmd(0x003f, buf, 1, NULL);	/* whatever bluetoothd left, if anything */
-	advertise(0);
+	advertise(pair_until != 0);
+	mgmt_cmd(0x0005, &on, 1, "power on");
 }
 
 /*
@@ -2222,6 +2271,8 @@ int main(int argc, char **argv)
 		fprintf(stderr, "minigatt: no adapter %s\n", want);
 		return 1;
 	}
+	mgmt_open();
+	adapter_wait();
 	ba2str(&adapter, adapter_str);
 	/* the adapter's name as bluetoothd has it: the alias it stored, or the host's name */
 	snprintf(path, sizeof(path), "%s/%s/settings", storage, adapter_str);
@@ -2233,7 +2284,7 @@ int main(int argc, char **argv)
 		conns[i].fd = conns[i].sess = -1;
 
 	load_keys();
-	mgmt_setup();
+	adapter_setup();
 	build_table();
 	att = att_fd = att_listen(0);
 	att_br_fd = att_listen(1);
@@ -2298,6 +2349,12 @@ int main(int argc, char **argv)
 			chan_accept();
 		if (fds[0].revents && (n = read(mgmt, buf, sizeof(buf))) >= 6)
 			mgmt_event(buf, n);
+		if (adapter_added) {	/* bound again, or out of a reset: it has forgotten everything */
+			logmsg("hci%u: back: setting it up again", hci_index);
+			adapter_wait();
+			load_keys();
+			adapter_setup();
+		}
 		if (fds[1].revents)
 			att_accept(att, 0);
 		if (fds[5].revents)
