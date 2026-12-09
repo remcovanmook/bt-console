@@ -51,9 +51,7 @@
 #include "enrol.h"
 #include "session.h"
 #include "util.h"
-#ifdef HAVE_SDBUS
 #include "devices.h"
-#endif
 
 #define DEFAULT_CHANNEL 22
 #define DEFAULT_MAX_SESSIONS 4
@@ -820,11 +818,9 @@ static int list_hosts(void)
 	hosts_each(print_fn, &n);
 	if (!n)
 		printf("  (none)\n");
-#ifdef HAVE_SDBUS
 	printf("paired with this machine (connect by name, or a unique part of it):\n");
 	if (dbus_print_paired() == 0)
 		printf("  (none)\n");
-#endif
 	return 0;
 }
 
@@ -843,7 +839,6 @@ static int resolve(const char *who, char address[18], int *channel)
 	}
 	if (hosts_each(lookup_fn, &l))
 		return 0;
-#ifdef HAVE_SDBUS
 	{
 		char name[128];
 		int r = dbus_find_paired(who, address, name, sizeof(name));
@@ -856,14 +851,8 @@ static int resolve(const char *who, char address[18], int *channel)
 		if (r == -2)
 			return -1;
 	}
-#endif
 	fprintf(stderr, "btconsole: don't know \"%s\": not an address, not in ~/.btconsole/hosts%s\n", who,
-#ifdef HAVE_SDBUS
-		", not a paired device"
-#else
-		""
-#endif
-		);
+		", not a paired device");
 	fprintf(stderr, "  (btconsole --list shows what is known)\n");
 	return -1;
 }
@@ -930,11 +919,9 @@ static int pick_sources(const char *adapter, const char *address, char from[4][1
 			return -1;
 		}
 	}
-#ifdef HAVE_SDBUS
 	else {
 		n = dbus_paired_adapters(address, from, 4);
 	}
-#endif
 	if (!n)
 		snprintf(from[n++], 18, "00:00:00:00:00:00");
 	return n;
@@ -1228,12 +1215,7 @@ int main(int argc, char **argv)
 	if (!strcmp(argv[1], "passkey"))
 		return passkey_main(argc - 1, argv + 1);
 	if (!strcmp(argv[1], "pairing") || !strcmp(argv[1], "devices")) {
-#ifdef HAVE_SDBUS
 		return (argv[1][0] == 'p' ? pairing_main : devices_main)(argc - 1, argv + 1);
-#else
-		fprintf(stderr, "btconsole: built without D-Bus support (DBUS=0): no \"%s\"\n", argv[1]);
-		return 2;
-#endif
 	}
 	if ((!strcmp(argv[1], "-i") || !strcmp(argv[1], "--adapter")) && argc > 3)
 		return client(argv[3], argc > 4 ? atoi(argv[4]) : -1, argv[2]);

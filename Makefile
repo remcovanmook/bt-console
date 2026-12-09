@@ -6,24 +6,24 @@ VERSION   ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo 0.
 CFLAGS    ?= -O2 -g
 # "override": these stay when CFLAGS is given on the command line (make CFLAGS=-Os).
 override CFLAGS += -Wall -Wextra -Wno-unused-parameter -DVERSION='"$(VERSION)"'
-# D-Bus features (pairing mode, btconsole devices, connecting by a paired device's name) use sd-bus:
+# bluetoothd's D-Bus (pairing mode, btconsole devices, connecting by name, bleconsole serve and scan)
+# uses sd-bus; without it these work only under minigatt, from its files and control socket:
 #   DBUS=1     from libsystemd (libsystemd-dev / systemd-devel), the default
 #   DBUS=basu  from basu, sd-bus without systemd (OpenWrt, Alpine, static builds; found by pkg-config)
 #   DBUS=0     without them
 DBUS      ?= 1
 # What btconsole and bleconsole share: sessions, the terminal loop, the enrolment passkey.
 COMMON    := src/console.c src/enrol.c src/mgclient.c src/session.c src/sha512crypt.c src/term.c src/util.c
-SRCS      := src/btconsole.c $(COMMON)
-BLE_SRCS  := src/bleconsole.c src/gatt.c src/telnet.c $(COMMON)
+# pairing and devices: over D-Bus with bluetoothd, or without it through minigatt (DBUS=0: only that)
+SRCS      := src/btconsole.c src/pairing.c src/devices.c $(COMMON)
+BLE_SRCS  := src/bleconsole.c src/gatt.c src/telnet.c src/devices.c $(COMMON)
 ifeq ($(DBUS),1)
-SRCS      += src/pairing.c src/devices.c
-BLE_SRCS  += src/blescan.c src/bleserve.c src/blebridge.c src/devices.c
+BLE_SRCS  += src/blescan.c src/bleserve.c src/blebridge.c
 override CFLAGS += -DHAVE_SDBUS $(shell pkg-config --cflags libsystemd 2>/dev/null)
 override LDLIBS += $(shell pkg-config --libs libsystemd 2>/dev/null || echo -lsystemd)
 endif
 ifeq ($(DBUS),basu)
-SRCS      += src/pairing.c src/devices.c
-BLE_SRCS  += src/blescan.c src/bleserve.c src/blebridge.c src/devices.c
+BLE_SRCS  += src/blescan.c src/bleserve.c src/blebridge.c
 override CFLAGS += -DHAVE_SDBUS -DHAVE_BASU $(shell pkg-config --cflags basu 2>/dev/null)
 override LDLIBS += $(shell pkg-config --libs --static basu 2>/dev/null || echo -lbasu)
 endif

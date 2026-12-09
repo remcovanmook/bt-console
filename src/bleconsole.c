@@ -29,6 +29,7 @@
 
 #include "ble.h"
 #include "console.h"
+#include "minigatt.h"
 #include "session.h"
 #include "util.h"
 
@@ -573,7 +574,11 @@ int main(int argc, char **argv)
 #ifdef HAVE_SDBUS
 		return ble_serve(argc - 1, argv + 1);
 #else
-		fprintf(stderr, "bleconsole: built without D-Bus support (DBUS=0): no \"serve\"\n");
+		if (mg_running()) {
+			fprintf(stderr, "bleconsole: minigatt serves the console over BLE itself: nothing to do here\n");
+			return 0;
+		}
+		fprintf(stderr, "bleconsole: built without D-Bus (DBUS=0): \"serve\" is minigatt's, and it isn't running\n");
 		return 2;
 #endif
 	}
