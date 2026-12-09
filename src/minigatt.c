@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * Spike: what btconsole and bleconsole need of bluetoothd, and nothing else. Run it with
- * bluetoothd stopped; it owns the adapter.
+ * minigatt: what btconsole and bleconsole need of bluetoothd, and nothing else, for a box that is
+ * only a console and has no bluetoothd (nor D-Bus). It owns the adapter: never with bluetoothd.
  *
- *   minigatt INDEX ADDRESS NAME [--storage DIR]
+ *   minigatt [--adapter hciN|ADDRESS] [options] [-- command ...]	(see usage())
+ *   minigatt pair [SECONDS] | remove ADDRESS			(its control socket, minigatt.h)
  *
  * - the kernel's management socket: settings, advertising, saying yes to pairings, and the keys,
  *   kept where bluetoothd keeps them (DIR, default /var/lib/bluetooth), so either can take over
@@ -17,6 +18,7 @@
 #include <dirent.h>
 #include <endian.h>
 #include <errno.h>
+#include <getopt.h>
 #include <linux/if_alg.h>
 #include <poll.h>
 #include <signal.h>
@@ -24,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -59,7 +62,7 @@ static int n_holds;
 static unsigned hci_index;
 static bdaddr_t adapter;
 static char adapter_str[18];
-static const char *dev_name, *storage = "/var/lib/bluetooth";
+static const char *dev_name, *adv_name, *storage = "/var/lib/bluetooth";	/* adv_name: --name */
 static unsigned psm = 0xc3, dev_class;	/* --psm: bleconsole serve's L2CAP channel, 0 for none */
 static int ll_privacy, chan_fd = -1;
 
@@ -122,16 +125,14 @@ static void info_path(const char *peer, char *out, size_t len, const char *file)
 	snprintf(out, len, "%s/%s/%s%s%s", storage, adapter_str, peer, file ? "/" : "", file ? file : "");
 }
 
-/* One value of a device's info file into out; 0, or -1 when it isn't there. */
-static int info_get(const char *peer, const char *group, const char *key, char *out, size_t len)
+/* One value of a key file (bluetoothd's are GLib's) into out; 0, or -1 when it isn't there. */
+static int keyfile_get(const char *path, const char *group, const char *key, char *out, size_t len)
 {
-	char path[512], line[1024], sect[64] = "";
+	char line[1024], sect[64] = "";
 	size_t kl = strlen(key);
 	int found = -1;
-	FILE *f;
+	FILE *f = fopen(path, "re");
 
-	info_path(peer, path, sizeof(path), "info");
-	f = fopen(path, "re");
 	if (!f)
 		return -1;
 	while (found < 0 && fgets(line, sizeof(line), f)) {
@@ -145,6 +146,15 @@ static int info_get(const char *peer, const char *group, const char *key, char *
 	}
 	fclose(f);
 	return found;
+}
+
+/* One value of a device's info file. */
+static int info_get(const char *peer, const char *group, const char *key, char *out, size_t len)
+{
+	char path[512];
+
+	info_path(peer, path, sizeof(path), "info");
+	return keyfile_get(path, group, key, out, len);
 }
 
 /*
@@ -524,12 +534,27 @@ static void mgmt_setup(void)
  */
 static void advertise(int discoverable)
 {
-	uint8_t buf[11 + 18] = { 1, 0x01 | (discoverable ? 0x02 : 0) | 0x40, 0, 0, 0, 0, 0, 0, 0, 18, 0,
-				 17, 0x07, 0x9e, 0xca, 0xdc, 0x24, 0x0e, 0xe5, 0xa9, 0xe0, 0x93, 0xf3, 0xa3, 0xb5,
-				 0x01, 0x00, 0x40, 0x6e };	/* instance 1, flags, ..., advert length 18: the UUID */
+	uint8_t buf[11 + 18 + 31] = { 1, 0x01 | (discoverable ? 0x02 : 0) | 0x40, 0, 0, 0, 0, 0, 0, 0, 18, 0,
+				      17, 0x07, 0x9e, 0xca, 0xdc, 0x24, 0x0e, 0xe5, 0xa9, 0xe0, 0x93, 0xf3, 0xa3, 0xb5,
+				      0x01, 0x00, 0x40, 0x6e };	/* instance 1, flags, ..., advert length 18: the UUID */
+	size_t len = 11 + 18, nl;
 
-	if (mgmt_cmd(0x003e, buf, sizeof(buf), "advertising") == 0)
-		logmsg("hci%u: advertising as %s%s", hci_index, dev_name, discoverable ? ", discoverable" : "");
+	/*
+	 * --name, bleconsole serve's LocalName: then bluetoothd puts it in the scan response itself,
+	 * shortened if it doesn't fit, and drops the local-name flag (generate_scan_rsp(), serialize_name())
+	 */
+	if (adv_name) {
+		nl = strlen(adv_name) > 29 ? 29 : strlen(adv_name);
+		buf[1] &= ~0x40;
+		buf[10] = nl + 2;
+		buf[len++] = nl + 1;
+		buf[len++] = nl < strlen(adv_name) ? 0x08 : 0x09;
+		memcpy(buf + len, adv_name, nl);
+		len += nl;
+	}
+	if (mgmt_cmd(0x003e, buf, len, "advertising") == 0)
+		logmsg("hci%u: advertising as %s%s", hci_index, adv_name ? adv_name : dev_name,
+		       discoverable ? ", discoverable" : "");
 }
 
 /*
@@ -2021,31 +2046,113 @@ static void att_accept(int lfd, int bredr)
 	att_connected(&conns[i]);
 }
 
+static void usage(FILE *f)
+{
+	fprintf(f,
+		"usage: minigatt [options] [-- command ...]   be bluetoothd for btconsole and bleconsole\n"
+		"       minigatt pair [SECONDS]               open pairing mode (default 120 s)\n"
+		"       minigatt remove ADDRESS               unpair a device\n"
+		"\n"
+		"  -i, --adapter ADAPTER  hciN or its address (default hci0); minigatt owns it: not with bluetoothd\n"
+		"      --name NAME        advertise the console as NAME (bleconsole serve --name)\n"
+		"      --storage DIR      bluetoothd's state directory, for the keys (default /var/lib/bluetooth)\n"
+		"      --psm N            bleconsole's own L2CAP channel (default 0x%02x; 0: none)\n"
+		"      --idle-timeout T   log a session out after T with no input (e.g. 15m; default: never)\n"
+		"      --first-input-timeout T\n"
+		"                         drop a connection that sends no key within T (default 30s; 0 = never)\n"
+		"      --no-winsize       don't ask the client's terminal for its size\n"
+		"  command                run for each session on a pty, as for btconsole serve\n"
+		"\n"
+		"The adapter's name is bluetoothd's: the alias it stored, or the host's name.\n", psm);
+}
+
+/* --adapter: hciN, or an address; sets hci_index and adapter. */
+static int find_adapter(const char *want)
+{
+	struct hci_dev_info di;
+	bdaddr_t b;
+	int fd = socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC, BTPROTO_HCI), id, r = -1;
+	char *end;
+
+	if (fd < 0)
+		return -1;
+	for (id = 0; id < 32 && r < 0; id++) {
+		memset(&di, 0, sizeof(di));
+		di.dev_id = id;
+		if (ioctl(fd, HCIGETDEVINFO, &di) < 0)
+			continue;
+		if (!strncmp(want, "hci", 3) ? (strtoul(want + 3, &end, 10) == (unsigned)id && end > want + 3 && !*end)
+					      : (str2ba(want, &b) == 0 && !memcmp(&b, &di.bdaddr, 6))) {
+			hci_index = id;
+			adapter = di.bdaddr;
+			r = 0;
+		}
+	}
+	close(fd);
+	return r;
+}
+
 int main(int argc, char **argv)
 {
 	int att, sdp, i;
 
+	static const struct option opts[] = {
+		{ "adapter", required_argument, NULL, 'i' },
+		{ "name", required_argument, NULL, 'N' },
+		{ "storage", required_argument, NULL, 's' },
+		{ "psm", required_argument, NULL, 'P' },
+		{ "idle-timeout", required_argument, NULL, 'T' },
+		{ "first-input-timeout", required_argument, NULL, 'F' },
+		{ "no-winsize", no_argument, NULL, 'W' },
+		{ "help", no_argument, NULL, 'h' },
+		{ NULL, 0, NULL, 0 }
+	};
+	const char *want = "hci0";
+	static char name[249];
+	char path[600];
+	int opt;
+
 	if (argc >= 2 && (!strcmp(argv[1], "pair") || !strcmp(argv[1], "remove")))
 		return control(argc, argv);
-	if (argc < 4) {
-		fprintf(stderr, "usage: minigatt INDEX ADDRESS NAME [--storage DIR] [--psm N]\n"
-				"       minigatt pair [SECONDS]      open pairing mode (default 120 s)\n"
-				"       minigatt remove ADDRESS      unpair a device\n");
-		return 2;
+	while ((opt = getopt_long(argc, argv, "+i:h", opts, NULL)) != -1) {
+		switch (opt) {
+		case 'i': want = optarg; break;
+		case 'N': adv_name = optarg; break;
+		case 's': storage = optarg; break;
+		case 'P':
+			psm = strtoul(optarg, NULL, 0);
+			if (psm && (psm < 0x80 || psm > 0xff)) {
+				fprintf(stderr, "minigatt: --psm %s: 0x80 to 0xff, or 0 for none\n", optarg);
+				return 2;
+			}
+			break;
+		case 'T':
+		case 'F':
+			if ((*(opt == 'T' ? &idle_ms : &first_input_ms) = parse_duration_ms(optarg)) < 0) {
+				fprintf(stderr, "minigatt: %s: give seconds, or a number with s, m or h\n", optarg);
+				return 2;
+			}
+			break;
+		case 'W': winsize_enabled = 0; break;
+		case 'h': usage(stdout); return 0;
+		default: usage(stderr); return 2;
+		}
 	}
-	hci_index = atoi(argv[1]);
-	if (str2ba(argv[2], &adapter) < 0) {
-		fprintf(stderr, "minigatt: %s is not an address\n", argv[2]);
-		return 2;
+	if (find_adapter(want) < 0) {
+		fprintf(stderr, "minigatt: no adapter %s\n", want);
+		return 1;
 	}
 	ba2str(&adapter, adapter_str);
-	dev_name = argv[3];
-	for (i = 4; i + 1 < argc; i += 2)
-		if (!strcmp(argv[i], "--storage"))
-			storage = argv[i + 1];
-		else if (!strcmp(argv[i], "--psm"))
-			psm = strtoul(argv[i + 1], NULL, 0);
-	command = default_command();
+	/* the adapter's name as bluetoothd has it: the alias it stored, or the host's name */
+	snprintf(path, sizeof(path), "%s/%s/settings", storage, adapter_str);
+	if (keyfile_get(path, "General", "Alias", name, sizeof(name)) < 0 || !name[0])
+		gethostname(name, sizeof(name) - 1);
+	dev_name = name;
+	command = optind < argc ? argv + optind : default_command();
+	if (!command) {
+		fprintf(stderr, "minigatt: no getty or login to run (give a command after --)\n");
+		return 1;
+	}
 	signal(SIGCHLD, SIG_DFL);
 	for (i = 0; i < MAX_CONNS; i++)
 		conns[i].fd = conns[i].sess = -1;

@@ -193,6 +193,12 @@ static void test_pairing(void)
 	/* bluetoothd's of bleconsole serve's: flags connectable and local name, the UUID alone, no scan response */
 	CHECK("pairing: the advertisement bluetoothd makes", !strcmp(last, "0x003e 0141000000000000001200"
 	      "1107" "9ecadc240ee5a9e093f3a3b50100406e\n"));
+	adv_name = "i1340P console";	/* --name: bluetoothd puts it in the scan response, no local-name flag */
+	advertise(0);
+	last_command();
+	CHECK("pairing: ... with --name", !strcmp(last, "0x003e 0101000000000000001210" "1107"
+	      "9ecadc240ee5a9e093f3a3b50100406e" "0f0969313334305020636f6e736f6c65\n"));
+	adv_name = NULL;
 }
 
 static const char *hex(const uint8_t *p, size_t n)
