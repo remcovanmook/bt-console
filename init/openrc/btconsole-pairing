@@ -13,7 +13,8 @@ output_logger="logger -t btconsole"
 error_logger="logger -t btconsole"
 
 depend() {
-	need bluetooth dbus
+	need bluetooth
+	after dbus
 }
 
 start_pre() {

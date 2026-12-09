@@ -1,8 +1,9 @@
 [Unit]
 Description=Bluetooth pairing mode on a button press (btconsole)
 Documentation=https://github.com/remcovanmook/bt-console
-After=bluetooth.service
-Wants=bluetooth.service
+# bluetoothd, or minigatt where there is none (it starts only then)
+After=bluetooth.service minigatt.service
+Wants=bluetooth.service minigatt.service
 
 [Service]
 # Required: which button, e.g.

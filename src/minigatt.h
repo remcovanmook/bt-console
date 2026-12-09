@@ -20,6 +20,14 @@
 #define MINIGATT_CONTROL	"/run/minigatt.sock"
 #endif
 
+/*
+ * Where distributions put bluetoothd. Where there is one it is the daemon, and minigatt isn't
+ * started (the init files ask the same, init/).
+ */
+#define BLUETOOTHD_PATHS	"/usr/lib/bluetooth/bluetoothd", "/usr/libexec/bluetooth/bluetoothd", \
+				"/usr/sbin/bluetoothd", "/usr/bin/bluetoothd"
+int have_bluetoothd(void);
+
 /* A connection to the running minigatt, or -1 when there is none (bluetoothd's box, then). */
 int mg_connect(void);
 /* Is minigatt running here? */

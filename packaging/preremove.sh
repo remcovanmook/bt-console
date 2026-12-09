@@ -6,14 +6,14 @@ remove | purge | 0) ;;
 *) exit 0 ;;
 esac
 if [ -d /run/systemd/system ]; then
-	systemctl disable --now btconsole.service btconsole-pairing.service bleconsole.service 2>/dev/null || true
+	systemctl disable --now btconsole.service btconsole-pairing.service bleconsole.service minigatt.service 2>/dev/null || true
 elif [ -x /sbin/openrc-run ]; then
-	for s in btconsole btconsole-pairing bleconsole; do
+	for s in btconsole btconsole-pairing bleconsole minigatt; do
 		rc-service $s stop 2>/dev/null; rc-update del $s default 2>/dev/null
 	done
 	true
 else
-	for s in btconsole btconsole-pairing bleconsole; do
+	for s in btconsole btconsole-pairing bleconsole minigatt; do
 		[ -x /etc/init.d/$s ] && /etc/init.d/$s stop
 		command -v update-rc.d >/dev/null && update-rc.d -f $s remove >/dev/null
 	done

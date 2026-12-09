@@ -121,7 +121,7 @@ bleconsole ping nanopi          # is a bleconsole server there? (a serial adapte
 sudo systemctl enable --now bleconsole     # or: the installer with --ble
 ```
 
-`bleconsole serve` registers a Nordic UART Service with bluetoothd and advertises it under the box's name. A device that connects and turns notifications on gets the login prompt. It needs **BlueZ 5.62 or later** and an LE-capable controller; `btconsole serve` can run next to it.
+`bleconsole serve` registers a Nordic UART Service with bluetoothd and advertises it under the box's name. Under [minigatt](../README.md#without-bluez-minigatt) it asks minigatt to do the same, with the same options, for as long as it runs. A device that connects and turns notifications on gets the login prompt. It needs **BlueZ 5.62 or later** and an LE-capable controller; `btconsole serve` can run next to it.
 
 **Pairing** is btconsole's: `sudo btconsole pairing --now` opens pairing mode, `btconsole devices` lists and removes devices, `btconsole passkey` sets the enrolment passkey. Both characteristics need an encrypted link, and a device that isn't bonded is refused. Pair from the client:
 

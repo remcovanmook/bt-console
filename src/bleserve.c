@@ -1135,7 +1135,7 @@ int ble_serve(int argc, char **argv)
 		return 1;
 	}
 	s.profile = ble_profile_named(BLE_SERVE_PROFILE);
-	if (mg_running())	/* minigatt, in bluetoothd's place: it offers the service while this runs */
+	if (mg_running() || !have_bluetoothd())	/* minigatt's box: it offers the service while this runs */
 		return mg_serve(argv + 1);
 
 	sigemptyset(&sigs);

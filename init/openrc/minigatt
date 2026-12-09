@@ -1,0 +1,23 @@
+#!/sbin/openrc-run
+# minigatt on OpenRC, on a box without bluetoothd: /etc/init.d/minigatt, settings in
+# /etc/conf.d/minigatt. It provides "bluetooth", which btconsole and bleconsole need.
+#   rc-update add minigatt default; rc-service minigatt start
+
+description="Bluetooth for btconsole, where there is no bluetoothd (minigatt)"
+command="${MINIGATT:-/usr/local/bin/minigatt}"
+command_args="${MINIGATT_OPTS}"
+supervisor=supervise-daemon
+respawn_delay=5
+output_logger="logger -t minigatt"
+error_logger="logger -t minigatt"
+
+depend() {
+	provide bluetooth
+}
+
+start_pre() {
+	for d in /usr/lib/bluetooth/bluetoothd /usr/libexec/bluetooth/bluetoothd /usr/sbin/bluetoothd /usr/bin/bluetoothd; do
+		[ -x "$d" ] && { eerror "$d is installed: bluetoothd is the Bluetooth daemon here, not minigatt"; return 1; }
+	done
+	return 0
+}

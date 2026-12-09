@@ -2,7 +2,8 @@
 # architecture and format, with:
 #   ARCH       Go-style architecture (amd64, 386, arm64, arm7, arm6, riscv64, ppc64le)
 #   VERSION    e.g. 0.1.0, or 0.0.0+git88de489 for an untagged build
-# It runs in a staging directory: btconsole, bleconsole, the service files with /usr/bin paths, scripts/.
+# It runs in a staging directory: btconsole, bleconsole, minigatt, the service files with /usr/bin
+# paths, scripts/.
 name: btconsole
 arch: ${ARCH}
 platform: linux
@@ -18,13 +19,10 @@ description: |-
 homepage: https://github.com/remcovanmook/bt-console
 license: GPL-2.0-or-later
 
-depends:
+# No dependencies: with bluez installed bluetoothd is the daemon, without it minigatt stands in,
+# with no D-Bus (the minigatt service starts only where there is no bluetoothd).
+suggests:
   - bluez
-overrides:
-  apk:
-    depends:
-      - bluez
-      - dbus
 
 contents:
   - src: btconsole
@@ -32,6 +30,9 @@ contents:
     file_info: { mode: 0755 }
   - src: bleconsole
     dst: /usr/bin/bleconsole
+    file_info: { mode: 0755 }
+  - src: minigatt
+    dst: /usr/bin/minigatt
     file_info: { mode: 0755 }
 
   # systemd (deb, rpm)
@@ -52,6 +53,12 @@ contents:
     packager: deb
   - src: systemd/bleconsole.service
     dst: /usr/lib/systemd/system/bleconsole.service
+    packager: rpm
+  - src: systemd/minigatt.service
+    dst: /usr/lib/systemd/system/minigatt.service
+    packager: deb
+  - src: systemd/minigatt.service
+    dst: /usr/lib/systemd/system/minigatt.service
     packager: rpm
   - src: default/btconsole
     dst: /etc/default/btconsole
@@ -85,6 +92,11 @@ contents:
     type: config
     file_info: { mode: 0755 }
     packager: deb
+  - src: sysvinit/minigatt
+    dst: /etc/init.d/minigatt
+    type: config
+    file_info: { mode: 0755 }
+    packager: deb
 
   # OpenRC (apk)
   - src: openrc/btconsole
@@ -105,6 +117,14 @@ contents:
     packager: apk
   - src: openrc/bleconsole.confd
     dst: /etc/conf.d/bleconsole
+    type: config|noreplace
+    packager: apk
+  - src: openrc/minigatt
+    dst: /etc/init.d/minigatt
+    file_info: { mode: 0755 }
+    packager: apk
+  - src: openrc/minigatt.confd
+    dst: /etc/conf.d/minigatt
     type: config|noreplace
     packager: apk
 

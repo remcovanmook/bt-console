@@ -61,6 +61,17 @@ int mg_read_line(int fd, char *buf, size_t len)
 	return r == 0 && !n ? 0 : (int)n + (n == 0);	/* an empty line counts as one */
 }
 
+int have_bluetoothd(void)
+{
+	static const char *const paths[] = { BLUETOOTHD_PATHS };
+	size_t i;
+
+	for (i = 0; i < sizeof(paths) / sizeof(paths[0]); i++)
+		if (access(paths[i], X_OK) == 0)
+			return 1;
+	return 0;
+}
+
 int mg_serve(char **args)
 {
 	char req[2048], line[256], c;

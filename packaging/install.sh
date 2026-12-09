@@ -6,13 +6,17 @@
 #                    macOS: the clients, into /usr/local/bin (with sudo when that isn't writable)
 #
 #   --init NAME      systemd, procd, openrc, runit, sysvinit or none (default: the one running)
-#   --prefix DIR     where bin/btconsole and bin/bleconsole go (default /usr/local; /usr on OpenWrt)
+#   --prefix DIR     where bin/btconsole, bin/bleconsole and bin/minigatt go (default /usr/local;
+#                    /usr on OpenWrt)
 #   --client         only the clients (btconsole NAME, bleconsole NAME), for a laptop: no service files
 #   --no-start       install, but don't enable or start the console
 #   --ble            also enable and start the console over Bluetooth Low Energy (bleconsole serve)
 #   --sdp            also make bluetoothd publish SDP records (bluetoothd --compat; systemd
 #                    only), which macOS clients need
 #   --uninstall      stop the console and remove what this installed (not its settings)
+#
+# Where bluetoothd (BlueZ) is installed, it is the Bluetooth daemon. Where it isn't, minigatt
+# stands in for it: no BlueZ or D-Bus needed. Its service starts only where there is no bluetoothd.
 #   --extract DIR    only unpack the files into DIR
 #   --force          install even if the binary is for another architecture than /bin/sh's
 #
@@ -110,6 +114,7 @@ if [ -z "$prefix" ]; then
 fi
 bin=$prefix/bin/btconsole
 blebin=$prefix/bin/bleconsole
+mgbin=$prefix/bin/minigatt
 SYSTEMD_DIR=/etc/systemd/system
 
 runit_svdir() {	# where enabled runit services are linked
@@ -135,20 +140,20 @@ serving() {
 stop_disable() {
 	case $init in
 	systemd)
-		systemctl disable --now btconsole btconsole-pairing bleconsole 2>/dev/null || true ;;
+		systemctl disable --now btconsole btconsole-pairing bleconsole minigatt 2>/dev/null || true ;;
 	procd)
 		[ -x /etc/init.d/btconsole ] && { /etc/init.d/btconsole stop; /etc/init.d/btconsole disable; } || true ;;
 	openrc)
-		for s in btconsole btconsole-pairing bleconsole; do
+		for s in btconsole btconsole-pairing bleconsole minigatt; do
 			[ -x /etc/init.d/$s ] && { rc-service $s stop; rc-update del $s default; } >/dev/null 2>&1 || true
 		done ;;
 	runit)
 		d=$(runit_svdir)
-		for s in btconsole btconsole-pairing bleconsole; do
+		for s in btconsole btconsole-pairing bleconsole minigatt; do
 			[ -L "$d/$s" ] && { sv down "$d/$s" 2>/dev/null; rm -f "$d/$s"; } || true
 		done ;;
 	sysvinit)
-		for s in btconsole btconsole-pairing bleconsole; do
+		for s in btconsole btconsole-pairing bleconsole minigatt; do
 			[ -x /etc/init.d/$s ] || continue
 			/etc/init.d/$s stop >/dev/null 2>&1 || true
 			if command -v update-rc.d >/dev/null; then update-rc.d -f $s remove >/dev/null 2>&1 || true
@@ -160,20 +165,20 @@ stop_disable() {
 
 if [ $uninstall = 1 ]; then
 	stop_disable
-	rm -f "$bin" "$blebin"
+	rm -f "$bin" "$blebin" "$mgbin"
 	case $init in
 	systemd)
 		rm -f $SYSTEMD_DIR/btconsole.service $SYSTEMD_DIR/btconsole-pairing.service $SYSTEMD_DIR/bleconsole.service \
+			$SYSTEMD_DIR/minigatt.service \
 			$SYSTEMD_DIR/bluetooth.service.d/btconsole-compat.conf
 		systemctl daemon-reload ;;
 	procd) rm -f /etc/init.d/btconsole ;;
-	openrc | sysvinit) rm -f /etc/init.d/btconsole /etc/init.d/btconsole-pairing /etc/init.d/bleconsole ;;
+	openrc | sysvinit) rm -f /etc/init.d/btconsole /etc/init.d/btconsole-pairing /etc/init.d/bleconsole /etc/init.d/minigatt ;;
 	runit)
 		d=$(runit_defs)
-		rm -f "$d/btconsole/run" "$d/btconsole/log/run" "$d/btconsole-pairing/run" "$d/btconsole-pairing/log/run" \
-			"$d/bleconsole/run" "$d/bleconsole/log/run" ;;
+		for s in btconsole btconsole-pairing bleconsole minigatt; do rm -f "$d/$s/run" "$d/$s/log/run"; done ;;
 	esac
-	say "removed btconsole and bleconsole; settings in /etc are left in place"
+	say "removed btconsole, bleconsole and minigatt; settings in /etc are left in place"
 	exit 0
 fi
 
@@ -200,6 +205,7 @@ put() {	# put SRC DST MODE: atomically, so a running binary can be replaced
 }
 put_path() {	# put_path SRC DST MODE: with the binary's path filled in
 	sed -e "s|@PREFIX@|$prefix|g" -e "s|/usr/local/bin/btconsole|$bin|g" -e "s|/usr/local/bin/bleconsole|$blebin|g" \
+	    -e "s|/usr/local/bin/minigatt|$mgbin|g" \
 	    -e "s|PROG=/usr/bin/btconsole|PROG=$bin|" -e "s|^\([[:space:]]*\)/usr/bin/btconsole |\1$bin |" "$1" > "$tmp/.f"
 	put "$tmp/.f" "$2" "$3"
 }
@@ -209,9 +215,11 @@ put_conf() {	# settings: only if not there yet
 
 put "$tmp/btconsole" "$bin" 755
 put "$tmp/bleconsole" "$blebin" 755
+[ $client = 1 ] || put "$tmp/minigatt" "$mgbin" 755
 case $init in
 systemd)
 	put_path "$tmp/systemd/btconsole.service" $SYSTEMD_DIR/btconsole.service 644
+	put_path "$tmp/systemd/minigatt.service" $SYSTEMD_DIR/minigatt.service 644
 	put_path "$tmp/systemd/bleconsole.service" $SYSTEMD_DIR/bleconsole.service 644
 	put_path "$tmp/systemd/btconsole-pairing.service" $SYSTEMD_DIR/btconsole-pairing.service 644
 	put_conf "$tmp/default/btconsole" /etc/default/btconsole
@@ -225,11 +233,13 @@ openrc)
 	put_path "$tmp/openrc/btconsole" /etc/init.d/btconsole 755
 	put_path "$tmp/openrc/btconsole-pairing" /etc/init.d/btconsole-pairing 755
 	put_path "$tmp/openrc/bleconsole" /etc/init.d/bleconsole 755
+	put_path "$tmp/openrc/minigatt" /etc/init.d/minigatt 755
+	put_conf "$tmp/openrc/minigatt.confd" /etc/conf.d/minigatt
 	put_conf "$tmp/openrc/btconsole.confd" /etc/conf.d/btconsole
 	put_conf "$tmp/openrc/bleconsole.confd" /etc/conf.d/bleconsole ;;
 runit)
 	d=$(runit_defs)
-	for s in btconsole btconsole-pairing bleconsole; do
+	for s in btconsole btconsole-pairing bleconsole minigatt; do
 		put_path "$tmp/runit/$s/run" "$d/$s/run" 755
 		put "$tmp/runit/$s/log/run" "$d/$s/log/run" 755
 		put_conf "$tmp/runit/$s/conf" "$d/$s/conf"
@@ -238,26 +248,18 @@ sysvinit)
 	put_path "$tmp/sysvinit/btconsole" /etc/init.d/btconsole 755
 	put_path "$tmp/sysvinit/btconsole-pairing" /etc/init.d/btconsole-pairing 755
 	put_path "$tmp/sysvinit/bleconsole" /etc/init.d/bleconsole 755
+	put_path "$tmp/sysvinit/minigatt" /etc/init.d/minigatt 755
 	put_conf "$tmp/default/btconsole" /etc/default/btconsole ;;
 esac
 if [ $client = 1 ]; then say "installed btconsole $VERSION ($ARCH) as $bin and $blebin"
 else say "installed btconsole $VERSION ($ARCH) as $bin and $blebin, for $init"; fi
 
-# What btconsole needs from the system: bluetoothd (BlueZ), with D-Bus.
-found=
-for b in bluetoothd /usr/libexec/bluetooth/bluetoothd /usr/lib/bluetooth/bluetoothd /usr/sbin/bluetoothd; do
-	command -v "$b" >/dev/null 2>&1 && { found=1; break; }
+# The Bluetooth daemon: bluetoothd where it is installed, otherwise minigatt in its place
+minigatt=minigatt
+for d in /usr/lib/bluetooth/bluetoothd /usr/libexec/bluetooth/bluetoothd /usr/sbin/bluetoothd /usr/bin/bluetoothd; do
+	[ -x "$d" ] && minigatt=
 done
-if [ -z "$found" ]; then
-	say "bluetoothd (BlueZ) isn't installed; btconsole needs it:"
-	if [ -f /etc/openwrt_release ]; then say "  OpenWrt: install kmod-bluetooth bluez-daemon dbus"
-	elif command -v apt-get >/dev/null; then say "  apt-get install bluez"
-	elif command -v apk >/dev/null; then say "  apk add bluez dbus"
-	elif command -v dnf >/dev/null; then say "  dnf install bluez"
-	elif command -v xbps-install >/dev/null; then say "  xbps-install bluez dbus"
-	elif command -v pacman >/dev/null; then say "  pacman -S bluez"
-	fi
-fi
+[ $client = 1 ] || [ -z "$minigatt" ] || say "no bluetoothd (BlueZ) here: minigatt stands in for it"
 
 if [ $upgrade = 1 ]; then
 	say "btconsole is already running: restart it to use the new version (that ends open console sessions)"
@@ -269,18 +271,21 @@ if [ $client = 1 ]; then
 	exit 0
 fi
 [ $start = 1 ] || { say "not started (--no-start)"; exit 0; }
-case $init in
-systemd) systemctl enable --now btconsole ;;
-procd) /etc/init.d/btconsole enable; /etc/init.d/btconsole start ;;
-openrc) rc-update add btconsole default; rc-service btconsole start ;;
-runit) ln -sf "$(runit_defs)/btconsole" "$(runit_svdir)/" ;;
-sysvinit)
-	if command -v update-rc.d >/dev/null; then update-rc.d btconsole defaults
-	elif command -v chkconfig >/dev/null; then chkconfig --add btconsole
-	fi
-	/etc/init.d/btconsole start ;;
-none) say "no init system found: start it with $bin serve" ;;
-esac
+# minigatt first, where it is the daemon (procd starts it itself, with btconsole)
+for s in $minigatt btconsole; do
+	case $init in
+	systemd) systemctl enable --now $s ;;
+	procd) [ $s = minigatt ] || { /etc/init.d/btconsole enable; /etc/init.d/btconsole start; } ;;
+	openrc) rc-update add $s default; rc-service $s start ;;
+	runit) ln -sf "$(runit_defs)/$s" "$(runit_svdir)/" ;;
+	sysvinit)
+		if command -v update-rc.d >/dev/null; then update-rc.d $s defaults
+		elif command -v chkconfig >/dev/null; then chkconfig --add $s
+		fi
+		/etc/init.d/$s start ;;
+	none) say "no init system found: start it with ${minigatt:+$mgbin & }$bin serve"; break ;;
+	esac
+done
 if [ $ble = 1 ]; then
 	case $init in
 	systemd) systemctl enable --now bleconsole ;;

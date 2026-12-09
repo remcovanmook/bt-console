@@ -7,6 +7,10 @@ BTCONSOLE_OPTS=""
 # by default), e.g. "--adapter hci0 --idle-timeout 30m"; see bleconsole --help
 BLECONSOLE_OPTS=""
 
+# minigatt, the stand-in for bluetoothd where there is none (its service is minigatt, which
+# starts only then), e.g. "--adapter hci1"; see minigatt --help
+MINIGATT_OPTS=""
+
 # btconsole pairing, for btconsole-pairing: which button opens pairing mode, e.g.
 #   "--button /dev/input/by-path/platform-gpio-keys-event:KEY_RESTART --led blue:wps"
 # Find it with: btconsole pairing --list-buttons

@@ -12,8 +12,9 @@
 #                                  files below pinned by their sha256. The stable link
 #                                  .../releases/latest/download/btconsole-install.ps1 always
 #                                  serves the newest release's copy.
-#   btconsole-linux-ARCH.sh        Linux self-installers: the static binaries (btconsole and
-#                                  bleconsole) and service files
+#   btconsole-linux-ARCH.sh        Linux self-installers: the static binaries (btconsole,
+#                                  bleconsole, and minigatt for boxes without bluetoothd) and
+#                                  service files
 #   btconsole-macos.sh             the macOS clients, as a self-installer (with --macos)
 #   btconsole-windows-ARCH.exe     the Windows clients (x64, arm64),
 #   bleconsole-windows-ARCH.exe    and
@@ -89,7 +90,7 @@ cp "$BASU_SRC/LICENSE.LGPL2.1" "$c/doc/licenses/basu-LICENSE.LGPL2.1"
 zig_lib=$(${ZIG:-zig} env | sed -n 's/.*"lib_dir": *"\([^"]*\)".*/\1/p')
 cp "$zig_lib/libc/musl/COPYRIGHT" "$c/doc/licenses/musl-COPYRIGHT"
 cat > "$c/doc/licenses/README" <<-EOF
-	btconsole and bleconsole are GPL-2.0-or-later (../LICENSE). The binaries are statically linked with:
+	btconsole, bleconsole and minigatt are GPL-2.0-or-later (../LICENSE). The binaries are statically linked with:
 	  basu $BASU_TAG (sd-bus without systemd), LGPL-2.1: basu-LICENSE.LGPL2.1
 	  musl libc, MIT: musl-COPYRIGHT
 	The source of both btconsole and basu is published with each release.
@@ -128,7 +129,8 @@ for bin in dist/btconsole-linux-*; do
 	cp -R "$c" "$s"
 	cp "$bin" "$s/btconsole"
 	cp "dist/bleconsole-linux-$arch" "$s/bleconsole"
-	chmod 755 "$s/btconsole" "$s/bleconsole"
+	cp "dist/minigatt-linux-$arch" "$s/minigatt"
+	chmod 755 "$s/btconsole" "$s/bleconsole" "$s/minigatt"
 	tar -C "$s" --owner=0 --group=0 --numeric-owner --sort=name -cf - . | gzip -9n > "$stage/$arch.tar.gz"
 	self_installer "$arch" "$stage/$arch.tar.gz" "$out/btconsole-linux-$arch.sh"
 
@@ -136,11 +138,10 @@ for bin in dist/btconsole-linux-*; do
 	[ $# -gt 0 ] || continue
 	goarch=$1
 	shift
-	p=$stage/pkg-$arch	# package layout: /usr/bin/btconsole, /usr/bin/bleconsole
+	p=$stage/pkg-$arch	# package layout: /usr/bin/btconsole, /usr/bin/bleconsole, /usr/bin/minigatt
 	cp -R "$s" "$p"
 	sed -i 's|@PREFIX@|/usr|g' "$p/systemd/"*.service
-	sed -i 's|/usr/local/bin/\(b[tl]econsole\)|/usr/bin/\1|g' "$p/sysvinit/"* "$p/openrc/btconsole" \
-		"$p/openrc/btconsole-pairing" "$p/openrc/bleconsole"
+	sed -i 's|/usr/local/bin/\(b[tl]econsole\|minigatt\)|/usr/bin/\1|g' "$p/sysvinit/"* "$p/openrc/"*
 	mkdir -p "$p/scripts"
 	cp packaging/postinstall.sh packaging/preremove.sh "$p/scripts/"
 	for fmt; do
