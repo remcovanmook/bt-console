@@ -189,7 +189,11 @@ static void test_pairing(void)
 	mgmt_event(ev, event(ev, 0x000e, p, 7));
 	CHECK("pairing: no PIN", last_command() == 0x0017);
 	pairing_done("01:02:03:04:05:06");
-	CHECK("pairing: closes at the first pairing", !pair_until && last_command() == 0x003e);
+	CHECK("pairing: closes at the first pairing, and nothing to advertise without bleconsole serve",
+	      !pair_until && last_command() == 0x0006);
+	nus_at = 1;
+	advertise(0);
+	last_command();
 	/* bluetoothd's of bleconsole serve's: flags connectable and local name, the UUID alone, no scan response */
 	CHECK("pairing: the advertisement bluetoothd makes", !strcmp(last, "0x003e 0141000000000000001200"
 	      "1107" "9ecadc240ee5a9e093f3a3b50100406e\n"));
@@ -199,6 +203,7 @@ static void test_pairing(void)
 	CHECK("pairing: ... with --name", !strcmp(last, "0x003e 0101000000000000001210" "1107"
 	      "9ecadc240ee5a9e093f3a3b50100406e" "0f0969313334305020636f6e736f6c65\n"));
 	adv_name = NULL;
+	nus_at = 0;
 }
 
 static const char *hex(const uint8_t *p, size_t n)
@@ -223,6 +228,8 @@ static void test_gatt(void)
 	dev_name = "i1340P";
 	n_attr = 0; last_end = 0;
 	build_table();
+	CHECK("gatt: without bleconsole serve, GAP, GATT and Device Information", last_end == 0x14 && !nus_at);
+	nus_table();
 	CHECK("gatt: GAP 0x0001-0x0007, GATT 0x0008-0x0011, DIS 0x0012-0x0014",
 	      tab[0].h == 1 && tab[0].end == 7 && tab[7].h == 8 && tab[7].end == 0x11 && h_sc == 0x0a &&
 	      tab[find(0x12)].kind == A_SVC && tab[find(0x12)].end == 0x14);
@@ -233,6 +240,7 @@ static void test_gatt(void)
 	unlink(handle_file);
 	n_attr = 0; last_end = 0;
 	build_table();
+	nus_table();
 	CHECK("gatt: without LL Privacy GAP has 5 handles, and the rest follow", tab[0].end == 5 && tab[find(6)].kind == A_SVC &&
 	      tab[find(0x10)].kind == A_SVC && tab[find(0x13)].kind == A_SVC);
 	ll_privacy = 1;
@@ -241,6 +249,7 @@ static void test_gatt(void)
 	fclose(f);
 	n_attr = 0; last_end = 0;
 	build_table();
+	nus_table();
 }
 
 /* One ATT request on a connection whose other end is ours; the response. */
@@ -329,6 +338,7 @@ static void test_sdp(void)
 	n_recs = 0;
 	next_rec = 0x10000;
 	sdp_records();
+	gatt_record(tab[nus_at].h, tab[nus_at].end, tab[nus_at].uuid, 16, NULL, -2);	/* bleconsole serve's */
 	r = sdp(spp, sizeof(spp), rsp, &len);	/* as btconsole serve registers it on /run/sdp */
 	CHECK("sdp: btconsole's record registered", rsp[0] == 0x76 && len == 4 && rsp[8] == 0x05);
 	/* the sizes of bluetoothd's answers to a Mac, in the capture */
@@ -372,6 +382,61 @@ static void test_sdp(void)
 
 	r = sdp((uint8_t[]){ 0x79, 0, 6, 0, 4, 0, 1, 0, 5 }, 9, rsp, &len);
 	CHECK("sdp: btconsole's record removed", rsp[0] == 0x80 && rsp[6] == 0 && sdp((uint8_t[]){ ATTRS(0x10005) }, 19, rsp, &len) == -2);
+}
+
+/* bleconsole serve, under minigatt: the service while it asks */
+static void test_serve(void)
+{
+	char req[] = "--name\ni1340P console\n--psm\n0\n--\n/bin/cat\n\n", bad[] = "--insecure\n\n", reply[128];
+	uint8_t base_hash[16], rsp[64];
+	int sv[2], cs[2], i;
+	size_t len;
+	ssize_t n;
+
+	for (i = 0; i < MAX_CONNS; i++)
+		conns[i].fd = conns[i].sess = -1;
+	n_attr = 0; last_end = 0; nus_at = 0;
+	build_table();
+	memcpy(base_hash, db_hash, 16);
+	n_recs = 0; next_rec = 0x10000;
+	sdp_records();
+	socketpair(AF_UNIX, SOCK_SEQPACKET, 0, cs);
+	conns[0] = (struct conn){ .fd = cs[0], .sess = -1, .mtu = 23, .sc_ccc = 2 };
+	strcpy(conns[0].peer, MAC);
+
+	socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+	serve_start(sv[0], bad);
+	memset(reply, 0, sizeof(reply));
+	n = read(sv[1], reply, sizeof(reply) - 1);
+	CHECK("serve: --insecure isn't for minigatt", n > 0 && !strncmp(reply, "error --insecure", 16) && !nus_at);
+	close(sv[1]);
+
+	socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+	serve_start(sv[0], req);
+	memset(reply, 0, sizeof(reply));
+	n = read(sv[1], reply, sizeof(reply) - 1);
+	CHECK("serve: on, with its options", n > 0 && !strcmp(reply, "serving i1340P console\n") && serve_client == sv[0] &&
+	      !psm && command && !strcmp(command[0], "/bin/cat") && !command[1]);
+	CHECK("serve: the service where bluetoothd put it, no PSM", tab[nus_at].h == 0x51 && tab[nus_at].end == 0x56 && h_tx == 0x53);
+	n = recv(cs[1], rsp, sizeof(rsp), MSG_DONTWAIT);
+	CHECK("serve: Service Changed for its handles", n == 7 && !strcmp(hex(rsp, 7), "1d0a0051005600"));
+	last_command();
+	CHECK("serve: advertising under its name", !strcmp(last, "0x003e 0101000000000000001210" "1107"
+	      "9ecadc240ee5a9e093f3a3b50100406e" "0f0969313334305020636f6e736f6c65\n"));
+	CHECK("serve: its SDP record", sdp((uint8_t[]){ 0x02, 0, 2, 0, 8, 0x35, 3, 0x19, 0x01, 0x00, 0, 48, 0 }, 13, rsp, &len) == 4);
+
+	serve_start(sv[1], (char[]){ "\n" });
+	CHECK("serve: once at a time", serve_client == sv[0]);	/* and that closed sv[1] */
+	serve_stop("test");
+	n = recv(cs[1], rsp, sizeof(rsp), MSG_DONTWAIT);
+	CHECK("serve: off: Service Changed again", n == 7 && !strcmp(hex(rsp, 7), "1d0a0051005600"));
+	CHECK("serve: off: the table and its hash as before", !nus_at && last_end == 0x14 && !memcmp(db_hash, base_hash, 16) &&
+	      serve_client < 0);
+	CHECK("serve: off: no advertisement, no SDP record", last_command() == 0x003f &&
+	      sdp((uint8_t[]){ 0x02, 0, 2, 0, 8, 0x35, 3, 0x19, 0x01, 0x00, 0, 48, 0 }, 13, rsp, &len) == 3);
+	conns[0].fd = -1;
+	close(cs[0]);
+	close(cs[1]);
 }
 
 static void test_remove(void)
@@ -419,6 +484,7 @@ int main(void)
 	test_gatt();
 	test_att();
 	test_sdp();
+	test_serve();
 	test_remove();
 	printf(fails ? "%d failed\n" : "all passed\n", fails);
 	return fails != 0;

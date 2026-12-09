@@ -3,13 +3,14 @@
  * minigatt: what btconsole and bleconsole need of bluetoothd, and nothing else, for a box that is
  * only a console and has no bluetoothd (nor D-Bus). It owns the adapter: never with bluetoothd.
  *
- *   minigatt [--adapter hciN|ADDRESS] [options] [-- command ...]	(see usage())
+ *   minigatt [--adapter hciN|ADDRESS] [--storage DIR]		(see usage())
  *   minigatt pair [SECONDS] | remove ADDRESS			(its control socket, minigatt.h)
  *
  * - the kernel's management socket: settings, advertising, saying yes to pairings, and the keys,
  *   kept where bluetoothd keeps them (DIR, default /var/lib/bluetooth), so either can take over
- * - an SDP server with one record: Serial Port on RFCOMM channel 22 (btconsole serve listens there)
- * - a GATT server on the ATT channel: GAP, GATT and the Nordic UART Service, a session for each
+ * - bluetoothd's SDP server, where btconsole serve registers its Serial Port record (/run/sdp)
+ * - a GATT server on LE and over classic: GAP, GATT, Device Information, and while bleconsole
+ *   serve asks for it (over the control socket), the Nordic UART Service, a session for each
  *   connection that subscribes
  *
  * The kernel does HCI, L2CAP, RFCOMM and the pairing itself.
@@ -65,6 +66,7 @@ static char adapter_str[18];
 static const char *dev_name, *adv_name, *storage = "/var/lib/bluetooth";	/* adv_name: --name */
 static unsigned psm = 0xc3, dev_class;	/* --psm: bleconsole serve's L2CAP channel, 0 for none */
 static int ll_privacy, chan_fd = -1;
+static int nus_at, serve_client = -1;	/* where the UART service starts in the table (0: off); who asked for it */
 
 /*
  * ---- keys: bluetoothd's own files ----
@@ -539,6 +541,8 @@ static void advertise(int discoverable)
 				      0x01, 0x00, 0x40, 0x6e };	/* instance 1, flags, ..., advert length 18: the UUID */
 	size_t len = 11 + 18, nl;
 
+	if (!nus_at)	/* nothing to advertise: bluetoothd advertises only what is registered */
+		return;
 	/*
 	 * --name, bleconsole serve's LocalName: then bluetoothd puts it in the scan response itself,
 	 * shortened if it doesn't fit, and drops the local-name flag (generate_scan_rsp(), serialize_name())
@@ -569,6 +573,7 @@ static void advertise(int discoverable)
 /* pair_until: now_ms() at which pairing mode closes; 0: closed */
 
 static int ctl_fd = -1;
+static void serve_start(int fd, char *req);
 
 static void ctl_say(int fd, const char *fmt, const char *arg)
 {
@@ -689,27 +694,35 @@ static void remove_device(int fd, const char *peer)
 
 static void ctl_accept(void)
 {
-	char line[64] = "", peer[18];
+	static char line[2048];
+	char peer[18];
 	unsigned secs;
 	int fd = accept4(ctl_fd, NULL, NULL, SOCK_CLOEXEC);
 	struct pollfd p = { .fd = fd, .events = POLLIN };
+	size_t got = 0;
 	ssize_t n;
 
 	if (fd < 0)
 		return;
-	if (poll(&p, 1, 1000) <= 0 || (n = read(fd, line, sizeof(line) - 1)) <= 0) {
-		close(fd);
-		return;
+	/* a line; "serve" takes lines up to an empty one */
+	while (got < sizeof(line) - 1 && poll(&p, 1, 1000) > 0 && (n = read(fd, line + got, sizeof(line) - 1 - got)) > 0) {
+		line[got += n] = 0;
+		if (strncmp(line, "serve\n", 6) ? strchr(line, '\n') != NULL : strstr(line, "\n\n") != NULL)
+			break;
 	}
-	line[n] = 0;
+	line[got] = 0;
+	if (!strncmp(line, "serve\n", 6) && strstr(line, "\n\n")) {
+		serve_start(fd, line + 6);
+		return;		/* the connection stays, or serve_start closed it */
+	}
 	if (sscanf(line, "pair %u", &secs) == 1 && secs >= 10 && secs <= 3600) {
 		pairing_open(fd, secs);
 		return;		/* the connection stays: it hears how pairing mode ends */
 	}
 	if (sscanf(line, "remove %17s", peer) == 1)
 		remove_device(fd, peer);
-	else
-		ctl_say(fd, "error %s\n", "pair SECONDS (10 to 3600) | remove ADDRESS");
+	else if (got)
+		ctl_say(fd, "error %s\n", "pair SECONDS (10 to 3600) | remove ADDRESS | serve");
 	close(fd);
 }
 
@@ -763,9 +776,9 @@ static int control(int argc, char **argv)
  *   Generic Attribute, 10 handles: Service Changed and its CCC, Client Supported Features, Database
  *     Hash; the last two handles stay empty, they are for EATT (populate_gatt_service)
  *   Device Information, 3 handles: PnP ID (populate_devinfo_service)
- *   the Nordic UART Service as bleconsole serve registers it: where /var/lib/btconsole/ble-handle
- *     says bluetoothd put it, else at the first free handle; the L2CAP channel's PSM (unless
- *     --psm 0), TX with its CCC, RX
+ *   while bleconsole serve asks for it, the Nordic UART Service as bleconsole serve registers it:
+ *     where /var/lib/btconsole/ble-handle says bluetoothd put it, else at the first free handle; the
+ *     L2CAP channel's PSM (unless --psm 0), TX with its CCC, RX
  * With LL Privacy that is 0x0001-0x0007, 0x0008-0x0011, 0x0012-0x0014.
  */
 enum { A_SVC, A_CHRC, A_NAME, A_APPEARANCE, A_CAR, A_SC, A_SC_CCC, A_CLI_FEAT, A_HASH, A_PNP, A_PSM, A_TX, A_TX_CCC, A_RX };
@@ -983,9 +996,6 @@ static int hash_table(int check_only)
 static void build_table(void)
 {
 	static const uint8_t gap[2] = { 0x00, 0x18 }, gatt[2] = { 0x01, 0x18 }, dis[2] = { 0x0a, 0x18 };
-	uint8_t u[16];
-	unsigned h = 0;
-	FILE *f;
 
 	next_h = 1;
 	service(gap, 2, ll_privacy ? 7 : 5, 1);
@@ -1004,7 +1014,17 @@ static void build_table(void)
 		logmsg("no cmac(aes) from the kernel: no Database Hash");
 	service(dis, 2, 3, 0);
 	chrc16(A_PNP, 0x2a50, 0x02);
+	hash_table(0);
+}
 
+/* bleconsole serve's service, added to the table */
+static void nus_table(void)
+{
+	uint8_t u[16];
+	unsigned h = 0;
+	FILE *f;
+
+	nus_at = n_attr;
 	/* where bluetoothd put bleconsole serve's service on this box: it counts up at every registration */
 	f = fopen(HANDLE_FILE, "re");
 	if (f) {
@@ -1073,6 +1093,8 @@ static pid_t run_session(int fd, const char *peer, int others)
 		close(holds[i].fd);
 	if (ctl_fd >= 0)
 		close(ctl_fd);
+	if (serve_client >= 0)
+		close(serve_client);
 	if (pair_client >= 0)
 		close(pair_client);
 	for (i = 0; i < MAX_HELD; i++)
@@ -1428,7 +1450,7 @@ static void add_rec(uint32_t handle, int owner, const uint8_t *data, size_t len)
 	db_state = time(NULL);
 }
 
-static uint32_t gatt_record(uint16_t start, uint16_t end, const uint8_t *uuid, int ulen, const char *name)
+static uint32_t gatt_record(uint16_t start, uint16_t end, const uint8_t *uuid, int ulen, const char *name, int owner)
 {
 	uint8_t d[200], *p = d, *s, *t;
 
@@ -1461,7 +1483,7 @@ static uint32_t gatt_record(uint16_t start, uint16_t end, const uint8_t *uuid, i
 		p = de_text(ATTR(p, 0x0100), name);
 		p = de_text(ATTR(p, 0x0102), "BlueZ");
 	}
-	add_rec(next_rec, -1, d, p - d);
+	add_rec(next_rec, owner, d, p - d);
 	return next_rec++;
 }
 
@@ -1502,7 +1524,7 @@ static void sdp_records(void)
 	p = de_u16(ATTR(p, 0x0205), 0x0002);
 	add_rec(next_rec++, -1, d, p - d);
 
-	for (i = 0; i < n_attr; i++) {
+	for (i = 0; i < (nus_at ? nus_at : n_attr); i++) {
 		const struct attr *a = &tab[i];
 		const char *name = NULL;
 
@@ -1511,7 +1533,7 @@ static void sdp_records(void)
 		if (a->ulen == 2)
 			name = a->uuid[0] == 0x00 ? "Generic Access Profile" : a->uuid[0] == 0x01 ? "Generic Attribute Profile" :
 			       "Device Information";
-		gatt_record(a->h, a->end, a->uuid, a->ulen, name);
+		gatt_record(a->h, a->end, a->uuid, a->ulen, name, -1);
 	}
 }
 
@@ -2046,24 +2068,158 @@ static void att_accept(int lfd, int bredr)
 	att_connected(&conns[i]);
 }
 
+/*
+ * ---- the console over BLE, while bleconsole serve asks ----
+ *
+ * As under bluetoothd, where bleconsole serve registers its service and advertisement and they go
+ * when it does: "serve" on the control socket, then bleconsole serve's arguments a line each and an
+ * empty line. The service, its SDP record, the L2CAP channel and the advertisement last as long as
+ * that connection; connected clients that subscribed to Service Changed hear of both.
+ */
+static void sc_indicate(uint16_t start, uint16_t end)
+{
+	uint8_t ind[7] = { 0x1d, h_sc & 0xff, h_sc >> 8, start & 0xff, start >> 8, end & 0xff, end >> 8 };
+	int i;
+
+	for (i = 0; i < MAX_CONNS; i++)
+		if (conns[i].fd >= 0 && conns[i].sc_ccc & 2 && write(conns[i].fd, ind, 7) < 0) { }
+}
+
+static int same_adapter(const char *want)
+{
+	bdaddr_t b;
+
+	return !strncmp(want, "hci", 3) ? (unsigned)atoi(want + 3) == hci_index : str2ba(want, &b) == 0 && !memcmp(&b, &adapter, 6);
+}
+
+/* bleconsole serve's options (bleserve.c), for the service; an error, or NULL */
+static const char *serve_options(char *req)
+{
+	static const struct option opts[] = {
+		{ "adapter", required_argument, NULL, 'i' }, { "insecure", no_argument, NULL, 'I' },
+		{ "storage", required_argument, NULL, 's' }, { "name", required_argument, NULL, 'N' },
+		{ "psm", required_argument, NULL, 'P' }, { "no-winsize", no_argument, NULL, 'W' },
+		{ "idle-timeout", required_argument, NULL, 'T' }, { "first-input-timeout", required_argument, NULL, 'F' },
+		{ "gap", required_argument, NULL, 'G' }, { NULL, 0, NULL, 0 }
+	};
+	static char *argv[64];
+	int argc = 0, opt;
+
+	argv[argc++] = "serve";
+	while (*req && *req != '\n' && argc < 63) {
+		argv[argc++] = req;
+		req = strchr(req, '\n');
+		*req++ = 0;
+	}
+	argv[argc] = NULL;
+	adv_name = NULL;
+	psm = 0xc3;
+	winsize_enabled = 1;
+	idle_ms = 0;
+	first_input_ms = 30000;
+	optind = 0;
+	opterr = 0;
+	while ((opt = getopt_long(argc, argv, "+i:", opts, NULL)) != -1) {
+		switch (opt) {
+		case 'i':
+			if (!same_adapter(optarg))
+				return "--adapter: minigatt has another adapter";
+			break;
+		case 'I': return "--insecure: not under minigatt";
+		case 's': case 'G': break;	/* minigatt's own storage; no gap needed */
+		case 'N': adv_name = optarg; break;
+		case 'P':
+			psm = strtoul(optarg, NULL, 0);
+			if (psm && (psm < 0x80 || psm > 0xff))
+				return "--psm: 0x80 to 0xff, or 0 for no L2CAP channel";
+			break;
+		case 'W': winsize_enabled = 0; break;
+		case 'T': case 'F':
+			if ((*(opt == 'T' ? &idle_ms : &first_input_ms) = parse_duration_ms(optarg)) < 0)
+				return "a timeout: give seconds, or a number with s, m or h";
+			break;
+		default: return "an option bleconsole serve doesn't have";
+		}
+	}
+	command = optind < argc ? argv + optind : default_command();
+	return command ? NULL : "no agetty, getty or login found: give the session command after --";
+}
+
+static void serve_start(int fd, char *req)
+{
+	const char *err = serve_client >= 0 ? "bleconsole serve runs already" : serve_options(req);
+
+	if (err) {
+		ctl_say(fd, "error %s\n", err);
+		close(fd);
+		return;
+	}
+	serve_client = fd;
+	if (psm && (chan_fd = chan_listen()) < 0)
+		psm = 0;	/* and no characteristic that promises one */
+	nus_table();
+	gatt_record(tab[nus_at].h, tab[nus_at].end, tab[nus_at].uuid, 16, NULL, -2);
+	sc_indicate(tab[nus_at].h, tab[nus_at].end);
+	advertise(pair_until != 0);
+	logmsg("the console over BLE: Nordic UART Service at 0x%04x-0x%04x%s", tab[nus_at].h, tab[nus_at].end,
+	       psm ? ", and its L2CAP channel" : "");
+	ctl_say(fd, "serving %s\n", adv_name ? adv_name : dev_name);
+}
+
+static void serve_stop(const char *why)
+{
+	uint16_t start = tab[nus_at].h, end = tab[nus_at].end;
+	int i;
+
+	if (serve_client < 0)
+		return;
+	close(serve_client);
+	serve_client = -1;
+	for (i = 0; i < MAX_CONNS; i++)
+		if (conns[i].sess >= 0) {
+			if (conns[i].pid > 0)
+				kill(conns[i].pid, SIGTERM);
+			close(conns[i].sess);
+			conns[i].sess = -1;
+			conns[i].pid = 0;
+			conns[i].subscribed = 0;
+		}
+	for (i = 0; i < MAX_CHAN; i++)
+		if (chans[i] > 0)
+			kill(chans[i], SIGTERM);
+	if (chan_fd >= 0)
+		close(chan_fd);
+	chan_fd = -1;
+	mgmt_cmd(0x003f, (uint8_t[1]){ 1 }, 1, "remove advertising");
+	n_attr = nus_at;
+	nus_at = 0;
+	for (i = n_attr - 1; tab[i].kind != A_SVC; i--)
+		;
+	last_end = tab[i].end;
+	hash_table(0);
+	for (i = 0; i < n_recs; )
+		if (recs[i].owner == -2)
+			recs[i] = recs[--n_recs];
+		else
+			i++;
+	db_state = time(NULL);
+	sc_indicate(start, end);
+	logmsg("the console over BLE is off (%s)", why);
+}
+
 static void usage(FILE *f)
 {
 	fprintf(f,
-		"usage: minigatt [options] [-- command ...]   be bluetoothd for btconsole and bleconsole\n"
-		"       minigatt pair [SECONDS]               open pairing mode (default 120 s)\n"
-		"       minigatt remove ADDRESS               unpair a device\n"
+		"usage: minigatt [options]        be bluetoothd for btconsole and bleconsole, without D-Bus\n"
+		"       minigatt pair [SECONDS]  open pairing mode (default 120 s)\n"
+		"       minigatt remove ADDRESS  unpair a device\n"
 		"\n"
 		"  -i, --adapter ADAPTER  hciN or its address (default hci0); minigatt owns it: not with bluetoothd\n"
-		"      --name NAME        advertise the console as NAME (bleconsole serve --name)\n"
 		"      --storage DIR      bluetoothd's state directory, for the keys (default /var/lib/bluetooth)\n"
-		"      --psm N            bleconsole's own L2CAP channel (default 0x%02x; 0: none)\n"
-		"      --idle-timeout T   log a session out after T with no input (e.g. 15m; default: never)\n"
-		"      --first-input-timeout T\n"
-		"                         drop a connection that sends no key within T (default 30s; 0 = never)\n"
-		"      --no-winsize       don't ask the client's terminal for its size\n"
-		"  command                run for each session on a pty, as for btconsole serve\n"
 		"\n"
-		"The adapter's name is bluetoothd's: the alias it stored, or the host's name.\n", psm);
+		"The adapter's name is bluetoothd's: the alias it stored, or the host's name. btconsole serve and\n"
+		"bleconsole serve work with it as with bluetoothd; the console over BLE is on while bleconsole\n"
+		"serve runs.\n");
 }
 
 /* --adapter: hciN, or an address; sets hci_index and adapter. */
@@ -2098,12 +2254,7 @@ int main(int argc, char **argv)
 
 	static const struct option opts[] = {
 		{ "adapter", required_argument, NULL, 'i' },
-		{ "name", required_argument, NULL, 'N' },
 		{ "storage", required_argument, NULL, 's' },
-		{ "psm", required_argument, NULL, 'P' },
-		{ "idle-timeout", required_argument, NULL, 'T' },
-		{ "first-input-timeout", required_argument, NULL, 'F' },
-		{ "no-winsize", no_argument, NULL, 'W' },
 		{ "help", no_argument, NULL, 'h' },
 		{ NULL, 0, NULL, 0 }
 	};
@@ -2117,23 +2268,7 @@ int main(int argc, char **argv)
 	while ((opt = getopt_long(argc, argv, "+i:h", opts, NULL)) != -1) {
 		switch (opt) {
 		case 'i': want = optarg; break;
-		case 'N': adv_name = optarg; break;
 		case 's': storage = optarg; break;
-		case 'P':
-			psm = strtoul(optarg, NULL, 0);
-			if (psm && (psm < 0x80 || psm > 0xff)) {
-				fprintf(stderr, "minigatt: --psm %s: 0x80 to 0xff, or 0 for none\n", optarg);
-				return 2;
-			}
-			break;
-		case 'T':
-		case 'F':
-			if ((*(opt == 'T' ? &idle_ms : &first_input_ms) = parse_duration_ms(optarg)) < 0) {
-				fprintf(stderr, "minigatt: %s: give seconds, or a number with s, m or h\n", optarg);
-				return 2;
-			}
-			break;
-		case 'W': winsize_enabled = 0; break;
 		case 'h': usage(stdout); return 0;
 		default: usage(stderr); return 2;
 		}
@@ -2148,11 +2283,6 @@ int main(int argc, char **argv)
 	if (keyfile_get(path, "General", "Alias", name, sizeof(name)) < 0 || !name[0])
 		gethostname(name, sizeof(name) - 1);
 	dev_name = name;
-	command = optind < argc ? argv + optind : default_command();
-	if (!command) {
-		fprintf(stderr, "minigatt: no getty or login to run (give a command after --)\n");
-		return 1;
-	}
 	signal(SIGCHLD, SIG_DFL);
 	for (i = 0; i < MAX_CONNS; i++)
 		conns[i].fd = conns[i].sess = -1;
@@ -2160,12 +2290,6 @@ int main(int argc, char **argv)
 	load_keys();
 	mgmt_setup();
 	build_table();
-	for (i = n_attr - 1; tab[i].kind != A_SVC; i--)
-		;
-	logmsg("GATT: Nordic UART Service at 0x%04x-0x%04x%s", tab[i].h, tab[i].end,
-	       ll_privacy ? "" : " (no LL Privacy: GAP has 5 handles)");
-	if (psm)
-		chan_fd = chan_listen();
 	att = att_fd = att_listen(0);
 	att_br_fd = att_listen(1);
 	sdp = sdp_fd = sdp_listen();
@@ -2175,8 +2299,8 @@ int main(int argc, char **argv)
 	logmsg("minigatt: GATT on the ATT channel%s, SDP %s", att_br_fd >= 0 ? " and PSM 31" : "", sdp >= 0 ? "on PSM 1 and /run/sdp" : "not available");
 
 	for (;;) {
-		/* the listeners, the SDP clients, two for each ATT connection, control, then the holds */
-		enum { B = 6 + MAX_SDP_CLIENTS, C = B + 2 * MAX_CONNS, H = C + 2 };
+		/* the listeners, the SDP clients, two for each ATT connection, control (3), then the holds */
+		enum { B = 6 + MAX_SDP_CLIENTS, C = B + 2 * MAX_CONNS, H = C + 3 };
 		struct pollfd fds[H + MAX_HOLDS] = {
 			{ .fd = mgmt, .events = POLLIN }, { .fd = att, .events = POLLIN }, { .fd = sdp, .events = POLLIN },
 			{ .fd = chan_fd, .events = POLLIN }, { .fd = sdp_unix, .events = POLLIN },
@@ -2196,6 +2320,7 @@ int main(int argc, char **argv)
 			fds[H + i] = (struct pollfd){ .fd = holds[i].fd, .events = POLLIN };
 		fds[C] = (struct pollfd){ .fd = ctl_fd, .events = POLLIN };
 		fds[C + 1] = (struct pollfd){ .fd = pair_client, .events = POLLIN };
+		fds[C + 2] = (struct pollfd){ .fd = serve_client, .events = POLLIN };
 		{
 			int t = hold_timeout();
 			long left = pair_until ? pair_until - now_ms() : -1;
@@ -2211,6 +2336,9 @@ int main(int argc, char **argv)
 			ctl_accept();
 		if (pair_client >= 0 && fds[C + 1].fd == pair_client && fds[C + 1].revents)
 			pairing_close("its caller went away", NULL);
+		if (serve_client >= 0 && fds[C + 2].fd == serve_client && fds[C + 2].revents &&
+		    read(serve_client, buf, sizeof(buf)) <= 0)
+			serve_stop("bleconsole serve stopped");
 		for (i = 0; i < n_holds; i++)
 			if (fds[H + i].revents)
 				hold_accept(i);

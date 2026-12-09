@@ -7,6 +7,9 @@
  *   pair SECONDS     -> "open", then "refused ADDRESS" for each device that is paired already,
  *                       then "paired ADDRESS" or "closed WHY"
  *   remove ADDRESS   -> "removed ADDRESS" or "unknown ADDRESS"
+ *   serve, then bleconsole serve's arguments a line each, then an empty line
+ *                    -> "serving NAME", and the console over BLE is on until the connection
+ *                       closes; or "error WHY"
  */
 #ifndef BTCONSOLE_MINIGATT_H
 #define BTCONSOLE_MINIGATT_H
@@ -25,5 +28,7 @@ int mg_running(void);
 int mg_request(const char *line);
 /* One line of an answer into buf, without its newline; its length, 0 at the end, -1 on error. */
 int mg_read_line(int fd, char *buf, size_t len);
+/* bleconsole serve under minigatt: ask it to serve with these arguments, for as long as this runs. */
+int mg_serve(char **args);
 
 #endif

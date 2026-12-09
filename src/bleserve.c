@@ -1135,11 +1135,8 @@ int ble_serve(int argc, char **argv)
 		return 1;
 	}
 	s.profile = ble_profile_named(BLE_SERVE_PROFILE);
-	if (mg_running()) {
-		/* minigatt, in bluetoothd's place, offers the service and the channel itself */
-		logmsg("minigatt runs on this box and serves the console over BLE itself: nothing to do here");
-		return 0;
-	}
+	if (mg_running())	/* minigatt, in bluetoothd's place: it offers the service while this runs */
+		return mg_serve(argv + 1);
 
 	sigemptyset(&sigs);
 	sigaddset(&sigs, SIGCHLD);
@@ -1151,9 +1148,11 @@ int ble_serve(int argc, char **argv)
 	signal(SIGPIPE, SIG_IGN);
 
 	r = sd_bus_open_system(&s.bus);
-	if (r < 0) {
-		logmsg("system bus: %s", strerror(-r));
-		return 1;
+	if (r < 0) {	/* no D-Bus, so no bluetoothd: minigatt's box, before minigatt is up */
+		logmsg("system bus: %s: minigatt's, then", strerror(-r));
+		close(sfd);
+		sigprocmask(SIG_UNBLOCK, &sigs, NULL);
+		return mg_serve(argv + 1);
 	}
 	if (s.psm && (s.chan_fd = chan_listen(&s)) < 0)
 		s.psm = 0;	/* and no characteristic that promises one */
