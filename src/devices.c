@@ -10,9 +10,13 @@
  *
  * Client side: dbus_find_paired() resolves a name to an address from this machine's paired devices,
  * and dbus_paired_adapters() says which local adapter(s) hold the pairing, to connect from.
+ *
+ * On a box that runs minigatt instead of bluetoothd, the devices are read from the files both of
+ * them keep (/var/lib/bluetooth/<adapter>/<device>/info), and minigatt removes them.
  */
 #define _GNU_SOURCE
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,7 +26,9 @@
 
 #include "sdbus.h"
 
+#include "bt.h"
 #include "devices.h"
+#include "minigatt.h"
 #include "enrol.h"
 
 #define MAX_DEVICES 64
@@ -75,7 +81,103 @@ static int by_name(const void *a, const void *b)
 	return c ? c : strcmp(x->address, y->address);
 }
 
-/* Paired devices known to bluetoothd, sorted by name, optionally on one adapter only. */
+#ifndef BT_STORAGE
+#define BT_STORAGE	"/var/lib/bluetooth"
+#endif
+
+/* One value of a device's info file, as minigatt and bluetoothd keep it; 0 or -1. */
+static int info_value(const char *path, const char *group, const char *key, char *out, size_t len)
+{
+	char line[1024], sect[64] = "";
+	size_t kl = strlen(key);
+	int found = -1;
+	FILE *f = fopen(path, "re");
+
+	if (!f)
+		return -1;
+	while (found < 0 && fgets(line, sizeof(line), f)) {
+		line[strcspn(line, "\r\n")] = 0;
+		if (line[0] == '[')
+			sscanf(line, "[%63[^]]", sect);
+		else if (!strcmp(sect, group) && !strncmp(line, key, kl) && line[kl] == '=') {
+			snprintf(out, len, "%s", line + kl + 1);
+			found = 0;
+		}
+	}
+	fclose(f);
+	return found;
+}
+
+/*
+ * Under minigatt: the devices in its files with a key, from every adapter's directory or the one
+ * whose address is ADAPTER. Paired and bonded mean a stored key, as for bluetoothd; whether one
+ * is connected isn't known.
+ */
+static int list_stored(const char *adapter, struct bt_device *devs, int max)
+{
+	DIR *top = opendir(BT_STORAGE), *d;
+	struct dirent *a, *e;
+	char path[600], v[64];
+	int n = 0;
+
+	if (!top) {
+		fprintf(stderr, "btconsole: %s: %s\n", BT_STORAGE, strerror(errno));
+		return -1;
+	}
+	while ((a = readdir(top))) {
+		if (strlen(a->d_name) != 17 || (adapter && strcasecmp(adapter, a->d_name)))
+			continue;
+		snprintf(path, sizeof(path), "%s/%s", BT_STORAGE, a->d_name);
+		if (!(d = opendir(path)))
+			continue;
+		while ((e = readdir(d)) && n < max) {
+			struct bt_device dv = { .connected = -1 };
+
+			if (strlen(e->d_name) != 17 || e->d_name[2] != ':')
+				continue;
+			snprintf(path, sizeof(path), "%s/%s/%s/info", BT_STORAGE, a->d_name, e->d_name);
+			dv.bonded = info_value(path, "LinkKey", "Key", v, sizeof(v)) == 0 ||
+				    info_value(path, "LongTermKey", "Key", v, sizeof(v)) == 0 ||
+				    info_value(path, "PeripheralLongTermKey", "Key", v, sizeof(v)) == 0 ||
+				    info_value(path, "SlaveLongTermKey", "Key", v, sizeof(v)) == 0;
+			if (!dv.bonded)
+				continue;
+			dv.paired = 1;
+			dv.trusted = info_value(path, "General", "Trusted", v, sizeof(v)) == 0 && !strcmp(v, "true");
+			snprintf(dv.address, sizeof(dv.address), "%s", e->d_name);
+			snprintf(dv.adapter, sizeof(dv.adapter), "%s", a->d_name);
+			if (info_value(path, "General", "Alias", dv.name, sizeof(dv.name)) < 0 &&
+			    info_value(path, "General", "Name", dv.name, sizeof(dv.name)) < 0)
+				snprintf(dv.name, sizeof(dv.name), "%s", e->d_name);
+			devs[n++] = dv;
+		}
+		closedir(d);
+	}
+	closedir(top);
+	return n;
+}
+
+/* Under minigatt: ADAPTER, /org/bluez/hciN as bluetoothd names it, as an address into addr. */
+static const char *adapter_addr(const char *adapter, char addr[18])
+{
+	struct hci_dev_info di;
+	int fd, r;
+
+	if (!adapter || strncmp(adapter, "/org/bluez/hci", 14))
+		return adapter;
+	memset(&di, 0, sizeof(di));
+	di.dev_id = atoi(adapter + 14);
+	fd = socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC, BTPROTO_HCI);
+	r = fd < 0 ? -1 : ioctl(fd, HCIGETDEVINFO, &di);
+	if (fd >= 0)
+		close(fd);
+	if (r < 0)
+		return "none";
+	ba2str(&di.bdaddr, addr);
+	return addr;
+}
+
+/* Paired devices known to bluetoothd (or minigatt), sorted by name, optionally on one adapter only. */
 static int list_paired(sd_bus *bus, const char *adapter, struct bt_device *devs, int max)
 {
 	sd_bus_error e = SD_BUS_ERROR_NULL;
@@ -83,6 +185,14 @@ static int list_paired(sd_bus *bus, const char *adapter, struct bt_device *devs,
 	const char *path, *iface;
 	int n = 0, r;
 
+	if (!bus || mg_running()) {
+		char addr[18];
+
+		n = list_stored(adapter_addr(adapter, addr), devs, max);
+		if (n > 0)
+			qsort(devs, n, sizeof(*devs), by_name);
+		return n;
+	}
 	r = sd_bus_call_method(bus, "org.bluez", "/", "org.freedesktop.DBus.ObjectManager",
 			       "GetManagedObjects", &e, &m, "");
 	if (r < 0) {
@@ -243,7 +353,7 @@ int devices_main(int argc, char **argv)
 	struct bt_device devs[MAX_DEVICES];
 	char adapter[64] = "";
 	sd_bus *bus = NULL;
-	int n, i, r, rc = 0, all = 0, yes = 0, argi = 1;
+	int n, i, r, rc = 0, all = 0, yes = 0, argi = 1, minigatt;
 	const char *cmd = "list";
 
 	if (argi + 1 < argc && (!strcmp(argv[argi], "--adapter") || !strcmp(argv[argi], "-i"))) {
@@ -271,7 +381,8 @@ int devices_main(int argc, char **argv)
 		return 2;
 	}
 
-	r = sd_bus_open_system(&bus);
+	minigatt = mg_running();	/* then no D-Bus: its files, and its control socket */
+	r = minigatt ? 0 : sd_bus_open_system(&bus);
 	if (r < 0) {
 		fprintf(stderr, "btconsole: system bus: %s\n", strerror(-r));
 		return 1;
@@ -313,6 +424,12 @@ int devices_main(int argc, char **argv)
 			}
 			continue;
 		}
+		if (!strcmp(cmd, "untrust") && minigatt) {
+			/* minigatt trusts nobody; bluetoothd's Trusted is left for bluetoothd */
+			printf("%s: %s\n", devs[k].name, devs[k].trusted ? "trusted by bluetoothd; minigatt trusts nobody: "
+			       "untrust it while bluetoothd runs" : "not trusted");
+			continue;
+		}
 		if (!strcmp(cmd, "untrust")) {
 			if (devs[k].trusted == 0) {
 				if (!all)
@@ -337,8 +454,21 @@ int devices_main(int argc, char **argv)
 				if (!fgets(answer, sizeof(answer), stdin) || (answer[0] != 'y' && answer[0] != 'Y'))
 					continue;
 			}
-			r = sd_bus_call_method(bus, "org.bluez", devs[k].adapter, "org.bluez.Adapter1",
-					       "RemoveDevice", &e, NULL, "o", devs[k].path);
+			if (minigatt) {
+				char line[40], answer[64] = "";
+				int fd;
+
+				snprintf(line, sizeof(line), "remove %s\n", devs[k].address);
+				fd = mg_request(line);
+				r = fd >= 0 && mg_read_line(fd, answer, sizeof(answer)) > 0 && !strncmp(answer, "removed", 7) ? 0 : -EIO;
+				if (fd >= 0)
+					close(fd);
+				if (r < 0)
+					sd_bus_error_set_const(&e, "minigatt", answer[0] ? answer : "no answer");
+			} else {
+				r = sd_bus_call_method(bus, "org.bluez", devs[k].adapter, "org.bluez.Adapter1",
+						       "RemoveDevice", &e, NULL, "o", devs[k].path);
+			}
 		}
 		if (r < 0) {
 			fprintf(stderr, "btconsole: %s %s: %s\n", cmd, devs[k].name,

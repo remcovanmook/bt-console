@@ -34,6 +34,7 @@
 
 #include "bt.h"
 #include "enrol.h"
+#include "minigatt.h"
 #include "session.h"
 #include "util.h"
 
@@ -329,7 +330,9 @@ static void mgmt_send(uint16_t op, const void *data, size_t len)
 }
 
 static long pair_until;
+static int pair_client = -1;
 static void pairing_done(const char *who);
+static void ctl_say(int fd, const char *fmt, const char *arg);
 
 static void mgmt_event(const uint8_t *buf, ssize_t n)
 {
@@ -352,6 +355,8 @@ static void mgmt_event(const uint8_t *buf, ssize_t n)
 		logmsg("pairing: %s asks to pair: %s", who, again ? "refused: paired here already; \"minigatt remove\" it first" :
 		       pair_until ? "accepted (pairing mode)" : "refused: pairing mode is closed");
 		mgmt_send(again || !pair_until ? 0x001d : 0x001c, p, 7);
+		if (again)	/* so btconsole pairing can say what to do */
+			ctl_say(pair_client, "refused %s\n", who);
 		break;
 	}
 	case 0x000e:	/* PIN Code Request: a box with no keyboard can't */
@@ -549,10 +554,10 @@ static void advertise(int discoverable)
  * Opened from the control socket, /run/minigatt.sock (root only): "pair SECONDS" keeps that
  * connection and says "paired ADDRESS" or "closed"; "remove ADDRESS" unpairs a device.
  */
-#define CONTROL_PATH	"/run/minigatt.sock"
+#define CONTROL_PATH	MINIGATT_CONTROL	/* the protocol is in minigatt.h */
 /* pair_until: now_ms() at which pairing mode closes; 0: closed */
 
-static int ctl_fd = -1, pair_client = -1;
+static int ctl_fd = -1;
 
 static void ctl_say(int fd, const char *fmt, const char *arg)
 {
@@ -716,10 +721,8 @@ static void ctl_listen(void)
 /* minigatt pair [SECONDS] | minigatt remove ADDRESS: ask the running minigatt, print what it says. */
 static int control(int argc, char **argv)
 {
-	struct sockaddr_un un = { .sun_family = AF_UNIX, .sun_path = CONTROL_PATH };
-	char line[64], buf[256];
-	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-	ssize_t n;
+	char line[64], buf[128];
+	int fd;
 
 	if (!strcmp(argv[1], "pair"))
 		snprintf(line, sizeof(line), "pair %s\n", argc > 2 ? argv[2] : "120");
@@ -727,15 +730,12 @@ static int control(int argc, char **argv)
 		snprintf(line, sizeof(line), "remove %s\n", argv[2]);
 	else
 		return 2;
-	if (fd < 0 || connect(fd, (struct sockaddr *)&un, sizeof(un)) < 0) {
+	if ((fd = mg_request(line)) < 0) {
 		fprintf(stderr, "minigatt: %s: %s\n", CONTROL_PATH, strerror(errno));
 		return 1;
 	}
-	if (write(fd, line, strlen(line)) < 0)
-		return 1;
-	while ((n = read(fd, buf, sizeof(buf) - 1)) > 0) {
-		buf[n] = 0;
-		fputs(buf, stdout);
+	while (mg_read_line(fd, buf, sizeof(buf)) > 0) {
+		printf("%s\n", buf);
 		fflush(stdout);
 	}
 	return 0;

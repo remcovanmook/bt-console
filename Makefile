@@ -12,7 +12,7 @@ override CFLAGS += -Wall -Wextra -Wno-unused-parameter -DVERSION='"$(VERSION)"'
 #   DBUS=0     without them
 DBUS      ?= 1
 # What btconsole and bleconsole share: sessions, the terminal loop, the enrolment passkey.
-COMMON    := src/console.c src/enrol.c src/session.c src/sha512crypt.c src/term.c src/util.c
+COMMON    := src/console.c src/enrol.c src/mgclient.c src/session.c src/sha512crypt.c src/term.c src/util.c
 SRCS      := src/btconsole.c $(COMMON)
 BLE_SRCS  := src/bleconsole.c src/gatt.c src/telnet.c $(COMMON)
 ifeq ($(DBUS),1)

@@ -36,6 +36,7 @@
 #include <unistd.h>
 
 #include "ble.h"
+#include "minigatt.h"
 #include "sdbus.h"
 #include "session.h"
 #include "util.h"
@@ -1134,6 +1135,11 @@ int ble_serve(int argc, char **argv)
 		return 1;
 	}
 	s.profile = ble_profile_named(BLE_SERVE_PROFILE);
+	if (mg_running()) {
+		/* minigatt, in bluetoothd's place, offers the service and the channel itself */
+		logmsg("minigatt runs on this box and serves the console over BLE itself: nothing to do here");
+		return 0;
+	}
 
 	sigemptyset(&sigs);
 	sigaddset(&sigs, SIGCHLD);
