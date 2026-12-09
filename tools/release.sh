@@ -87,7 +87,9 @@ cp -R init/* "$c/"
 cp packaging/btconsole.default "$c/default/btconsole"
 cp README.md LICENSE "$c/doc/"
 cp "$BASU_SRC/LICENSE.LGPL2.1" "$c/doc/licenses/basu-LICENSE.LGPL2.1"
-zig_lib=$(${ZIG:-zig} env | sed -n 's/.*"lib_dir": *"\([^"]*\)".*/\1/p')
+# zig env: JSON from older zigs, ZON (.lib_dir = "...", relative to here) from newer ones
+zig_lib=$(${ZIG:-zig} env | sed -n -e 's/.*"lib_dir": *"\([^"]*\)".*/\1/p' -e 's/.*\.lib_dir = "\([^"]*\)".*/\1/p')
+[ -f "$zig_lib/libc/musl/COPYRIGHT" ] || die "musl's COPYRIGHT not found under zig's lib_dir ($zig_lib)"
 cp "$zig_lib/libc/musl/COPYRIGHT" "$c/doc/licenses/musl-COPYRIGHT"
 cat > "$c/doc/licenses/README" <<-EOF
 	btconsole, bleconsole and minigatt are GPL-2.0-or-later (../LICENSE). The binaries are statically linked with:
