@@ -467,6 +467,66 @@ static void test_remove(void)
 	CHECK("remove: a device that isn't there", !strncmp(reply, "unknown", 7));
 }
 
+/* Run the adapter's setup; the opcodes it sent, in order, into seen. How many. */
+static int setup_ops(char seen[64][8])
+{
+	char path[600], line[128];
+	int n = 0;
+	long from;
+	FILE *f;
+
+	snprintf(path, sizeof(path), "%s/mgmt.log", dir);
+	last_command();
+	f = fopen(path, "r");
+	fseek(f, 0, SEEK_END);
+	from = ftell(f);
+	fclose(f);
+	adapter_setup();
+	last_command();
+	f = fopen(path, "r");
+	fseek(f, from, SEEK_SET);
+	while (n < 64 && fgets(line, sizeof(line), f))
+		snprintf(seen[n++], 8, "%.6s", line);
+	fclose(f);
+	return n;
+}
+
+static int op_at(char seen[64][8], int n, const char *op)
+{
+	for (int i = 0; i < n; i++)
+		if (!strcmp(seen[i], op))
+			return i;
+	return -1;
+}
+
+/* The adapter's setup: bluetoothd's order, Secure Connections where it can, power on last. */
+static void test_setup(void)
+{
+	char seen[64][8];
+	uint8_t buf[64];
+	int n;
+
+	sc_supported = 1;
+	n = setup_ops(seen);
+	CHECK("setup: keys first", n > 3 && !strcmp(seen[0], "0x0012") && !strcmp(seen[2], "0x0030"));
+	CHECK("setup: secure connections on", op_at(seen, n, "0x002d") > 2);
+	CHECK("setup: power on last", n > 0 && !strcmp(seen[n - 1], "0x0005"));
+	sc_supported = 0;
+	n = setup_ops(seen);
+	CHECK("setup: no secure connections where the adapter has none", op_at(seen, n, "0x002d") < 0 &&
+	      n > 0 && !strcmp(seen[n - 1], "0x0005"));
+
+	/* Index Added for this adapter: set it up again; for another one: not */
+	adapter_added = 0;
+	hci_index = 1;
+	mgmt_event(buf, event(buf, 0x0004, NULL, 0));
+	CHECK("setup: another adapter added: nothing to do", !adapter_added);
+	hci_index = 0;
+	mgmt_event(buf, event(buf, 0x0004, NULL, 0));
+	CHECK("setup: this adapter added again: set it up", adapter_added);
+	adapter_added = 0;
+}
+
 int main(void)
 {
 	snprintf(dir, sizeof(dir), "%s", getenv("T") ? getenv("T") : "/tmp/minigatt-test");
@@ -486,6 +546,7 @@ int main(void)
 	test_sdp();
 	test_serve();
 	test_remove();
+	test_setup();
 	printf(fails ? "%d failed\n" : "all passed\n", fails);
 	return fails != 0;
 }
