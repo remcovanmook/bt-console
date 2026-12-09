@@ -171,7 +171,8 @@ static void mgmt_set_connectable(int fd, uint16_t index)
  */
 #define MGMT_STATUS_BUSY	0x0a
 #define RETRY_MS		1000
-#define RETRY_MAX		10
+#define RETRY_MAX		10	/* then every RETRY_SLOW_MS */
+#define RETRY_SLOW_MS		30000
 #define RETRY_SLOTS		8
 
 static struct retry {
@@ -201,9 +202,12 @@ static void retry_later(uint16_t index)
 		r->index = index;
 		r->tries = 0;
 	}
+	/* not giving up: an adapter that isn't connectable is a console nobody can reach */
 	if (++r->tries > RETRY_MAX) {
-		logmsg("hci%u: adapter still busy after %d tries, giving up", index, RETRY_MAX);
-		r->used = 0;
+		if (r->tries == RETRY_MAX + 1)
+			logmsg("hci%u: adapter still busy after %d tries: trying every %d s from now on", index,
+			       RETRY_MAX, RETRY_SLOW_MS / 1000);
+		r->at = now_ms() + RETRY_SLOW_MS;
 		return;
 	}
 	r->at = now_ms() + RETRY_MS;
@@ -342,9 +346,13 @@ static const uint8_t sdp_record[] = {
 _Static_assert(sizeof(sdp_record) == 2 + 0x4c, "SDP record length");
 
 /*
- * Register the record with bluetoothd over its local SDP socket (bluetoothd --compat). It stays
- * published as long as the returned socket is open. -1 on failure.
+ * Register the record with bluetoothd over its local SDP socket (bluetoothd --compat), or with
+ * minigatt. It stays published as long as the returned socket is open. -1 on failure, said once:
+ * serve tries again every SDP_RETRY_MS, quietly, until it works (sdp_quiet).
  */
+#define SDP_RETRY_MS	2000
+static int sdp_quiet;
+
 static int sdp_publish(uint8_t channel)
 {
 	struct sockaddr_un sa = { .sun_family = AF_UNIX, .sun_path = SDP_UNIX_PATH };
@@ -354,8 +362,9 @@ static int sdp_publish(uint8_t channel)
 
 	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
 	if (fd < 0 || connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
-		logmsg("no local SDP server (run bluetoothd with --compat to publish a Serial Port record): %s",
-		       strerror(errno));
+		if (!sdp_quiet++)
+			logmsg("no local SDP server yet (bluetoothd with --compat, or minigatt): %s; "
+			       "publishing the Serial Port record when there is one", strerror(errno));
 		if (fd >= 0)
 			close(fd);
 		return -1;
@@ -383,15 +392,18 @@ static int sdp_publish(uint8_t channel)
 		got += n;
 	}
 	if (rsp[0] != SDP_SVC_REGISTER_RSP) {
-		logmsg("SDP: registering the Serial Port record failed (%s)",
-		       rsp[0] == SDP_ERROR_RSP ? "bluetoothd refused it" : "unexpected reply");
+		if (!sdp_quiet++)
+			logmsg("SDP: registering the Serial Port record failed (%s)",
+			       rsp[0] == SDP_ERROR_RSP ? "bluetoothd refused it" : "unexpected reply");
 		close(fd);
 		return -1;
 	}
 	logmsg("SDP: Serial Port record published for channel %u", channel);
+	sdp_quiet = 0;
 	return fd;
 fail:
-	logmsg("SDP: registering the Serial Port record failed: %s", errno ? strerror(errno) : "no reply");
+	if (!sdp_quiet++)
+		logmsg("SDP: registering the Serial Port record failed: %s", errno ? strerror(errno) : "no reply");
 	close(fd);
 	return -1;
 }
@@ -602,20 +614,32 @@ static int serve(int argc, char **argv)
 		else
 			mgmt_read_index_list(mfd);
 	}
-	if (sdp)
-		sdp_fd = sdp_publish(channel);
+	long sdp_next = 0;	/* now_ms() of the next try, while the record isn't published */
+
+	if (sdp && (sdp_fd = sdp_publish(channel)) < 0)
+		sdp_next = now_ms() + SDP_RETRY_MS;
 
 	logmsg("btconsole " VERSION ": listening on RFCOMM channel %d%s, sessions run %s", channel,
 	       insecure ? " (insecure)" : "", command[0]);
 
 	for (;;) {
-		struct pollfd p[3] = {
+		/* the SDP server's end: it hangs up when bluetoothd or minigatt stops, taking the record */
+		struct pollfd p[4] = {
 			{ .fd = sk, .events = POLLIN },
 			{ .fd = sfd, .events = POLLIN },
 			{ .fd = mfd, .events = POLLIN },
+			{ .fd = sdp_fd, .events = POLLIN },
 		};
+		int timeout = mfd >= 0 ? retry_run(mfd) : -1;
 
-		if (poll(p, mfd >= 0 ? 3 : 2, mfd >= 0 ? retry_run(mfd) : -1) < 0) {
+		if (sdp_next) {
+			long t = sdp_next - now_ms();
+
+			t = t < 0 ? 0 : t;
+			if (timeout < 0 || t < timeout)
+				timeout = (int)t;
+		}
+		if (poll(p, 4, timeout) < 0) {
 			if (errno == EINTR)
 				continue;
 			logmsg("poll: %s", strerror(errno));
@@ -623,6 +647,19 @@ static int serve(int argc, char **argv)
 		}
 		if (mfd >= 0)
 			retry_run(mfd);
+		if (sdp_fd >= 0 && p[3].revents) {
+			uint8_t junk[64];
+
+			if (read(sdp_fd, junk, sizeof(junk)) <= 0) {
+				logmsg("SDP: the server went away, and the record with it: publishing again when it is back");
+				close(sdp_fd);
+				sdp_fd = -1;
+				sdp_quiet = 1;
+				sdp_next = now_ms() + SDP_RETRY_MS / 2;
+			}
+		}
+		if (sdp_next && now_ms() >= sdp_next)
+			sdp_next = (sdp_fd = sdp_publish(channel)) < 0 ? now_ms() + SDP_RETRY_MS : 0;
 
 		if (p[1].revents) {
 			struct signalfd_siginfo si;
