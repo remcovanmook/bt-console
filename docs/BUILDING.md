@@ -5,7 +5,7 @@
 ## What the box needs at runtime
 
 - **Kernel:** `CONFIG_BT`, `CONFIG_BT_BREDR`, `CONFIG_BT_RFCOMM`, and the driver for the controller (`CONFIG_BT_HCIBTUSB` for USB dongles, `CONFIG_BT_HCIUART_*` for on-board UART chips). Classic Bluetooth (BR/EDR) is required; BLE-only controllers can't do RFCOMM. `CONFIG_BT_RFCOMM_TTY` isn't needed.
-- **BlueZ:** `bluetoothd`, with the D-Bus system bus. btconsole uses the kernel's Bluetooth sockets directly, and D-Bus only to talk to `bluetoothd` for pairing mode, `btconsole devices` and names.
+- **BlueZ, or minigatt:** `bluetoothd`, with the D-Bus system bus, or [minigatt](../README.md#without-bluez-minigatt) in its place (built here, no D-Bus). btconsole uses the kernel's Bluetooth sockets directly, and D-Bus only to talk to `bluetoothd` for pairing mode, `btconsole devices` and names; under minigatt it uses minigatt's control socket and bluetoothd's files instead.
 - **For `bleconsole serve`:** `CONFIG_BT_LE`, a controller that does Low Energy, and BlueZ 5.62 or later. It doesn't need Classic Bluetooth.
 - **A getty or login** for sessions: the first of `agetty`, OpenWrt's `/usr/libexec/login.sh`, busybox `getty`, `/bin/login`.
 
@@ -19,11 +19,11 @@ sudo make install
 
 **Why `libsystemd-dev`:** pairing mode, `btconsole devices` and connecting by name talk to `bluetoothd` over D-Bus, through sd-bus. The header and library come from libsystemd (`libsystemd-dev`, `systemd-devel`). Without it:
 - **`make DBUS=basu`:** uses [basu](https://git.sr.ht/~emersion/basu), sd-bus without systemd, for OpenWrt, Alpine, Void and other systems without systemd.
-- **`make DBUS=0`:** builds without D-Bus: the console and the client work, but there's no pairing mode, `devices` or name lookup.
+- **`make DBUS=0`:** builds without D-Bus, for a box that runs minigatt: pairing mode, `devices` and `bleconsole serve` work through minigatt, but not with bluetoothd.
 
 A build like this links `libsystemd.so.0`, so it runs on boxes with the same distribution and architecture. The static builds below run anywhere.
 
-`make` builds both `btconsole` and `bleconsole`. `sh tests/ble.sh` tests bleconsole against a mock of bluetoothd (it needs `dbus-daemon` and python3 with `dbus-next`).
+`make` builds `btconsole`, `bleconsole` and `minigatt`. `sh tests/ble.sh` tests bleconsole against a mock of bluetoothd (it needs `dbus-daemon` and python3 with `dbus-next`); `sh tests/minigatt.sh` tests minigatt without a radio.
 
 **`make install`** puts the binaries in `/usr/local/bin` (`/usr/bin` on OpenWrt) and the service files for the init system it finds: systemd, procd (OpenWrt), OpenRC, runit or sysvinit. `make install INIT=runit` picks one. The service files are in `init/`:
 
@@ -37,6 +37,8 @@ A build like this links `libsystemd.so.0`, so it runs on boxes with the same dis
 
 Each also gets a `bleconsole` service (on OpenWrt: `option ble '1'` in `/etc/config/btconsole`), which is installed but not enabled.
 
+Each also gets a `minigatt` service, which starts only where there is no `bluetoothd`; enable it on such a box (`make install` says how; on OpenWrt the `btconsole` service starts it itself). The installer and the packages enable it for you.
+
 **`make install-sdp`** (systemd) adds a `bluetooth.service` drop-in that runs `bluetoothd --compat`, so btconsole can publish its Serial Port record, which macOS clients need. It assumes `bluetoothd` is in `/usr/libexec/bluetooth/` (Arch: `/usr/lib/bluetooth/`). Restart `bluetooth` after it.
 
 **Check it:** the log should show `listening on RFCOMM channel 22` and `hci0: connectable`.
@@ -48,7 +50,7 @@ pip install ziglang
 ZIG="python3 -m ziglang" tools/cross-build.sh            # all of them, or name some: aarch64 mips
 ```
 
-`tools/cross-build.sh` cross-compiles with zig into `dist/`: static musl binaries of `btconsole` and `bleconsole` for x86_64, i386, aarch64, armv7, armv6, riscv64, mips, mipsel and ppc64le (290–440 KB each), and the Windows clients for x86_64 and arm64. For each Linux target it builds basu and links it in; that needs meson, ninja and gperf. `DBUS=0` leaves basu out.
+`tools/cross-build.sh` cross-compiles with zig into `dist/`: static musl binaries of `btconsole`, `bleconsole` and `minigatt` for x86_64, i386, aarch64, armv7, armv6, riscv64, mips, mipsel and ppc64le (`btconsole` and `bleconsole` 330–540 KB each, `minigatt` 120–200 KB; mips is the largest), and the Windows clients for x86_64 and arm64. For each Linux target it builds basu and links it in; that needs meson, ninja and gperf. `DBUS=0` leaves basu out.
 
 ## The clients
 

@@ -298,10 +298,9 @@ static int passkey_set(int enrol_existing)
 	}
 	printf("passkey set: paired devices now enrol once with it before they get a login prompt\n");
 
-#ifdef HAVE_SDBUS
 	{
 		char addrs[64][18], names[64][128];
-		int n = bonded_devices(addrs, names, 64), i, todo = 0;
+		int n = bonded_devices ? bonded_devices(addrs, names, 64) : 0, i, todo = 0;
 
 		for (i = 0; i < n; i++)
 			todo += !enrol_check(addrs[i]);
@@ -320,7 +319,6 @@ static int passkey_set(int enrol_existing)
 			if (!enrol_check(addrs[i]) && enrol_add(addrs[i], names[i]) == 0)
 				printf("enrolled %s (%s)\n", names[i], addrs[i]);
 	}
-#endif
 	return 0;
 }
 

@@ -13,6 +13,10 @@
  *
  * Paired devices are not marked trusted: btconsole doesn't need it, and trust would let them
  * use the box's other Bluetooth profiles (audio, input, ...) without asking.
+ *
+ * On a box that runs minigatt instead of bluetoothd, the window is minigatt's pairing mode, asked
+ * for over its control socket (minigatt.h): the same policy, without D-Bus or an agent. Built
+ * without D-Bus (no HAVE_SDBUS), only that.
  */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -36,9 +40,22 @@
 #include <unistd.h>
 
 #include "bt.h"
+#include "minigatt.h"
+#ifdef HAVE_SDBUS
 #include "sdbus.h"
+#else
+typedef struct sd_bus sd_bus;
+#endif
 
 #define AGENT_PATH "/org/btconsole/agent"
+/* BUS(with D-Bus, without): an expression for each build */
+#ifdef HAVE_SDBUS
+#define BUS(a, b)	(a)
+#define HAVE_BLUETOOTHD	1
+#else
+#define BUS(a, b)	(b)
+#define HAVE_BLUETOOTHD	0
+#endif
 #define MAX_ADAPTERS 8
 
 /*
@@ -59,6 +76,7 @@ struct pairing {
 	uint64_t window_end, hold_end;	/* CLOCK_MONOTONIC µs; 0: not running */
 	int button_fd, key;		/* key -1: any key on the device */
 	int mgmt_fd;			/* the kernel's management socket, to see pairings fail; or -1 */
+	int mg_fd;			/* while open under minigatt: its control connection; or -1 */
 	char led[PATH_MAX];		/* /sys/class/leds/NAME, or "" */
 	char led_trigger[64];
 	char led_brightness[16];
@@ -154,6 +172,7 @@ static void led_restore(struct pairing *p)
 		sysfs_write(p->led, "brightness", p->led_brightness);
 }
 
+#ifdef HAVE_SDBUS
 /* ---- the agent ---- */
 
 static int from_bluez(struct pairing *p, sd_bus_message *m)
@@ -332,6 +351,7 @@ out:
 	sd_bus_message_unref(m);
 	return p->n_paths;
 }
+#endif
 
 static void close_window(struct pairing *p, const char *why)
 {
@@ -340,11 +360,21 @@ static void close_window(struct pairing *p, const char *why)
 	if (!p->open)
 		return;
 	p->open = 0;
+	if (p->mg_fd >= 0) {
+		close(p->mg_fd);	/* which closes minigatt's pairing mode, if it is still open */
+		p->mg_fd = -1;
+		goto closed;
+	}
+#ifdef HAVE_SDBUS
 	for (i = 0; i < p->n_paths; i++) {
 		set_prop(p, p->paths[i], "Discoverable", "b", 0);
 		set_prop(p, p->paths[i], "Pairable", "b", 0);
 	}
 	bluez_call(p, "/org/bluez", "org.bluez.AgentManager1", "UnregisterAgent", "o", AGENT_PATH);
+#else
+	(void)i;
+#endif
+closed:
 	p->window_end = 0;
 	led_restore(p);
 	plog("closed (%s)", why);
@@ -354,13 +384,41 @@ static void close_window(struct pairing *p, const char *why)
 
 static void open_window(struct pairing *p)
 {
+#ifdef HAVE_SDBUS
 	sd_bus_message *reply = NULL;
 	const char *owner;
-
 	int i, n;
+#endif
 
 	if (p->open)
 		return;
+	if (mg_running()) {
+		char line[32], answer[64];
+
+		snprintf(line, sizeof(line), "pair %u\n", p->window);
+		p->mg_fd = mg_request(line);
+		if (p->mg_fd < 0 || mg_read_line(p->mg_fd, answer, sizeof(answer)) <= 0 || strncmp(answer, "open", 4)) {
+			plog("minigatt: %s", p->mg_fd < 0 ? "no answer" : answer[0] ? answer : "no answer");
+			if (p->mg_fd >= 0)
+				close(p->mg_fd);
+			p->mg_fd = -1;
+			if (p->once)
+				quit(p, 1);
+			return;
+		}
+		p->open = 1;
+		p->window_end = now_us() + (uint64_t)p->window * 1000000;
+		led_blink(p);
+		plog("open (minigatt) for %us: pair from the other device now", p->window);
+		return;
+	}
+	if (!p->bus) {
+		plog(HAVE_BLUETOOTHD ? "neither bluetoothd nor minigatt is running" : "minigatt isn't running");
+		if (p->once)
+			quit(p, 1);
+		return;
+	}
+#ifdef HAVE_SDBUS
 	free(p->bluez_owner);
 	p->bluez_owner = NULL;
 	/* bluetoothd's unique bus name: agent calls from anyone else are refused */
@@ -420,8 +478,10 @@ static void open_window(struct pairing *p)
 	for (i = 0; i < n; i++)
 		plog("open on %s for %us: pair from the other device now", p->paths[i] + strlen("/org/bluez/"),
 		     p->window);
+#endif
 }
 
+#ifdef HAVE_SDBUS
 /* Is PATH a device under one of the adapters pairing mode is open on? */
 static int under_open_adapter(const struct pairing *p, const char *path)
 {
@@ -511,8 +571,8 @@ static void on_mgmt(struct pairing *p)
 		char path[96], addr[18];
 		int paired = 0;
 
-		if (ev != MGMT_EV_AUTH_FAILED || n < 6 + 8 || !p->open)
-			continue;
+		if (ev != MGMT_EV_AUTH_FAILED || n < 6 + 8 || !p->open || !p->bus || p->mg_fd >= 0)
+			continue;	/* under minigatt, it says so itself (on_minigatt) */
 		snprintf(addr, sizeof(addr), "%02X:%02X:%02X:%02X:%02X:%02X", a[5], a[4], a[3], a[2], a[1], a[0]);
 		snprintf(path, sizeof(path), "/org/bluez/hci%u/dev_%02X_%02X_%02X_%02X_%02X_%02X", index,
 			 a[5], a[4], a[3], a[2], a[1], a[0]);
@@ -524,6 +584,26 @@ static void on_mgmt(struct pairing *p)
 			     "\"btconsole devices remove %s\" first, then pair", addr, addr);
 		else
 			plog("%s: pairing failed (status 0x%02x)", addr, a[7]);
+	}
+}
+#endif
+
+/* What minigatt says while its pairing mode is open. */
+static void on_minigatt(struct pairing *p)
+{
+	char line[64];
+	int n = mg_read_line(p->mg_fd, line, sizeof(line));
+
+	if (n > 0 && !strncmp(line, "refused ", 8)) {
+		plog("%s tried to pair, but is paired here already, and minigatt doesn't pair again: "
+		     "\"btconsole devices remove %s\" first, then pair", line + 8, line + 8);
+	} else if (n > 0 && !strncmp(line, "paired ", 7)) {
+		plog("paired with %s", line + 7);
+		close_window(p, "device paired");
+	} else if (n > 0 && !strncmp(line, "closed ", 7)) {
+		close_window(p, line + 7);
+	} else if (n <= 0) {
+		close_window(p, "minigatt went away");
 	}
 }
 
@@ -556,17 +636,18 @@ static void on_button(struct pairing *p, int fd)
 static void run(struct pairing *p, int sfd)
 {
 	while (!p->quit) {
-		struct pollfd fds[4] = {
-			{ .fd = sd_bus_get_fd(p->bus) },
+		struct pollfd fds[5] = {
+			{ .fd = BUS(p->bus ? sd_bus_get_fd(p->bus) : -1, -1) },
 			{ .fd = sfd, .events = POLLIN },
 			{ .fd = p->button_fd, .events = POLLIN },	/* poll() skips an fd of -1 */
 			{ .fd = p->mgmt_fd, .events = POLLIN },
+			{ .fd = p->mg_fd, .events = POLLIN },
 		};
 		uint64_t now, until = UINT64_MAX, t;
 		int r, timeout;
 
 		/* Handle everything the bus has queued first; poll only when it's idle. */
-		r = sd_bus_process(p->bus, NULL);
+		r = BUS(p->bus ? sd_bus_process(p->bus, NULL) : 0, 0);
 		if (r < 0) {
 			plog("system bus: %s", strerror(-r));
 			quit(p, 1);
@@ -590,7 +671,7 @@ static void run(struct pairing *p, int sfd)
 			until = p->window_end;
 		if (p->hold_end && p->hold_end < until)
 			until = p->hold_end;
-		if (sd_bus_get_timeout(p->bus, &t) >= 0 && t < until)
+		if (BUS(p->bus && sd_bus_get_timeout(p->bus, &t) >= 0, (t = 0)) && t < until)
 			until = t;	/* absolute, CLOCK_MONOTONIC */
 		if (until == UINT64_MAX)
 			timeout = -1;
@@ -598,17 +679,22 @@ static void run(struct pairing *p, int sfd)
 			timeout = 0;
 		else
 			timeout = (until - now) / 1000 >= INT_MAX ? INT_MAX : (int)((until - now + 999) / 1000);
-		r = sd_bus_get_events(p->bus);
+		r = BUS(p->bus ? sd_bus_get_events(p->bus) : 0, 0);
 		fds[0].events = r > 0 ? r : POLLIN;
-		if (poll(fds, 4, timeout) < 0) {
+		fds[4].fd = p->mg_fd;
+		if (poll(fds, 5, timeout) < 0) {
 			if (errno != EINTR) {
 				plog("poll: %s", strerror(errno));
 				quit(p, 1);
 			}
 			continue;
 		}
+#ifdef HAVE_SDBUS
 		if (p->mgmt_fd >= 0 && fds[3].revents)
 			on_mgmt(p);
+#endif
+		if (p->mg_fd >= 0 && fds[4].fd == p->mg_fd && fds[4].revents)
+			on_minigatt(p);
 		if (fds[1].revents) {
 			struct signalfd_siginfo si;
 
@@ -757,7 +843,7 @@ int pairing_main(int argc, char **argv)
 		{ "help", no_argument, NULL, 'h' },
 		{ NULL, 0, NULL, 0 }
 	};
-	struct pairing p = { .window = 120, .hold_ms = 3000, .button_fd = -1, .key = -1, .mgmt_fd = -1 };
+	struct pairing p = { .window = 120, .hold_ms = 3000, .button_fd = -1, .key = -1, .mgmt_fd = -1, .mg_fd = -1 };
 	char adapter[18] = "", *button = NULL, *colon = NULL, keydesc[32] = "", *end;
 	int grab = 1, opt, r, sfd, i;
 	sigset_t sigs;
@@ -846,14 +932,22 @@ int pairing_main(int argc, char **argv)
 	sigprocmask(SIG_BLOCK, &sigs, NULL);
 	sfd = signalfd(-1, &sigs, SFD_CLOEXEC);
 
-	r = sd_bus_open_system(&p.bus);
-	if (r < 0) {
-		plog("system bus: %s", strerror(-r));
+	/* without a system bus there is no bluetoothd either: minigatt, then, or nothing */
+	r = BUS(sd_bus_open_system(&p.bus), -ENOSYS);
+	if (r < 0 && !mg_running()) {
+		plog(HAVE_BLUETOOTHD ? "system bus: %s" : "minigatt isn't running%.0s", strerror(-r));
 		return 1;
 	}
-	sd_bus_add_object_vtable(p.bus, NULL, AGENT_PATH, "org.bluez.Agent1", agent_vtable, &p);
-	sd_bus_match_signal(p.bus, NULL, "org.bluez", NULL, "org.freedesktop.DBus.Properties",
-			    "PropertiesChanged", on_props_changed, &p);
+	if (r < 0) {
+		p.bus = NULL;
+	}
+#ifdef HAVE_SDBUS
+	else {
+		sd_bus_add_object_vtable(p.bus, NULL, AGENT_PATH, "org.bluez.Agent1", agent_vtable, &p);
+		sd_bus_match_signal(p.bus, NULL, "org.bluez", NULL, "org.freedesktop.DBus.Properties",
+				    "PropertiesChanged", on_props_changed, &p);
+	}
+#endif
 	if (p.button_fd >= 0) {
 		if (p.key >= 0)
 			snprintf(keydesc, sizeof(keydesc), " key %s",
@@ -863,9 +957,14 @@ int pairing_main(int argc, char **argv)
 	if (p.once)
 		open_window(&p);
 
+#ifdef HAVE_SDBUS
 	p.mgmt_fd = mgmt_open();	/* without it: no hints, that is all */
+#endif
 	run(&p, sfd);
 	close_window(&p, "stopping");
-	sd_bus_flush_close_unref(p.bus);
+#ifdef HAVE_SDBUS
+	if (p.bus)
+		sd_bus_flush_close_unref(p.bus);
+#endif
 	return p.exit_code;
 }

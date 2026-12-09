@@ -1,6 +1,7 @@
 #!/bin/sh
-# Static musl builds of btconsole and bleconsole for many architectures, cross-compiled with zig. Binaries land
-# in dist/. They need nothing at runtime but the kernel's Bluetooth support and bluetoothd.
+# Static musl builds of btconsole, bleconsole and minigatt for many architectures, cross-compiled with zig.
+# Binaries land in dist/. They need nothing at runtime but the kernel's Bluetooth support and bluetoothd,
+# or minigatt in its place.
 #
 #   tools/cross-build.sh [NAME ...]      default: all of them
 #   ZIG="python3 -m ziglang" tools/cross-build.sh aarch64
@@ -141,7 +142,9 @@ echo "$TARGETS" | while read -r name target meson flags; do
 		CFLAGS="-Os ${WERROR:+-Werror}" LDFLAGS="-static -s" >/dev/null; then
 		mv btconsole "$out"
 		mv bleconsole "dist/bleconsole-linux-$name"
-		printf '%-9s %8s + %8s bytes  %s\n' "$name" "$(wc -c < "$out")" "$(wc -c < "dist/bleconsole-linux-$name")" "$target $flags"
+		mv minigatt "dist/minigatt-linux-$name"
+		printf '%-9s %8s + %8s + %8s bytes  %s\n' "$name" "$(wc -c < "$out")" "$(wc -c < "dist/bleconsole-linux-$name")" \
+			"$(wc -c < "dist/minigatt-linux-$name")" "$target $flags"
 	else
 		echo "$name: FAILED ($target $flags)" >&2
 		echo "$name" >> build/failed

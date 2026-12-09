@@ -4,9 +4,9 @@
 exec 2>&1
 BTCONSOLE_OPTS=
 [ -r ./conf ] && . ./conf
-# bluetoothd first, by name in $SVDIR or by its definition (Void: /etc/sv, Artix: /etc/runit/sv);
+# bluetoothd (or minigatt) first, by name in $SVDIR or by its definition (Void: /etc/sv, Artix: /etc/runit/sv);
 # until it's up, runsv runs this again every second.
-for s in bluetoothd bluetooth /etc/sv/bluetoothd /etc/runit/sv/bluetoothd; do
+for s in bluetoothd bluetooth minigatt /etc/sv/bluetoothd /etc/runit/sv/bluetoothd /etc/sv/minigatt; do
 	sv check "$s" >/dev/null 2>&1 && break
 	s=
 done

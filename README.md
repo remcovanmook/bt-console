@@ -26,7 +26,7 @@ curl -fsSLO https://github.com/remcovanmook/bt-console/releases/latest/download/
 sudo bash btconsole-install.ps1
 ```
 
-It installs `btconsole`, sets it up for the box's init system (systemd, OpenWrt, OpenRC, runit or sysvinit) and starts it. The box needs a Classic Bluetooth controller and BlueZ (`bluetoothd`); the installer says so if BlueZ is missing.
+It installs `btconsole`, sets it up for the box's init system (systemd, OpenWrt, OpenRC, runit or sysvinit) and starts it. The box needs a Classic Bluetooth controller. If BlueZ (`bluetoothd`) is installed, btconsole uses it; if not, [minigatt](#without-bluez-minigatt) stands in for it, with no BlueZ or D-Bus to install.
 
 **On your computer**, the client:
 
@@ -38,7 +38,7 @@ It installs `btconsole`, sets it up for the box's init system (systemd, OpenWrt,
 
 **Notes:**
 - **The installer needs bash and openssl.** On OpenWrt: `opkg install bash openssl-util`; on Alpine: `apk add bash openssl`. Without `curl`, use `wget` for the first line.
-- **Connecting from a Mac:** macOS also needs the box to publish its Serial Port record. Install the server with `sudo bash btconsole-install.ps1 -- --sdp` (on systemd).
+- **Connecting from a Mac:** macOS also needs the box to publish its Serial Port record. With BlueZ, install the server with `sudo bash btconsole-install.ps1 -- --sdp` (on systemd); minigatt always publishes it.
 - **Windows** installs for your user only, no administrator needed. Smart App Control blocks the client for now, as it isn't code-signed yet.
 - **Packages:** each [release](https://github.com/remcovanmook/bt-console/releases) also has `.deb`, `.rpm` and Alpine `.apk` packages.
 - **Uninstall:** run the installer again with `-- --uninstall`. Your settings are kept.
@@ -191,6 +191,21 @@ nanopi login:
 - **What it's for:** a stranger who pairs during the window. A stranger can keep reconnecting and guessing, so use a passphrase rather than a short code. (An attacker who got into the middle of the pairing itself already has the link, passkey or not.)
 
 [docs/SECURITY.md](docs/SECURITY.md) covers the details: known Bluetooth attacks, range, and what "trusted" means.
+
+## Without BlueZ: minigatt
+
+On a box that is only a console, BlueZ's `bluetoothd` and the D-Bus it needs are most of the Bluetooth stack's size. `minigatt` is a stand-in for it, a single static binary of 120–200 KB (a release build; mips is the largest) that does only what btconsole and bleconsole use:
+
+- **Pairing:** the kernel pairs. minigatt keeps the keys where bluetoothd keeps them (`/var/lib/bluetooth`), in the same format.
+- **SDP:** bluetoothd's SDP server, so `btconsole serve` publishes its Serial Port record as before.
+- **GATT:** bluetoothd's table, handle for handle, over LE and over classic. The console over BLE is in it while `bleconsole serve` runs, with the same options.
+- **Unchanged commands:** `btconsole pairing`, `btconsole devices` and the passkey work as with bluetoothd.
+
+From outside the box, a device can't tell the two daemons apart. Either can take over from the other without re-pairing, so installing or removing BlueZ later loses no bonds.
+
+The installer and the packages decide for you: with `bluetoothd` installed, it is the daemon. Without it, they enable the `minigatt` service, which never starts where `bluetoothd` exists. The packages suggest `bluez` but don't depend on it.
+
+minigatt runs on one adapter: `hci0`, unless `MINIGATT_OPTS="--adapter hci1"` (in `/etc/default/btconsole`; on OpenWrt `minigatt_opts`). It offers no audio, keyboards or networking: a box that needs those needs bluetoothd. `minigatt pair` and `minigatt remove ADDRESS` talk to the running daemon directly.
 
 ## More
 

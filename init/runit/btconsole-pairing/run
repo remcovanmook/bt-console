@@ -9,7 +9,7 @@ if [ -z "$BTCONSOLE_PAIRING_OPTS" ]; then
 	echo "set BTCONSOLE_PAIRING_OPTS in $(pwd)/conf"
 	exec sv down .
 fi
-for s in bluetoothd bluetooth /etc/sv/bluetoothd /etc/runit/sv/bluetoothd; do
+for s in bluetoothd bluetooth minigatt /etc/sv/bluetoothd /etc/runit/sv/bluetoothd /etc/sv/minigatt; do
 	sv check "$s" >/dev/null 2>&1 && break
 	s=
 done

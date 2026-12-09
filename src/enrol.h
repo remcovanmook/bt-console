@@ -9,8 +9,7 @@ int enrol_remove(const char *address);
 int enrol_session(int sk, const char *peer);
 int passkey_main(int argc, char **argv);
 
-#ifdef HAVE_SDBUS
-int bonded_devices(char addrs[][18], char names[][128], int max);
-#endif
+/* devices.c; weak: minigatt has enrol.c without it */
+int bonded_devices(char addrs[][18], char names[][128], int max) __attribute__((weak));
 
 #endif
