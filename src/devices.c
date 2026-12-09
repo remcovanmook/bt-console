@@ -146,9 +146,15 @@ static int list_stored(const char *adapter, struct bt_device *devs, int max)
 			dv.trusted = info_value(path, "General", "Trusted", v, sizeof(v)) == 0 && !strcmp(v, "true");
 			snprintf(dv.address, sizeof(dv.address), "%s", e->d_name);
 			snprintf(dv.adapter, sizeof(dv.adapter), "%s", a->d_name);
-			if (info_value(path, "General", "Alias", dv.name, sizeof(dv.name)) < 0 &&
-			    info_value(path, "General", "Name", dv.name, sizeof(dv.name)) < 0)
+			/* as bluetoothd's Alias: the alias, the name, or the address with dashes */
+			if ((info_value(path, "General", "Alias", dv.name, sizeof(dv.name)) < 0 || !dv.name[0]) &&
+			    (info_value(path, "General", "Name", dv.name, sizeof(dv.name)) < 0 || !dv.name[0])) {
+				char *c;
+
 				snprintf(dv.name, sizeof(dv.name), "%s", e->d_name);
+				for (c = dv.name; (c = strchr(c, ':')); )
+					*c = '-';
+			}
 			devs[n++] = dv;
 		}
 		closedir(d);
