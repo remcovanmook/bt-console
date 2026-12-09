@@ -194,7 +194,7 @@ nanopi login:
 
 ## Without BlueZ: minigatt
 
-On a box that is only a console, BlueZ's `bluetoothd` and the D-Bus it needs are most of the Bluetooth stack's size. `minigatt` is a stand-in for it, a single binary of a few hundred kB that does only what btconsole and bleconsole use:
+On a box that is only a console, BlueZ's `bluetoothd` and the D-Bus it needs are most of the Bluetooth stack's size. `minigatt` is a stand-in for it, a single static binary of 120–200 KB (a release build; mips is the largest) that does only what btconsole and bleconsole use:
 
 - **Pairing:** the kernel pairs. minigatt keeps the keys where bluetoothd keeps them (`/var/lib/bluetooth`), in the same format.
 - **SDP:** bluetoothd's SDP server, so `btconsole serve` publishes its Serial Port record as before.

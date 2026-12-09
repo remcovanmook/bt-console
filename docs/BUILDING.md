@@ -50,7 +50,7 @@ pip install ziglang
 ZIG="python3 -m ziglang" tools/cross-build.sh            # all of them, or name some: aarch64 mips
 ```
 
-`tools/cross-build.sh` cross-compiles with zig into `dist/`: static musl binaries of `btconsole`, `bleconsole` and `minigatt` for x86_64, i386, aarch64, armv7, armv6, riscv64, mips, mipsel and ppc64le (290–440 KB each), and the Windows clients for x86_64 and arm64. For each Linux target it builds basu and links it in; that needs meson, ninja and gperf. `DBUS=0` leaves basu out.
+`tools/cross-build.sh` cross-compiles with zig into `dist/`: static musl binaries of `btconsole`, `bleconsole` and `minigatt` for x86_64, i386, aarch64, armv7, armv6, riscv64, mips, mipsel and ppc64le (`btconsole` and `bleconsole` 330–540 KB each, `minigatt` 120–200 KB; mips is the largest), and the Windows clients for x86_64 and arm64. For each Linux target it builds basu and links it in; that needs meson, ninja and gperf. `DBUS=0` leaves basu out.
 
 ## The clients
 
