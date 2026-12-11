@@ -343,13 +343,15 @@ let btconsoleVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortV
 let usage = """
     btconsole \(btconsoleVersion) (macOS client): a login console over Bluetooth RFCOMM
 
-    usage: btconsole NAME|ADDRESS [channel]           connect ("~." at the start of a line quits)
+    usage: btconsole [-k] NAME|ADDRESS [channel]      connect ("~." at the start of a line quits)
            btconsole ping [-c N] NAME|ADDRESS [channel]  is the console there? (-c, --count: N rounds)
            btconsole --probe NAME|ADDRESS [channel]   send one CR, print what comes back for 8 s
            btconsole -l, --list                       ~/.btconsole/hosts and the Mac's paired devices
            btconsole -V, --version
     NAME is a name from ~/.btconsole/hosts ("name address [channel]" lines) or of a device paired with
     this Mac; one found that way is added to the hosts file. The default channel is 22.
+    -k, --dmesg: start with the kernel log the server has buffered (a server run with --kmsg;
+    others show only new messages, or none).
     """
 var args = Array(CommandLine.arguments.dropFirst())
 if args.isEmpty { fail(usage) }
@@ -376,6 +378,9 @@ if args.first == "--list" || args.first == "-l" {
 }
 let probe = args.first == "--probe"
 if probe { args.removeFirst() }
+// --dmesg: the server's buffered kernel log first (serve --kmsg); a marker before the wake-up CR
+let dmesg = !probe && args.first != "ping" && (args.contains("-k") || args.contains("--dmesg"))
+if dmesg { args.removeAll { $0 == "-k" || $0 == "--dmesg" } }
 let pingMode = args.first == "ping"
 var pingCount = 1
 if pingMode {
@@ -650,6 +655,7 @@ func start(_ opened: IOBluetoothRFCOMMChannel) {
         cfmakeraw(&raw)
         tcsetattr(STDIN_FILENO, TCSANOW, &raw)
     }
+    if dmesg { console.send(Array("\u{1b}]btconsole;kmsg-replay\u{07}".utf8)) }
     console.send([13])
     signal(SIGWINCH, SIG_IGN)
     winchSource = DispatchSource.makeSignalSource(signal: SIGWINCH, queue: .main)
