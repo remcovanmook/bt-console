@@ -20,9 +20,11 @@
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
+#include <linux/sockios.h>
 
 #include "access.h"
 #include "enrol.h"
+#include "kmsg.h"
 #include "link.h"
 #include "session.h"
 #include "term.h"
@@ -252,18 +254,34 @@ static int output_csi(void *ud, const struct csi *c)
  * them nothing; only something that sends nothing waits PING_WAIT_MS before its login prompt.
  * What isn't a ping is handed back in PRE for the session to use as its first input. (Not
  * MSG_PEEK: after a peek on RFCOMM, a read can block for good once the client hangs up.)
+ * KMSG_REPLAY_MARKER in front is taken out, and sets *REPLAY.
  */
 #define PING_WAIT_MS	300
 
-static int ping_check(int sk, const char *peer, const char *link, int sessions, char *pre, size_t prelen, ssize_t *npre)
+static const char marker[] = PING_MARKER, replay_marker[] = KMSG_REPLAY_MARKER;
+#define MLEN	(sizeof(marker) - 1)
+#define RLEN	(sizeof(replay_marker) - 1)
+
+/* 1: a ping, 2: the replay marker, 0: can't tell yet, -1: neither */
+static int classify(const char *b, size_t n)
 {
-	static const char marker[] = PING_MARKER;
-	const size_t mlen = sizeof(marker) - 1;
+	if (n >= RLEN && !memcmp(b, replay_marker, RLEN))
+		return 2;
+	if (n >= MLEN && !memcmp(b, marker, MLEN))
+		return 1;
+	if ((n < RLEN && !memcmp(b, replay_marker, n)) || (n < MLEN && !memcmp(b, marker, n)))
+		return 0;
+	return -1;
+}
+
+static int ping_check(int sk, const char *peer, const char *link, int sessions, char *pre, size_t prelen, ssize_t *npre,
+		      int *replay)
+{
 	char host[256] = "?", msg[512];
 	long end = now_ms() + PING_WAIT_MS;
 	struct sysinfo si;
 	size_t have = 0;
-	int len;
+	int len, c;
 
 	*npre = 0;
 	for (;;) {
@@ -282,10 +300,15 @@ static int ping_check(int sk, const char *peer, const char *link, int sessions, 
 			break;
 		}
 		have += n;
-		if (memcmp(pre, marker, have < mlen ? have : mlen))
-			break;			/* not a ping */
-		if (have >= mlen)
+		while ((c = classify(pre, have)) == 2) {
+			memmove(pre, pre + RLEN, have - RLEN);
+			have -= RLEN;
+			*replay = 1;
+		}
+		if (c == 1)
 			goto pong;
+		if (c < 0)
+			break;			/* not a ping */
 	}
 	*npre = have;
 	return 0;
@@ -347,6 +370,114 @@ static void split_command(char *s, char **argv, int max)
 	argv[n] = NULL;
 }
 
+/* ---- serve --kmsg: kernel log lines between the session's output (kmsg.h) ---- */
+
+/*
+ * Bytes written to the link that haven't gone out yet, above which kmsg lines wait (and, with the
+ * queue full, are dropped): the session's own output mustn't queue up behind the kernel log.
+ */
+#define KMSG_BACKLOG	4096
+#define KMSG_RETRY_MS	50	/* how soon to look again while lines wait */
+#define KMSG_UNSAFE_MS	200	/* how long a line waits for the output to end a sequence */
+
+struct out {
+	int sk, family;
+	struct kmsg *km;	/* NULL: no --kmsg */
+	int col0;		/* the last byte out ended a line */
+	struct esc_track esc;	/* inside an escape sequence ... */
+	int utf8;		/* ... or a UTF-8 character: no line goes in there */
+	long last_ms;		/* the session's last output */
+};
+
+static long link_backlog(const struct out *o)
+{
+	int v, sndbuf;
+	socklen_t l = sizeof(sndbuf);
+
+	if (ioctl(o->sk, SIOCOUTQ, &v) < 0)
+		return 0;
+	if (o->family != AF_BLUETOOTH)
+		return v;	/* AF_UNIX (the BLE bridge): bytes the other end hasn't read */
+	/* Bluetooth sockets answer with the room left in the send buffer */
+	if (getsockopt(o->sk, SOL_SOCKET, SO_SNDBUF, &sndbuf, &l) < 0)
+		return 0;
+	return sndbuf - v > 0 ? sndbuf - v : 0;
+}
+
+static void track(struct out *o, const uint8_t *b, size_t n)
+{
+	size_t i;
+
+	for (i = 0; i < n; i++) {
+		if (esc_track(&o->esc, b[i]))
+			continue;
+		if (o->utf8 && (b[i] & 0xc0) == 0x80)
+			o->utf8--;
+		else
+			o->utf8 = b[i] >= 0xf0 ? 3 : b[i] >= 0xe0 ? 2 : b[i] >= 0xc0 ? 1 : 0;
+	}
+	if (n)
+		o->col0 = b[n - 1] == '\n';
+}
+
+/* Finish a kmsg line that was half sent: the session's output can't go in the middle of it. */
+static int kmsg_finish_line(struct out *o)
+{
+	struct kmsg *k = o->km;
+	const char *start, *nl;
+	size_t n;
+
+	if (!k || !kmsg_mid_line(k))
+		return 0;
+	start = k->q + k->off;
+	nl = memchr(start, '\n', kmsg_pending(k));
+	n = nl ? (size_t)(nl - start) + 1 : kmsg_pending(k);
+	if (write_all(o->sk, start, n) < 0)
+		return -1;
+	kmsg_sent(k, n);
+	o->col0 = 1;
+	return 0;
+}
+
+/* The session's output (or our own messages) to the link. */
+static int out_write(struct out *o, const void *buf, size_t n)
+{
+	if (kmsg_finish_line(o) < 0 || write_all(o->sk, buf, n) < 0)
+		return -1;
+	track(o, buf, n);
+	o->last_ms = now_ms();
+	return 0;
+}
+
+/* Send what kmsg lines the link has room for, without waiting. 1: some are still waiting. */
+static int kmsg_flush(struct out *o)
+{
+	struct kmsg *k = o->km;
+	ssize_t n;
+
+	if (!k || !kmsg_pending(k))
+		return 0;
+	if ((o->esc.state || o->utf8) && now_ms() - o->last_ms < KMSG_UNSAFE_MS)
+		return 1;	/* mid-sequence: let the session finish it */
+	if (link_backlog(o) >= KMSG_BACKLOG)
+		return 1;
+	if (!kmsg_mid_line(k) && !o->col0) {
+		/* the session's output is mid-line (a prompt, say): ours starts on a line of its own */
+		if (write_all(o->sk, "\r\n", 2) < 0)
+			return 0;
+		o->col0 = 1;
+	}
+	o->esc.state = 0;
+	o->utf8 = 0;
+	n = send(o->sk, k->q + k->off, kmsg_pending(k), MSG_DONTWAIT | MSG_NOSIGNAL);
+	if (n > 0) {
+		kmsg_sent(k, n);
+		if (!kmsg_mid_line(k))
+			o->col0 = 1;
+	}
+	return kmsg_pending(k) > 0;
+}
+
 void session(int sk, const char *peer, const char *link, char **command, int sessions)
 {
 	struct winsize ws = { .ws_row = 24, .ws_col = 80 };
@@ -359,11 +490,15 @@ void session(int sk, const char *peer, const char *link, char **command, int ses
 	ssize_t npre = 0;
 	uint8_t fbuf[sizeof(buf) + CSI_SCAN_SLACK];
 	long probe_end = 0, last_input = now_ms(), first_end = first_input_ms ? last_input + first_input_ms : 0;
-	int master, hold, sfd, first_input = 1, warned = 0;
+	int master, hold, sfd, first_input = 1, warned = 0, replay = 0;
+	struct sockaddr_storage ss;
+	socklen_t sslen = sizeof(ss);
+	struct out out = { .sk = sk };
+	struct kmsg km;
 	sigset_t sigs;
 	pid_t pid;
 
-	if (ping_check(sk, peer, link, sessions, pre, sizeof(pre), &npre)) {
+	if (ping_check(sk, peer, link, sessions, pre, sizeof(pre), &npre, &replay)) {
 		shutdown(sk, SHUT_RDWR);
 		_exit(0);
 	}
@@ -428,6 +563,18 @@ void session(int sk, const char *peer, const char *link, char **command, int ses
 		probe_end = now_ms() + PROBE_MS;
 	}
 
+	if (kmsg_level >= 0) {
+		if (kmsg_open(&km, kmsg_level, replay) < 0) {
+			logmsg("%s: /dev/kmsg: %s: no kernel log on this console", peer, strerror(errno));
+		} else {
+			out.km = &km;
+			if (getsockname(sk, (struct sockaddr *)&ss, &sslen) == 0)
+				out.family = ss.ss_family;
+			if (replay)
+				logmsg("%s: kernel log from the start", peer);
+		}
+	}
+
 	/*
 	 * Keep the pty slave open ourselves. Without it the master reports a hangup (and reads fail
 	 * with EIO) whenever nobody has it open, e.g. before the getty opens it. login's vhangup()
@@ -454,18 +601,21 @@ void session(int sk, const char *peer, const char *link, char **command, int ses
 	sfd = signalfd(-1, &sigs, SFD_CLOEXEC);
 
 	for (;;) {
-		struct pollfd p[3] = {
+		/* first: the queue's room decides whether kmsg is read this time */
+		int kmsg_waiting = kmsg_flush(&out);
+		struct pollfd p[4] = {
 			{ .fd = sk, .events = POLLIN },
 			{ .fd = master, .events = POLLIN },
 			{ .fd = sfd, .events = POLLIN },
+			{ .fd = out.km && kmsg_want_read(out.km) ? out.km->fd : -1, .events = POLLIN },
 		};
 		ssize_t n;
 		long now = now_ms();
-		int timeout = -1, r;
+		int timeout = kmsg_waiting ? KMSG_RETRY_MS : -1, r;
 
 		if (st.probing && now >= probe_end)
 			st.probing = 0;	/* no (complete) reply: a client that isn't a terminal */
-		if (st.probing)
+		if (st.probing && (timeout < 0 || probe_end - now < timeout))
 			timeout = (int)(probe_end - now);
 		if (in_scan.len && (timeout < 0 || timeout > FLUSH_MS))
 			timeout = FLUSH_MS;
@@ -480,7 +630,7 @@ void session(int sk, const char *peer, const char *link, char **command, int ses
 		}
 		if (first_end && (timeout < 0 || first_end - now < timeout))
 			timeout = first_end > now ? (int)(first_end - now) : 0;
-		r = poll(p, 3, timeout);
+		r = poll(p, 4, timeout);
 		if (r < 0) {
 			if (errno == EINTR)
 				continue;
@@ -497,7 +647,7 @@ void session(int sk, const char *peer, const char *link, char **command, int ses
 			now = now_ms();
 			if (now >= last_input + idle_ms) {
 				len = snprintf(msg, sizeof(msg), "\r\n[%s] no input: logged out\r\n", prog);
-				write_all(sk, msg, len);
+				out_write(&out, msg, len);
 				logmsg("%s: no input for %ld s: logged out", peer, idle_ms / 1000);
 				break;
 			}
@@ -506,9 +656,11 @@ void session(int sk, const char *peer, const char *link, char **command, int ses
 				len = snprintf(msg, sizeof(msg),
 					       "\r\n[%s] no input for %ld min: logging out in 1 min\r\n",
 					       prog, (idle_ms - IDLE_WARN_MS) / 60000);
-				write_all(sk, msg, len);
+				out_write(&out, msg, len);
 			}
 		}
+		if (p[3].revents && out.km)
+			kmsg_read(out.km);
 		if (r == 0 && !npre) {
 			n = csi_flush(&in_scan, fbuf);	/* e.g. the Escape key on its own */
 			if (n)
@@ -530,7 +682,7 @@ void session(int sk, const char *peer, const char *link, char **command, int ses
 				/* Send what the session printed last, then end. */
 				fcntl(master, F_SETFL, O_NONBLOCK);
 				while ((n = read(master, buf, sizeof(buf))) > 0)
-					write_all(sk, buf, n);
+					out_write(&out, buf, n);
 				if (winsize_enabled)
 					write_all(sk, "\033[?2048l", 8);
 				if (WIFSIGNALED(status))
@@ -589,13 +741,13 @@ void session(int sk, const char *peer, const char *link, char **command, int ses
 			if (n > 0) {
 				if (winsize_enabled)
 					csi_feed(&out_scan, (uint8_t *)buf, n, fbuf, output_csi, &st);
-				if (write_all(sk, buf, n) < 0) {
+				if (out_write(&out, buf, n) < 0) {
 					logmsg("%s: write: %s", peer, strerror(errno));
 					break;
 				}
 				if (st.reenable) {
 					st.reenable = 0;
-					write_all(sk, "\033[?2048h", 8);
+					out_write(&out, "\033[?2048h", 8);
 				}
 				continue;
 			}

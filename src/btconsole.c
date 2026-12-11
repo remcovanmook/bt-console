@@ -49,6 +49,7 @@
 #include "bt.h"
 #include "console.h"
 #include "enrol.h"
+#include "kmsg.h"
 #include "link.h"
 #include "session.h"
 #include "util.h"
@@ -444,7 +445,7 @@ static void usage(FILE *f)
 	fprintf(f,
 		"btconsole " VERSION ": a login console over Bluetooth RFCOMM\n"
 		"\n"
-		"usage: btconsole [-i ADAPTER] NAME|ADDRESS [channel]   connect to a console\n"
+		"usage: btconsole [-i ADAPTER] [--dmesg] NAME|ADDRESS [channel]   connect to a console\n"
 		"       btconsole ping [-c N] [-i ADAPTER] NAME|ADDRESS [channel]   is the console there?\n"
 		"       btconsole -l, --list                   known hosts and paired devices\n"
 		"       btconsole -V, --version\n"
@@ -456,7 +457,8 @@ static void usage(FILE *f)
 		"NAME is a name from ~/.btconsole/hosts (\"name address [channel]\" lines) or of a\n"
 		"device paired with this machine; one found that way is added to the hosts file.\n"
 		"It connects from the adapter paired with that device (-i: from this one).\n"
-		"ADAPTER is hciN or the adapter's address.\n"
+		"ADAPTER is hciN or the adapter's address. -k, --dmesg: start with the kernel log the\n"
+		"server has buffered (a server run with --kmsg; others show only new messages, or none).\n"
 		"\n"
 		"serve options:\n"
 		"  -i, --adapter ADAPTER only this adapter (default: every adapter, including ones\n"
@@ -477,6 +479,14 @@ static void usage(FILE *f)
 		"                        connecting, without a warning (default 30s; 0 = never)\n"
 		"      --no-winsize      don't ask the client's terminal for its size (for clients\n"
 		"                        that aren't terminals)\n"
+		"      --kmsg[=LEVEL]    put the kernel log (/dev/kmsg) on every console connection,\n"
+		"                        at the login prompt and in sessions, as a serial console\n"
+		"                        with console=ttyS0 would: LEVEL and more urgent (emerg,\n"
+		"                        alert, crit, err, warn, notice, info, debug or 0-7;\n"
+		"                        default info). Only new messages, unless the client asks\n"
+		"                        for the buffered log (btconsole --dmesg). Any paired\n"
+		"                        device sees it without logging in\n"
+
 		"  command               run for each session on a pty (its stdin, stdout and\n"
 		"                        controlling tty); {pty} becomes the pty name, e.g. pts/3\n"
 		"                        (default: agetty --noissue {pty} 115200 xterm-256color;\n"
@@ -498,6 +508,7 @@ static int serve(int argc, char **argv)
 		{ "no-winsize", no_argument, NULL, 'W' },
 		{ "idle-timeout", required_argument, NULL, 'T' },
 		{ "first-input-timeout", required_argument, NULL, 'F' },
+		{ "kmsg", optional_argument, NULL, 'K' },
 		{ "help", no_argument, NULL, 'h' },
 		{ NULL, 0, NULL, 0 }
 	};
@@ -554,6 +565,13 @@ static int serve(int argc, char **argv)
 			break;
 		case 'W':
 			winsize_enabled = 0;
+			break;
+		case 'K':
+			kmsg_level = optarg ? kmsg_parse_level(optarg) : KMSG_DEFAULT_LEVEL;
+			if (kmsg_level < 0) {
+				logmsg("--kmsg=%s: a level (emerg, alert, crit, err, warn, notice, info, debug, 0-7)", optarg);
+				return 2;
+			}
 			break;
 		case 'h':
 			usage(stdout);
@@ -1199,7 +1217,7 @@ static int ping_main(int argc, char **argv)
 	return pongs ? 0 : 1;
 }
 
-static int client(const char *who, int channel_arg, const char *adapter)
+static int client(const char *who, int channel_arg, const char *adapter, int dmesg)
 {
 	struct sockaddr_rc addr;
 	int sk = -1, channel = DEFAULT_CHANNEL, i, n = 0;
@@ -1253,6 +1271,8 @@ static int client(const char *who, int channel_arg, const char *adapter)
 	fprintf(stderr, "[btconsole] connected to %s channel %d; ~. to quit\r\n", address, channel);
 
 	link_local(sk, &console_link);
+	if (dmesg)
+		write_all(sk, KMSG_REPLAY_MARKER, sizeof(KMSG_REPLAY_MARKER) - 1);
 	write_all(sk, "\r", 1);
 	io = console_stream(&sk);
 	return console_loop(&io, "before any output: is this device paired with the server? Its log says why");
@@ -1282,12 +1302,17 @@ int main(int argc, char **argv)
 	{
 		static const struct option opts[] = {
 			{ "adapter", required_argument, NULL, 'i' },
+			{ "dmesg", no_argument, NULL, 'k' },
 			{ NULL, 0, NULL, 0 }
 		};
 		const char *adapter = NULL;
-		int c;
+		int dmesg = 0, c;
 
-		while ((c = getopt_long(argc, argv, "+i:", opts, NULL)) != -1) {
+		while ((c = getopt_long(argc, argv, "+i:k", opts, NULL)) != -1) {
+			if (c == 'k') {
+				dmesg = 1;
+				continue;
+			}
 			if (c != 'i') {
 				usage(stderr);
 				return 2;
@@ -1298,6 +1323,6 @@ int main(int argc, char **argv)
 			usage(stderr);
 			return 2;
 		}
-		return client(argv[optind], optind + 1 < argc ? atoi(argv[optind + 1]) : -1, adapter);
+		return client(argv[optind], optind + 1 < argc ? atoi(argv[optind + 1]) : -1, adapter, dmesg);
 	}
 }

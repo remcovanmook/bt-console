@@ -60,6 +60,18 @@ On a NanoPi R76S with a session open and idle, over 10 s:
 - **Bonded devices only:** after `accept()`, `btconsole` looks for a stored link key in `bluetoothd`'s state, `/var/lib/bluetooth/<adapter>/<peer>/info` (`[LinkKey]`). Without one it closes the connection before any session starts. The check reads `bluetoothd`'s files rather than asking it over D-Bus, so `btconsole serve` doesn't need D-Bus.
 - **Then a login:** the getty still asks for a user name and password.
 
+## The kernel log (`--kmsg`)
+
+With `serve --kmsg[=LEVEL]` (`btconsole serve` and `bleconsole serve`, under bluetoothd or minigatt), each connection also carries the kernel log, like a serial console with `console=ttyS0`: at the login prompt, in a session, whoever is logged in. It's for when userspace is broken (login fails, the disk is full, fork fails, the OOM killer runs), so the session process reads `/dev/kmsg` itself: no fork, no exec, no shell.
+
+- **One reader per connection:** the session process opens `/dev/kmsg` after the ping check and the enrolment passkey, nonblocking, and polls it with the socket and the pty. Each open has its own read position, so connections don't share state. Nothing is opened for a ping.
+- **New messages only,** from `lseek(SEEK_END)`, unless the client sent `ESC ] btconsole;kmsg-replay BEL` before its wake-up CR (`btconsole --dmesg`, `bleconsole --dmesg`). Then it reads from the oldest record kept, as fast as the link takes it: reading waits while the queue is full, and the kernel keeps the records meanwhile. After a boot that is 100 KB to 1 MB, a few seconds over RFCOMM, minutes over the BLE service. The replay is a client option because only the person connecting knows whether they want it. The server takes the marker out of the stream whether `--kmsg` is on or not.
+- **The record:** `prio,seq,ts_usec,flags;text`, then ` KEY=VAL` lines. It prints `[%5lu.%06lu] text` with CRLF and drops the `KEY=VAL` lines. The level is `prio & 7` and is filtered on the server; all facilities are shown, so `echo x > /dev/kmsg` (user, warning) appears.
+- **Whole lines between the session's output:** formatted lines go into an 8 KB queue. One goes out only between the session's own writes, never inside an escape sequence or a UTF-8 character (for at most 200 ms), and if the session's output stopped mid-line (`login: `), a CRLF is put in front, as the serial console's interleaving would look with the line finished. A line the link took only half of is finished before the session writes again.
+- **The session's bytes come first:** a kmsg line is sent only while the link has less than 4 KB waiting (`SIOCOUTQ`; RFCOMM and L2CAP sockets give the room left instead, against `SO_SNDBUF`), and without blocking. Once caught up, a line that doesn't fit in the full queue is dropped. Losses, whether dropped here or overwritten in the kernel before they were read (`EPIPE`, counted from the gap in sequence numbers), show as `[kmsg: N lost]` before the next line.
+- **No Telnet escaping:** Telnet (`telnet.c`) is only between the client and the serial adapters that speak it; the servers' stream is plain bytes.
+- **After logout** the connection closes, as now: there is no state between sessions for the log to appear in (see Respawn below).
+
 ## Pairing mode (`btconsole pairing`)
 
 A headless box has no display or keyboard, so it can't do passkey or numeric-comparison pairing; only "just works" is possible. `btconsole pairing` limits *when* that can happen:

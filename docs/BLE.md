@@ -46,6 +46,7 @@ bleconsole scan                 # BLE serial adapters in range (-a: every LE dev
 bleconsole nanopi               # by name, or a unique part of it
 bleconsole AA:BB:CC:DD:EE:FF    # by address (-r: it is a random address)
 bleconsole ping nanopi          # is a bleconsole server there? (a serial adapter doesn't answer)
+bleconsole --dmesg nanopi       # a server run with --kmsg: the buffered kernel log first
 ```
 
 `~.` at the start of a line quits. A name found in a scan is saved in `~/.bleconsole/hosts`.

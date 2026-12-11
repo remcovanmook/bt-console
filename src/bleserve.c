@@ -36,6 +36,7 @@
 #include <unistd.h>
 
 #include "ble.h"
+#include "kmsg.h"
 #include "link.h"
 #include "minigatt.h"
 #include "sdbus.h"
@@ -1080,6 +1081,11 @@ static void serve_usage(FILE *f)
 		"      --no-winsize      don't ask the client's terminal for its size (for terminal apps\n"
 		"                        that show the question as text)\n"
 		"      --gap MS          at least MS between two packets of output (default %d)\n"
+		"      --kmsg[=LEVEL]    put the kernel log (/dev/kmsg) on every console connection, at\n"
+		"                        the login prompt and in sessions, like a serial console: LEVEL\n"
+		"                        and more urgent (emerg ... debug or 0-7; default info). Only new\n"
+		"                        messages, unless the client asks for the buffered log\n"
+		"                        (bleconsole --dmesg). Any paired device sees it without logging in\n"
 		"  command               run for each session on a pty, as for btconsole serve\n",
 		BLE_DEFAULT_PSM, DEFAULT_GAP_MS);
 }
@@ -1096,6 +1102,7 @@ int ble_serve(int argc, char **argv)
 		{ "idle-timeout", required_argument, NULL, 'T' },
 		{ "first-input-timeout", required_argument, NULL, 'F' },
 		{ "gap", required_argument, NULL, 'G' },
+		{ "kmsg", optional_argument, NULL, 'K' },
 		{ "help", no_argument, NULL, 'h' },
 		{ NULL, 0, NULL, 0 }
 	};
@@ -1137,6 +1144,13 @@ int ble_serve(int argc, char **argv)
 			s.gap_ms = atoi(optarg);
 			if (s.gap_ms < 0 || s.gap_ms > 1000) {
 				logmsg("--gap %s: 0 to 1000 ms", optarg);
+				return 2;
+			}
+			break;
+		case 'K':
+			kmsg_level = optarg ? kmsg_parse_level(optarg) : KMSG_DEFAULT_LEVEL;
+			if (kmsg_level < 0) {
+				logmsg("--kmsg=%s: a level (emerg, alert, crit, err, warn, notice, info, debug, 0-7)", optarg);
 				return 2;
 			}
 			break;

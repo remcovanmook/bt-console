@@ -78,6 +78,8 @@ connected to nanopi (AA:BB:CC:DD:EE:FF) channel 22 in 125 ms
 
 If the console doesn't answer, an SDP query says whether the box itself is there ("the box answers, but channel 22 doesn't"). Exit status 0 means a pong came back.
 
+**`btconsole --dmesg nanopi`** (or `-k`) starts with the kernel log the box has buffered, then carries on with the login prompt and new messages, when the box runs `btconsole serve --kmsg` (see [Settings](#settings)). It is meant for a box whose userspace is in trouble: login fails, the disk is full, the OOM killer is busy. Once you're logged in, `dmesg -w` does the same. A box without `--kmsg` ignores it; one older than the option takes it as typing at the login prompt.
+
 **Nothing appears before the connection closes:** the box refused you, usually because this computer isn't paired with it. The box's log says why: `journalctl -u btconsole`, or `logread` on OpenWrt.
 
 ## Bluetooth Low Energy
@@ -121,6 +123,7 @@ Options for the server go in:
 | `--adapter hciN` or `--adapter ADDRESS` | every adapter | Only this Bluetooth adapter. By address (`AA:BB:CC:DD:EE:FF`), it follows a USB dongle whatever `hciN` it gets, and the console listens on that adapter only. Without it, every adapter is used, including ones plugged in later. |
 | `--idle-timeout T` | off | Log a session out after `T` with no key pressed (`90`, `15m`, `1h`), with a warning a minute before. Output doesn't count, so a forgotten `top` doesn't keep a session open. |
 | `--first-input-timeout T` | `30s` | Drop a connection that sends no key at all within `T` of connecting, without a warning. `0` turns it off. |
+| `--kmsg` or `--kmsg=LEVEL` | off | Put the kernel log on the console, as a serial console with `console=ttyS0` would: at the login prompt, in a session, whoever is logged in. `LEVEL` and more urgent are shown: `emerg`, `alert`, `crit`, `err`, `warn`, `notice`, `info` (the default) or `debug`. A client gets new messages only; `btconsole --dmesg` asks for the buffered log first. **Any paired device sees the kernel log without logging in:** see [Security](#security). `bleconsole serve` takes it too. To watch without typing, set `--first-input-timeout 0` too, or press a key. |
 | `--channel N` | 22 | RFCOMM channel. |
 
 `btconsole pairing` takes `--adapter` too; without it, pairing mode opens on every adapter there is when you press the button.
@@ -165,6 +168,7 @@ Compare it with a serial console: a serial port gives a login prompt to anyone w
 - **Then the password:** every session starts at the system's own `login:`. An optional [enrolment passkey](#enrolment-passkey) adds a gate before it, and an optional [access list](#access-list) says which device may log in as whom.
 - **The weak moment is pairing:** the box has no screen to confirm a code on, so the pairing itself isn't authenticated. An attacker in radio range who actively interferes during the 2 minutes you open could get in the middle. Open pairing mode when you mean to pair, and check `btconsole devices` afterwards.
 - **A forgotten session stays logged in** until the link drops. Set `--idle-timeout` to log it out after a while without input.
+- **`--kmsg` shows the kernel log before login.** With it on, every paired (and, with a passkey, enrolled) device sees the kernel log without a password, as anyone at a serial console with `console=ttyS0` does. The log can name devices, addresses, users of failed logins and processes. Off by default; turn it on for a box whose kernel log you would show anyone who can pair.
 - **Bluetooth is code that radio can reach:** keep the kernel and the controller's firmware current.
 
 ### Encryption

@@ -13,7 +13,7 @@ override CFLAGS += -Wall -Wextra -Wno-unused-parameter -DVERSION='"$(VERSION)"'
 #   DBUS=0     without them
 DBUS      ?= 1
 # What btconsole and bleconsole share: sessions, the terminal loop, the enrolment passkey.
-COMMON    := src/access.c src/console.c src/enrol.c src/link.c src/linkreport.c src/mgclient.c src/session.c src/sha512crypt.c src/term.c src/util.c
+COMMON    := src/access.c src/console.c src/enrol.c src/kmsg.c src/link.c src/linkreport.c src/mgclient.c src/session.c src/sha512crypt.c src/term.c src/util.c
 # pairing and devices: over D-Bus with bluetoothd, or without it through minigatt (DBUS=0: only that)
 SRCS      := src/btconsole.c src/pairing.c src/devices.c $(COMMON)
 BLE_SRCS  := src/bleconsole.c src/gatt.c src/telnet.c src/devices.c $(COMMON)
@@ -132,7 +132,14 @@ uninstall:
 	rm -f $(DESTDIR)/etc/init.d/btconsole $(DESTDIR)/etc/init.d/btconsole-pairing
 	for f in btconsole btconsole-pairing bleconsole minigatt; do rm -f $(DESTDIR)$(RUNIT_SVDIR)/$$f/run $(DESTDIR)$(RUNIT_SVDIR)/$$f/log/run; done
 
-clean:
-	rm -f btconsole bleconsole minigatt btconsole.service.tmp
+# Unit tests (no Bluetooth needed); tests/ble.sh is the end-to-end test of bleconsole.
+check: tests/kmsg-test
+	tests/kmsg-test
 
-.PHONY: all install install-bin install-systemd install-procd install-openrc install-sysvinit install-runit install-sdp uninstall clean
+tests/kmsg-test: tests/kmsg-test.c src/kmsg.c src/kmsg.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ tests/kmsg-test.c src/kmsg.c
+
+clean:
+	rm -f btconsole bleconsole minigatt btconsole.service.tmp tests/kmsg-test
+
+.PHONY: all check install install-bin install-systemd install-procd install-openrc install-sysvinit install-runit install-sdp uninstall clean
