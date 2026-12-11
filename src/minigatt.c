@@ -38,6 +38,7 @@
 
 #include "bt.h"
 #include "enrol.h"
+#include "kmsg.h"
 #include "link.h"
 #include "minigatt.h"
 #include "session.h"
@@ -2118,7 +2119,8 @@ static const char *serve_options(char *req)
 		{ "storage", required_argument, NULL, 's' }, { "name", required_argument, NULL, 'N' },
 		{ "psm", required_argument, NULL, 'P' }, { "no-winsize", no_argument, NULL, 'W' },
 		{ "idle-timeout", required_argument, NULL, 'T' }, { "first-input-timeout", required_argument, NULL, 'F' },
-		{ "gap", required_argument, NULL, 'G' }, { NULL, 0, NULL, 0 }
+		{ "gap", required_argument, NULL, 'G' }, { "kmsg", optional_argument, NULL, 'K' },
+		{ NULL, 0, NULL, 0 }
 	};
 	static char *argv[64];
 	int argc = 0, opt;
@@ -2135,6 +2137,7 @@ static const char *serve_options(char *req)
 	winsize_enabled = 1;
 	idle_ms = 0;
 	first_input_ms = 30000;
+	kmsg_level = -1;
 	optind = 0;
 	opterr = 0;
 	while ((opt = getopt_long(argc, argv, "+i:", opts, NULL)) != -1) {
@@ -2152,6 +2155,10 @@ static const char *serve_options(char *req)
 				return "--psm: 0x80 to 0xff, or 0 for no L2CAP channel";
 			break;
 		case 'W': winsize_enabled = 0; break;
+		case 'K':
+			if ((kmsg_level = optarg ? kmsg_parse_level(optarg) : KMSG_DEFAULT_LEVEL) < 0)
+				return "--kmsg=LEVEL: emerg, alert, crit, err, warn, notice, info, debug or 0-7";
+			break;
 		case 'T': case 'F':
 			if ((*(opt == 'T' ? &idle_ms : &first_input_ms) = parse_duration_ms(optarg)) < 0)
 				return "a timeout: give seconds, or a number with s, m or h";

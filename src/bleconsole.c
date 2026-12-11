@@ -29,6 +29,7 @@
 
 #include "ble.h"
 #include "console.h"
+#include "kmsg.h"
 #include "link.h"
 #include "minigatt.h"
 #include "session.h"
@@ -137,7 +138,7 @@ static void hosts_add(const char *name, const char *address, int random, const c
 struct target {
 	const char *adapter;
 	int random;		/* -r; -1: not said */
-	int encrypt, no_cr, pace_ms;
+	int encrypt, no_cr, pace_ms, dmesg;
 	struct gatt_want want;
 	/* resolved: */
 	struct host host;
@@ -306,6 +307,8 @@ static void usage(FILE *f)
 		"      --encrypt          ask for an encrypted link first (pairs if needed)\n"
 		"      --pace MS          wait MS after each packet sent, for an adapter that drops pasted text\n"
 		"      --no-cr            don't send a CR on connecting\n"
+		"  -k, --dmesg            a bleconsole server run with --kmsg: start with the kernel log\n"
+		"                         it has buffered, not only new messages\n"
 		"      --no-channel       a bleconsole server: its GATT service, not its L2CAP channel\n");
 }
 
@@ -321,6 +324,7 @@ static const struct option client_opts[] = {
 	{ "encrypt", no_argument, NULL, 'E' },
 	{ "pace", required_argument, NULL, 'P' },
 	{ "no-cr", no_argument, NULL, 'C' },
+	{ "dmesg", no_argument, NULL, 'k' },
 	{ "no-channel", no_argument, NULL, 'L' },
 	{ "count", required_argument, NULL, 'c' },
 	{ "help", no_argument, NULL, 'h' },
@@ -335,7 +339,7 @@ static int parse_client(int argc, char **argv, struct target *t, int *count)
 
 	memset(t, 0, sizeof(*t));
 	t->random = -1;
-	while ((c = getopt_long(argc, argv, "+i:rp:b:c:h", client_opts, NULL)) != -1) {
+	while ((c = getopt_long(argc, argv, "+i:rp:b:c:kh", client_opts, NULL)) != -1) {
 		switch (c) {
 		case 'i': t->adapter = optarg; break;
 		case 'r': t->random = 1; break;
@@ -354,6 +358,7 @@ static int parse_client(int argc, char **argv, struct target *t, int *count)
 		case 'E': t->encrypt = 1; break;
 		case 'P': t->pace_ms = atoi(optarg); break;
 		case 'C': t->no_cr = 1; break;
+		case 'k': t->dmesg = 1; break;
 		case 'L': t->want.no_channel = 1; break;
 		case 'c':
 			if (!count)
@@ -413,6 +418,8 @@ static int client_main(int argc, char **argv)
 	link_local(g.fd, &console_link);
 	if (console_link.le < 0)
 		console_link.le = 1;
+	if (t.dmesg)
+		gatt_send(&g, KMSG_REPLAY_MARKER, sizeof(KMSG_REPLAY_MARKER) - 1);
 	if (!t.no_cr)
 		gatt_send(&g, "\r", 1);
 	io = gatt_console(&g);
