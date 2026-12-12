@@ -125,11 +125,12 @@ runit_defs() {	# where runit service definitions live
 	if [ -d /etc/runit/sv ] && [ ! -d /etc/sv ]; then echo /etc/runit/sv; else echo /etc/sv; fi
 }
 
-# a "btconsole serve" process: then this is an upgrade, and it isn't restarted
+# a process run as "btconsole serve" (its first two arguments; not one whose command line only
+# mentions it): then this is an upgrade, and it isn't restarted
 serving() {
 	for p in /proc/[0-9]*; do
-		case $(tr '\0' ' ' < "$p/cmdline" 2>/dev/null) in
-		*btconsole\ serve*) return 0 ;;
+		case $(tr '\0' '\n' < "$p/cmdline" 2>/dev/null | head -2 | tr '\n' ' ') in
+		"btconsole serve " | */btconsole\ serve\ ) return 0 ;;
 		esac
 	done
 	return 1
