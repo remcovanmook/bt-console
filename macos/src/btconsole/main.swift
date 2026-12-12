@@ -213,7 +213,7 @@ final class Race {
             le.close()
         } else if link === le, let rf = rf, rfState != .failed {
             trace("rfcomm: closed (\(rfState == .waiting ? "not started" : "still opening"))")
-            rf.close()
+            rf.close(keepLink: true)
         }
         done(link, ms, "")
     }

@@ -185,14 +185,17 @@ final class RFCOMMLink: NSObject, IOBluetoothRFCOMMChannelDelegate, Link {
         }
     }
 
-    // All of it: the open in progress, the channel, and the link if this opened it.
-    func close() {
+    // All of it: the open in progress, the channel, and the link if this opened it. KEEPLINK leaves the link
+    // alone: macOS treats a box's classic and LE sides as one device, so closing the classic link when the
+    // L2CAP channel won takes the LE link, and that channel, down with it.
+    func close() { close(keepLink: false) }
+    func close(keepLink: Bool) {
         guard !over else { return }
         over = true
         onSDP = nil
         notes.forEach { $0.unregister() }; notes = []
         for ch in tries + [channel].compactMap({ $0 }) { ch.close() }
         tries = []; channel = nil
-        if !linkWasUp && device.isConnected() { dbg("rfcomm: closing the link"); device.closeConnection() }
+        if !keepLink && !linkWasUp && device.isConnected() { dbg("rfcomm: closing the link"); device.closeConnection() }
     }
 }
