@@ -185,7 +185,7 @@ The code is split the same way. `devices.c` and `pairing.c` each have a bluetoot
  LE ───────▶│ the GATT service                                 │          pty, getty, kmsg,
             │ peers: every link and session, per device        │          access list, passkey
             │ pairing: window, button, LED                     │
-            │ control socket: pair, remove, status             │
+            │ control socket: pair, reload, remove, status     │
             ├──────────────────────────────────────────────────┤
             │ backend: bluetoothd (D-Bus)  │  own (mgmt + ATT) │
             └──────────────────────────────────────────────────┘
@@ -199,7 +199,39 @@ The code is split the same way. `devices.c` and `pairing.c` each have a bluetoot
 
 **Peers.** The main process keeps a table of each device's links (classic, LE, who is central) and its sessions on each transport. That table is what today's split lacks, and what the policies below work from.
 
-**Pairing** moves in: the button, the LED and the window are the daemon's. `btconsole pairing --now`, `btconsole devices remove` and `btconsole devices` ask the daemon over its control socket, which takes over minigatt's (`/run/btconsole.sock`, with minigatt's requests: `pair SECONDS` and `remove ADDRESS`, and `status` for the links and sessions in the peer table).
+**Pairing** moves in: the button, the LED and the window are the daemon's. `btconsole pairing --now`, `btconsole devices remove` and `btconsole devices` ask the daemon over its [control socket](#the-control-socket).
+
+### The control socket
+
+Everything outside the daemon that wants it to do something goes through one Unix socket: the CLI, a button script, a provisioning tool, the init system's reload. It takes over minigatt's (`/run/minigatt.sock`) and replaces signalling a separate pairing process.
+
+**Where:** `/run/btconsole/control`. `/run/btconsole/` is the daemon's runtime directory (systemd's `RuntimeDirectory=btconsole`; the other init files create it), mode 0750, owned by root. Where there is no `/run` the daemon uses `/var/run/btconsole/` (OpenWrt, where `/var/run` lives in `/tmp`); the CLI looks in the same two places, in the same order. `--control PATH` on both sides overrides it, for tests. The SDP socket path, `/var/run/sdp` in `btconsole.c` and `/run/sdp` in `minigatt.c` today, follows the same rule.
+
+**Who:** the daemon checks the caller with `SO_PEERCRED`. Root may do everything. `status` is also open to one group, if `--control-group` names it, so that a monitoring user can read it without root. Nobody else gets an answer.
+
+**The protocol** is minigatt's: one request line, lines in answer, then the daemon closes, except where noted. Plain text, so a script can use it with `socat` or the CLI:
+
+| Request | Answer | |
+|---|---|---|
+| `pair [SECONDS]` | `open`, then `paired ADDRESS` or `refused ADDRESS` (already paired), then `closed WHY` | opens the pairing window (default 120 s). The connection stays open for the events; closing it doesn't close the window, so a button script can ask and go |
+| `pair stop` | `closed` | closes it early |
+| `reload` | `reloaded`, then a line per change, and `restart needed: WHAT` for what it can't change while running | reads the configuration again (below) |
+| `remove ADDRESS` | `removed ADDRESS` or `unknown ADDRESS` | deletes the bond, ends the device's sessions |
+| `drop ADDRESS` | `dropped ADDRESS` | ends the device's sessions and links, keeps the bond |
+| `status` | the backend, the adapters, the transports, and a line per device with its links and sessions (the peer table) | |
+| `version` | `btconsole vX.Y.Z` | |
+
+An unknown request gets `error WHAT` and the connection closes. The protocol only grows: a new request is a new word, and old requests keep their answers, so a script written now keeps working.
+
+**The CLI** stays the front end: `btconsole pairing --now [SECONDS]`, `btconsole devices remove`, and new `btconsole reload`, `btconsole status`, `btconsole drop NAME`. They take names, as the client does, and turn them into addresses before asking. The OpenWrt button script (`init/openwrt/btconsole.button`) keeps calling `btconsole pairing --now`, which returns as soon as the window is open.
+
+**Reload** needs a configuration the daemon can read again; a command line can't be. So the daemon's options move into `/etc/btconsole/btconsole.conf`: one option a line, by its long name without the dashes (`kmsg warn`, `no-ble`, `idle-timeout 15m`), `#` for comments. Options given on the command line still win over the file. `SIGHUP` is the same as `reload` (systemd's `ExecReload=`, procd's `reload_service`, OpenRC's `reload`).
+
+What a reload changes, and what it can't:
+
+- **At once, for new sessions:** the kernel log, the timeouts, the window size, `--max-sessions`. Sessions already open keep what they started with; none are ended to fit a lower limit. The access list and the passkey are read at each connection already.
+- **At once, by reopening:** a transport turned on or off, `--channel`, `--psm`, `--name`, `--gap`, `--no-sdp`, `--no-connectable`. The listener, the SDP record or the advertisement is replaced; sessions on it go on.
+- **Not while running:** `--adapter`, `--storage`, and the backend. The answer says `restart needed`, and the daemon keeps the old value until it restarts.
 
 ### The two backends
 
@@ -239,7 +271,7 @@ The keys stay in bluetoothd's format and place, so switching between the backend
 
 **Binaries:** `btconsole serve` is the daemon, with RFCOMM, and BLE where the controller does LE, both on by default. `--no-rfcomm` and `--no-ble` turn one off, the same flags as the client's; `--psm 0` still leaves BLE with the service only. `bleconsole serve` and `minigatt` stay for one release as names that say where the options went and start `btconsole serve`.
 
-**Units:** one `btconsole.service` (and its OpenRC, sysvinit, runit and procd equivalents) with `After=bluetooth.service` and no `Wants=`: the daemon picks its backend from what is running. The installer translates `BLECONSOLE_OPTS`, `MINIGATT_OPTS` and `BTCONSOLE_PAIRING_OPTS` into `BTCONSOLE_OPTS` once, says what it did, and keeps the old file as `.old`.
+**Units:** one `btconsole.service` (and its OpenRC, sysvinit, runit and procd equivalents) with `After=bluetooth.service` and no `Wants=`: the daemon picks its backend from what is running. The installer translates `BTCONSOLE_OPTS`, `BLECONSOLE_OPTS`, `MINIGATT_OPTS` and `BTCONSOLE_PAIRING_OPTS` into `/etc/btconsole/btconsole.conf` once, says what it did, and keeps the old file as `.old`. On OpenWrt the init script writes the file from `/etc/config/btconsole` at each start and reload.
 
 ### Steps
 
