@@ -63,7 +63,7 @@ btconsole --dmesg nanopi        # a server run with --kmsg: the buffered kernel 
 
 **macOS.** macOS asks once per terminal app for Bluetooth access, and shows its own pairing dialog where a device wants one. Connecting takes 2 to 5 s through a service, well under a second over the channel. With a classic link to the box already up, the client takes RFCOMM: CoreBluetooth would reach the service over that link, where there is no L2CAP channel. A box with no `le=` yet is looked for by name in a scan when the LE attempt starts.
 
-**Windows.** The functions used only reach devices Windows has added (Settings → Bluetooth & devices → Add device), so there is no scan. They don't tell the packet size either, so writes are 20 bytes: fine for typing, slow for pasting. Windows doesn't say when a device disconnects; `btconsole` asks every 2 seconds. The Windows client hasn't been run against real hardware.
+**Windows.** The functions used only reach devices Windows has added (Settings → Bluetooth & devices → Add device), so there is no scan. They don't tell the packet size either, so writes are 20 bytes: fine for typing, slow for pasting. Windows doesn't say when a device disconnects; `btconsole` asks every 2 seconds. Against a btconsole box this doesn't work yet: Windows pairs with it over Classic and gets no LE key, the service wants an encrypted link, and Windows doesn't pair over LE when it's refused, so on Windows the console goes over RFCOMM. A serial adapter hasn't been tried.
 
 ## The server
 
