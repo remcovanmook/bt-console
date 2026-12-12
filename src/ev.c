@@ -8,8 +8,8 @@
 #include "ev.h"
 #include "util.h"
 
-#define MAX_SOURCES	96
-#define MAX_TIMERS	32
+#define MAX_SOURCES	384
+#define MAX_TIMERS	256
 
 static struct source {
 	int fd;			/* -1: free */

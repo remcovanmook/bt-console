@@ -32,6 +32,7 @@ static struct peer {
 	struct plink link[N_BEARERS];
 	struct psess s[PEER_SESSIONS];
 	int n;
+	int forwards;		/* forwarded connections (forward.c), on its classic link */
 } peers[PEERS_MAX];
 
 static struct peers_env env;
@@ -96,7 +97,7 @@ static int sessions_on_bearer(const struct peer *p, enum bearer b)
 
 	for (i = 0; i < p->n; i++)
 		n += transport_bearer(p->s[i].t) == b;
-	return n;
+	return n + (b == BEARER_CLASSIC ? p->forwards : 0);
 }
 
 /* Nothing left of it (no link, no session, no timer): forget it. */
@@ -104,7 +105,7 @@ static void forget_if_empty(struct peer *p)
 {
 	int b;
 
-	if (p->n)
+	if (p->n || p->forwards)
 		return;
 	for (b = 0; b < N_BEARERS; b++)
 		if (p->link[b].up || p->link[b].timer)
@@ -126,7 +127,7 @@ static void idle_fire(void *ud)
 	l->timer = 0;
 	if (!l->up || l->dropping || sessions_on_bearer(p, BEARER_CLASSIC))
 		return;
-	logmsg("%s: no session on its classic link for %d s: dropping it", p->addr, CLASSIC_GRACE_MS / 1000);
+	logmsg("%s: no session or forward on its classic link for %d s: dropping it", p->addr, CLASSIC_GRACE_MS / 1000);
 	l->dropping = 1;
 	env.disconnect(l->index, p->addr, BEARER_CLASSIC);
 }
@@ -283,6 +284,38 @@ int peers_session_ended(pid_t pid)
 	return 0;
 }
 
+int peers_forward_open(const char *addr, char *why, size_t len)
+{
+	struct peer *p = get(addr);
+	struct plink *l;
+
+	if (!p)
+		return snprintf(why, len, "no room in the peer table"), -1;
+	l = &p->link[BEARER_CLASSIC];
+	if (l->dropping)
+		return snprintf(why, len, "its classic link is being dropped"), -1;
+	if (p->forwards >= PEER_FORWARDS)
+		return snprintf(why, len, "%d forwards open from it", p->forwards), -1;
+	if (!l->up) {
+		l->up = 1;
+		l->since = now_ms();
+	}
+	cancel_idle(l);
+	p->forwards++;
+	return 0;
+}
+
+void peers_forward_closed(const char *addr)
+{
+	struct peer *p = find(addr);
+
+	if (!p || !p->forwards)
+		return;
+	p->forwards--;
+	schedule_idle(p);
+	forget_if_empty(p);
+}
+
 int peers_drop(const char *addr)
 {
 	struct peer *p = find(addr);
@@ -325,7 +358,7 @@ static const char *link_state(const struct plink *l, long now, char *buf, size_t
 void peers_status(say_fn say, void *ud)
 {
 	long now = now_ms();
-	char a[64], b[64];
+	char a[64], b[64], fw[24];
 	int i, k;
 
 	say(ud, "sessions open=%d max=%d", peers_sessions(), opt.max_sessions);
@@ -334,9 +367,10 @@ void peers_status(say_fn say, void *ud)
 
 		if (!p->used)
 			continue;
-		say(ud, "device %s classic=%s le=%s sessions=%d", p->addr,
+		say(ud, "device %s classic=%s le=%s sessions=%d%s", p->addr,
 		    link_state(&p->link[BEARER_CLASSIC], now, a, sizeof(a)),
-		    link_state(&p->link[BEARER_LE], now, b, sizeof(b)), p->n);
+		    link_state(&p->link[BEARER_LE], now, b, sizeof(b)), p->n,
+		    p->forwards ? (snprintf(fw, sizeof(fw), " forwards=%d", p->forwards), fw) : "");
 		for (k = 0; k < p->n; k++)
 			say(ud, "session pid=%d peer=%s transport=%s age=%lds%s", (int)p->s[k].pid, p->addr,
 			    transport_name(p->s[k].t), (now - p->s[k].started) / 1000, p->s[k].ending ? " ending" : "");
@@ -350,7 +384,7 @@ const char *peers_check(void)
 
 	for (i = 0; i < PEERS_MAX; i++) {
 		const struct peer *p = &peers[i];
-		int empty = !p->n;
+		int empty = !p->n && !p->forwards;
 
 		if (!p->used)
 			continue;

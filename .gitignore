@@ -10,3 +10,5 @@ release/
 /macos/.bleconsole.plist
 /tests/kmsg-test
 /tests/kmsg-test.dSYM
+/tests/peers-test
+/tests/access-test

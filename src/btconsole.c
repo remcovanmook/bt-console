@@ -48,6 +48,7 @@
 #include "bt.h"
 #include "console.h"
 #include "enrol.h"
+#include "forward.h"
 #include "kmsg.h"
 #include "link.h"
 #include "session.h"
@@ -62,6 +63,8 @@ static void usage(FILE *f)
 		"\n"
 		"usage: btconsole [-i ADAPTER] [--dmesg] NAME|ADDRESS [channel]   connect to a console\n"
 		"       btconsole ping [-c N] [-i ADAPTER] NAME|ADDRESS [channel]   is the console there?\n"
+		"       btconsole [-i ADAPTER] -L LOCAL:REMOTE[/udp] [-L ...] NAME|ADDRESS\n"
+		"                                       forward ports to the box's localhost\n"
 		"       btconsole -l, --list                   known hosts and paired devices\n"
 		"       btconsole -V, --version\n"
 		"       btconsole serve [options] [-- command ...]   run the server (btconsole serve --help)\n"
@@ -76,6 +79,12 @@ static void usage(FILE *f)
 		"It connects from the adapter paired with that device (-i: from this one).\n"
 		"ADAPTER is hciN or the adapter's address. -k, --dmesg: start with the kernel log the\n"
 		"server has buffered (a server run with --kmsg; others show only new messages, or none).\n"
+		"-L LOCAL:REMOTE: listen on 127.0.0.1 port LOCAL and carry each connection (or each\n"
+		"UDP sender) to port REMOTE on the box's localhost, as ssh -L does; /udp for UDP;\n"
+		"PORT alone for the same port at both ends. The box's access list must give the port\n"
+		"to this device (btconsole devices allow --forward). --forward-psm PSM: the box's, if\n"
+		"it isn't 0x1001. A console session can run next to it: btconsole NAME in another\n"
+		"terminal.\n"
 		);
 }
 
@@ -521,6 +530,20 @@ static int ping_main(int argc, char **argv)
 	return pongs ? 0 : 1;
 }
 
+/* btconsole -L ... NAME */
+static int forwards(const char *who, const char *adapter, unsigned psm, const struct forward_spec *f, int n)
+{
+	char address[18], from[4][18];
+	int channel = DEFAULT_CHANNEL, k;
+
+	if (resolve(who, address, &channel) < 0)
+		return 2;
+	k = pick_sources(adapter, address, from);
+	if (k < 0)
+		return 2;
+	return forward_client(address, who, strcmp(from[0], "00:00:00:00:00:00") ? from[0] : NULL, psm, f, n);
+}
+
 static int client(const char *who, int channel_arg, const char *adapter, int dmesg)
 {
 	struct sockaddr_rc addr;
@@ -609,21 +632,43 @@ int main(int argc, char **argv)
 		static const struct option opts[] = {
 			{ "adapter", required_argument, NULL, 'i' },
 			{ "dmesg", no_argument, NULL, 'k' },
+			{ "forward", required_argument, NULL, 'L' },
+			{ "forward-psm", required_argument, NULL, 'P' },
 			{ NULL, 0, NULL, 0 }
 		};
+		struct forward_spec f[16];
 		const char *adapter = NULL;
-		int dmesg = 0, c;
+		int dmesg = 0, c, nf = 0;
+		long psm = DEFAULT_FORWARD_PSM;
 
-		while ((c = getopt_long(argc, argv, "+i:k", opts, NULL)) != -1) {
+		while ((c = getopt_long(argc, argv, "+i:kL:", opts, NULL)) != -1) {
 			if (c == 'k') {
 				dmesg = 1;
-				continue;
-			}
-			if (c != 'i') {
+			} else if (c == 'L') {
+				if (nf == 16 || forward_parse(optarg, &f[nf]) < 0) {
+					fprintf(stderr, "btconsole: -L %s: LOCAL:REMOTE, LOCAL:REMOTE/udp or PORT (16 at most)\n", optarg);
+					return 2;
+				}
+				nf++;
+			} else if (c == 'P') {
+				psm = strtol(optarg, NULL, 0);
+				if (!forward_psm_valid(psm)) {
+					fprintf(stderr, "btconsole: --forward-psm %s: odd, its upper byte even, 0x1001 or above\n", optarg);
+					return 2;
+				}
+			} else if (c == 'i') {
+				adapter = optarg;
+			} else {
 				usage(stderr);
 				return 2;
 			}
-			adapter = optarg;
+		}
+		if (nf) {
+			if (optind + 1 != argc || dmesg) {
+				usage(stderr);
+				return 2;
+			}
+			return forwards(argv[optind], adapter, psm, f, nf);
 		}
 		if (optind >= argc || optind + 2 < argc) {
 			usage(stderr);

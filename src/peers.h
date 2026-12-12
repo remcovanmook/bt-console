@@ -17,6 +17,7 @@
 
 #define PEERS_MAX		64	/* devices with a link or a session at once */
 #define PEER_SESSIONS		16	/* sessions of one device */
+#define PEER_FORWARDS		32	/* forwarded connections of one device */
 #define CLASSIC_GRACE_MS	2000	/* a classic link with no session left is dropped after this */
 
 /* Over which bearer a transport runs. */
@@ -49,6 +50,13 @@ int peers_may_start(const char *addr, enum transport t, char *why, size_t len);
 void peers_session_started(const char *addr, enum transport t, pid_t pid);
 /* A session process ended (reaped): 1 if it was one of ours. */
 int peers_session_ended(pid_t pid);
+
+/*
+ * A forwarded connection (forward.c) opened on the device's classic link: it keeps the link from
+ * being dropped as idle, as a session does. 0, or -1 with why. Closed: the idle policy runs again.
+ */
+int peers_forward_open(const char *addr, char *why, size_t len);
+void peers_forward_closed(const char *addr);
 
 /* ---- asking ---- */
 

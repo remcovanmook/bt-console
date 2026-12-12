@@ -17,7 +17,7 @@ BASU      ?= build/native/prefix
 LIBBASU   := $(BASU)/lib/libbasu.a
 # What btconsole and bleconsole share: sessions, the terminal loop, the enrolment passkey.
 COMMON    := src/access.c src/console.c src/enrol.c src/kmsg.c src/link.c src/linkreport.c src/session.c src/sha512crypt.c src/term.c src/util.c
-SRCS      := src/btconsole.c src/serve.c src/rfcomm.c src/control.c src/ev.c src/adapter.c src/peers.c src/links.c src/own.c src/gattd.c src/sdp.c src/ble.c src/bluez.c src/pairing.c src/devices.c $(COMMON)
+SRCS      := src/btconsole.c src/serve.c src/rfcomm.c src/control.c src/ev.c src/adapter.c src/peers.c src/links.c src/own.c src/gattd.c src/sdp.c src/ble.c src/bluez.c src/pairing.c src/devices.c src/forward.c $(COMMON)
 BLE_SRCS  := src/bleconsole.c src/gatt.c src/telnet.c src/devices.c src/blescan.c $(COMMON)
 override CFLAGS += -I$(BASU)/include -pthread
 override LDLIBS += $(LIBBASU) -pthread -lrt -lm
@@ -103,18 +103,23 @@ uninstall:
 	rm -f $(DESTDIR)/etc/init.d/btconsole $(DESTDIR)$(RUNIT_SVDIR)/btconsole/run $(DESTDIR)$(RUNIT_SVDIR)/btconsole/log/run
 
 # Unit tests (no Bluetooth needed).
-check: tests/kmsg-test tests/peers-test
+check: tests/kmsg-test tests/peers-test tests/access-test
 	tests/kmsg-test
 	tests/peers-test
+	tests/access-test
 
 tests/kmsg-test: tests/kmsg-test.c src/kmsg.c src/kmsg.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ tests/kmsg-test.c src/kmsg.c
+
+# the access list, sessions and forward= (tests/access-test.c)
+tests/access-test: tests/access-test.c src/access.c $(HDRS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $(LDFLAGS) -o $@ tests/access-test.c src/access.c
 
 # the peer table against a fake loop and backend (tests/peers-test.c)
 tests/peers-test: tests/peers-test.c src/peers.c $(HDRS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $(LDFLAGS) -o $@ tests/peers-test.c src/peers.c
 
 clean:
-	rm -f btconsole bleconsole btconsole.service.tmp tests/kmsg-test tests/peers-test
+	rm -f btconsole bleconsole btconsole.service.tmp tests/kmsg-test tests/peers-test tests/access-test
 
 .PHONY: all check install install-bin install-conf install-systemd install-procd install-openrc install-sysvinit install-runit install-sdp uninstall clean
