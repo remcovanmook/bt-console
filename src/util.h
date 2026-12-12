@@ -4,6 +4,7 @@
 #define BTCONSOLE_UTIL_H
 
 #include <stddef.h>
+#include <sys/types.h>
 
 #ifndef VERSION
 #define VERSION "0.1"
@@ -18,5 +19,15 @@ void logmsg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 int write_all(int fd, const void *buf, size_t len);
 long now_ms(void);
 long parse_duration_ms(const char *s);
+
+/*
+ * /etc/passwd and /etc/group, read directly rather than through NSS: the binaries are static, and
+ * glibc's NSS would load shared libraries for it. 0 if found, -1 if not.
+ * etc_user: the user with this uid; its name, primary group and home (any may be NULL).
+ * etc_group: the group with this name (or, with name NULL, this gid); its gid, and whether user
+ * is a listed member (members may be NULL).
+ */
+int etc_user(uid_t uid, char *name, size_t name_len, gid_t *gid, char *home, size_t home_len);
+int etc_group(const char *name, gid_t gid, gid_t *gid_out, const char *user, int *member);
 
 #endif

@@ -19,9 +19,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
-#include <grp.h>
 #include <poll.h>
-#include <pwd.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -244,22 +242,19 @@ static void on_client_timeout(void *ud)
 /* Is the user uid, or the process's group gid, in the control group? */
 static int in_group(uid_t uid, gid_t gid)
 {
-	struct passwd *pw;
-	struct group *gr;
-	char **m;
+	char name[64];
+	gid_t primary;
+	int member = 0;
 
 	if (group == (gid_t)-1)
 		return 0;
 	if (gid == group)
 		return 1;
-	if (!(pw = getpwuid(uid)) || !(gr = getgrgid(group)))
+	if (etc_user(uid, name, sizeof(name), &primary, NULL, 0) < 0)
 		return 0;
-	if (pw->pw_gid == group)
+	if (primary == group)
 		return 1;
-	for (m = gr->gr_mem; *m; m++)
-		if (!strcmp(*m, pw->pw_name))
-			return 1;
-	return 0;
+	return etc_group(NULL, group, NULL, name, &member) == 0 && member;
 }
 
 static void on_listen(int fd, short revents, void *ud)
@@ -309,12 +304,12 @@ int control_start(void)
 		return -1;
 	}
 	if (opt.control_group) {
-		struct group *gr = getgrnam(opt.control_group);
+		gid_t g;
 
-		if (!gr)
-			logmsg("--control-group %s: no such group; root only", opt.control_group);
+		if (etc_group(opt.control_group, 0, &g, NULL, NULL) < 0)
+			logmsg("--control-group %s: no such group in /etc/group; root only", opt.control_group);
 		else
-			group = gr->gr_gid;
+			group = g;
 	}
 	snprintf(dir, sizeof(dir), "%s", path);
 	if ((slash = strrchr(dir, '/')) && slash != dir) {

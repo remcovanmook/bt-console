@@ -1,0 +1,38 @@
+#!/bin/sh
+# A static libbasu (sd-bus without systemd), which btconsole and bleconsole link in.
+#
+#   tools/basu.sh PREFIX [CROSS_FILE]    into PREFIX/lib/libbasu.a and PREFIX/include/basu
+#
+# The source is BASU_SRC (default build/basu-src), cloned from BASU_URL at BASU_TAG if missing.
+# Needs git, meson, ninja and gperf. The log goes to PREFIX/../basu.log.
+set -eu
+
+BASU_URL=${BASU_URL:-https://git.sr.ht/~emersion/basu}
+BASU_TAG=${BASU_TAG:-v0.2.1}
+
+prefix=${1:?usage: tools/basu.sh PREFIX [CROSS_FILE]}
+cross=${2:-}
+TOP=$(cd "$(dirname "$0")/.." && pwd)
+BASU_SRC=${BASU_SRC:-$TOP/build/basu-src}
+mkdir -p "$prefix"
+prefix=$(cd "$prefix" && pwd)
+work=$(dirname "$prefix")
+log=$work/basu.log
+
+[ -f "$prefix/lib/libbasu.a" ] && exit 0
+for t in git meson ninja gperf; do
+	command -v "$t" >/dev/null || { echo "basu: $t is needed to build it (apt install git meson ninja-build gperf)" >&2; exit 1; }
+done
+if [ ! -d "$BASU_SRC" ]; then
+	git -c advice.detachedHead=false clone -q --depth 1 --branch "$BASU_TAG" "$BASU_URL" "$BASU_SRC"
+fi
+rm -rf "$work/basu"
+if meson setup "$work/basu" "$BASU_SRC" ${cross:+--cross-file "$cross"} \
+	--prefix "$prefix" --libdir lib -Ddefault_library=static -Dbuildtype=minsize \
+	-Dlibcap=disabled -Daudit=disabled > "$log" 2>&1 &&
+   ninja -C "$work/basu" install >> "$log" 2>&1; then
+	exit 0
+fi
+echo "basu: the build failed; see $log" >&2
+tail -5 "$log" >&2
+exit 1

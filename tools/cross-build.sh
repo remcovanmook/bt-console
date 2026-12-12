@@ -10,14 +10,12 @@
 # dist/bleconsole-windows-ARCH.exe: the names win-x86_64 and win-aarch64.
 #
 #   ZIG     the zig command (default: zig); "pip install ziglang" provides "python3 -m ziglang"
-# basu (sd-bus without systemd) is linked in statically, built here from BASU_SRC (fetched at
-# BASU_TAG if missing). That needs meson, ninja and gperf.
+# basu (sd-bus without systemd) is linked in statically, built for each target by tools/basu.sh
+# (BASU_SRC, BASU_TAG as there). That needs git, meson, ninja and gperf.
 set -eu
 
 ZIG=${ZIG:-zig}
 VERSION=${VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo 0.1)}
-BASU_URL=${BASU_URL:-https://git.sr.ht/~emersion/basu}
-BASU_TAG=${BASU_TAG:-v0.2.1}
 
 # name     zig target              meson cpu_family/endian   extra flags
 TARGETS='
@@ -34,7 +32,6 @@ ppc64le  powerpc64le-linux-musl   ppc64/little
 
 cd "$(dirname "$0")/.."
 TOP=$(pwd)
-BASU_SRC=${BASU_SRC:-$TOP/build/basu-src}
 mkdir -p dist build
 
 # "a b c" -> ['a', 'b', 'c'] for a meson cross file
@@ -93,11 +90,7 @@ make_cc() {
 # Static libbasu for one target, into build/NAME/prefix.
 build_basu() {
 	name=$1 family=${2%/*} endian=${2#*/}
-	prefix=$TOP/build/$name/prefix
-	[ -f "$prefix/lib/libbasu.a" ] && return 0
-	if [ ! -d "$BASU_SRC" ]; then
-		git -c advice.detachedHead=false clone -q --depth 1 --branch "$BASU_TAG" "$BASU_URL" "$BASU_SRC"
-	fi
+	[ -f "build/$name/prefix/lib/libbasu.a" ] && return 0
 	# shellcheck disable=SC2086
 	cat > "build/$name/cross.ini" <<-EOF
 	[binaries]
@@ -109,12 +102,7 @@ build_basu() {
 	cpu = '$family'
 	endian = '$endian'
 	EOF
-	rm -rf "build/$name/basu"
-	meson setup "build/$name/basu" "$BASU_SRC" --cross-file "build/$name/cross.ini" \
-		--prefix "$prefix" --libdir lib -Ddefault_library=static -Dbuildtype=minsize \
-		-Dlibcap=disabled -Daudit=disabled > "build/$name/basu.log" 2>&1 &&
-	ninja -C "build/$name/basu" install >> "build/$name/basu.log" 2>&1 ||
-		{ echo "$name: basu build failed; see build/$name/basu.log" >&2; tail -5 "build/$name/basu.log" >&2; return 1; }
+	tools/basu.sh "build/$name/prefix" "build/$name/cross.ini" || { echo "$name: basu build failed" >&2; return 1; }
 }
 
 want=" ${*:-all} "
@@ -135,8 +123,7 @@ echo "$TARGETS" | while read -r name target meson flags; do
 	make_cc "$name" "$target" $flags
 	if build_basu "$name" "$meson" &&
 	   make -s clean &&
-	   PKG_CONFIG_LIBDIR=$TOP/build/$name/prefix/lib/pkgconfig \
-	   make -s DBUS=basu VERSION="$VERSION" CC="$TOP/build/$name/cc" \
+	   make -s BASU="$TOP/build/$name/prefix" VERSION="$VERSION" CC="$TOP/build/$name/cc" \
 		CFLAGS="-Os ${WERROR:+-Werror}" LDFLAGS="-static -s" >/dev/null; then
 		mv btconsole "$out"
 		mv bleconsole "dist/bleconsole-linux-$name"

@@ -26,7 +26,6 @@
 #include <fcntl.h>
 #include <getopt.h>
 #include <limits.h>
-#include <pwd.h>
 #include <sys/stat.h>
 #include <poll.h>
 #include <signal.h>
@@ -84,12 +83,10 @@ static void usage(FILE *f)
 static void btconsole_dir(char *buf, size_t len)
 {
 	const char *home = getenv("HOME");
-	struct passwd *pw;
+	char dir[256];
 
-	if (!home || !*home) {
-		pw = getpwuid(getuid());
-		home = pw ? pw->pw_dir : "/";
-	}
+	if (!home || !*home)
+		home = etc_user(getuid(), NULL, 0, NULL, dir, sizeof(dir)) == 0 ? dir : "/";
 	snprintf(buf, len, "%s/.btconsole", home);
 }
 

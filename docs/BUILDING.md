@@ -12,14 +12,14 @@
 ## Building on the box
 
 ```bash
-apt install build-essential pkg-config libsystemd-dev bluez
+apt install build-essential git meson ninja-build gperf
 make
 sudo make install
 ```
 
-**Why `libsystemd-dev`:** the server's bluetoothd backend, `btconsole devices` and connecting by name talk to `bluetoothd` over D-Bus, through sd-bus. The header and library come from libsystemd (`libsystemd-dev`, `systemd-devel`). On systems without systemd (OpenWrt, Alpine, Void), `make DBUS=basu` uses [basu](https://git.sr.ht/~emersion/basu), sd-bus without systemd, instead. Either way, a box with no bluetoothd or no system bus at all runs the same binary: it finds that out at startup.
+**Why meson, ninja and gperf:** the server's bluetoothd backend, `btconsole devices` and connecting by name talk to `bluetoothd` over D-Bus, through sd-bus. That comes from [basu](https://git.sr.ht/~emersion/basu), systemd's sd-bus on its own: the first `make` fetches it and builds it with meson (`tools/basu.sh`, into `build/native/`), and links it in statically. A box with no bluetoothd or no system bus runs the same binary: it finds that out at startup.
 
-A build like this links `libsystemd.so.0`, so it runs on boxes with the same distribution and architecture. The static builds below run anywhere.
+**Static:** `make` links everything statically, so the console keeps working on a box whose shared libraries or `ld.so` are broken, as long as the kernel runs and the filesystem can be read. Users and groups are read from `/etc/passwd` and `/etc/group` directly, not through NSS. With glibc the linker still warns about `getaddrinfo` and `getpwuid_r` in basu: those are on paths btconsole never takes (TCP buses, user names in basu's errors). The release binaries are built against musl, with zig (`tools/cross-build.sh`), which has no NSS at all.
 
 `make` builds `btconsole` and `bleconsole`. `make check` runs the unit tests.
 

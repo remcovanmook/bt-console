@@ -17,7 +17,6 @@
 #include <getopt.h>
 #include <limits.h>
 #include <poll.h>
-#include <pwd.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,12 +44,10 @@ struct host {
 static void hosts_path(char *buf, size_t len, int dir_only)
 {
 	const char *home = getenv("HOME");
-	struct passwd *pw;
+	char dir[256];
 
-	if (!home || !*home) {
-		pw = getpwuid(getuid());
-		home = pw ? pw->pw_dir : "/";
-	}
+	if (!home || !*home)
+		home = etc_user(getuid(), NULL, 0, NULL, dir, sizeof(dir)) == 0 ? dir : "/";
 	snprintf(buf, len, "%s/.bleconsole%s", home, dir_only ? "" : "/hosts");
 }
 

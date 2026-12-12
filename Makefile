@@ -1,37 +1,39 @@
-# btconsole: build on the target (needs a C compiler, and sd-bus from libsystemd or basu).
+# btconsole: build on the target (needs a C compiler; and git, meson, ninja and gperf for basu).
 PREFIX    ?= /usr/local
 SYSCONFDIR ?= /etc
 UNITDIR   ?= $(SYSCONFDIR)/systemd/system
 VERSION   ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo 0.1)
 CFLAGS    ?= -O2 -g
+# Static: the console is what you reach for when the box is broken, so it needs nothing from
+# userspace at runtime, not even ld.so. (LDFLAGS= on the command line builds it dynamic.)
+LDFLAGS   ?= -static
 # "override": these stay when CFLAGS is given on the command line (make CFLAGS=-Os).
 override CFLAGS += -Wall -Wextra -Wno-unused-parameter -DVERSION='"$(VERSION)"'
 # bluetoothd's D-Bus (the daemon's bluetoothd backend, btconsole devices, connecting by name,
-# bleconsole scan) goes through sd-bus. Where there is no bluetoothd or no system bus, the binaries
-# find that out when they run. sd-bus comes from libsystemd (libsystemd-dev / systemd-devel), or
-# with DBUS=basu from basu, sd-bus without systemd (OpenWrt, Alpine, static builds; via pkg-config).
-DBUS      ?= libsystemd
+# bleconsole scan) goes through sd-bus, from basu (sd-bus without systemd), built by tools/basu.sh
+# into BASU and linked in statically. Where there is no bluetoothd or no system bus, the binaries
+# find that out when they run.
+BASU      ?= build/native/prefix
+LIBBASU   := $(BASU)/lib/libbasu.a
 # What btconsole and bleconsole share: sessions, the terminal loop, the enrolment passkey.
 COMMON    := src/access.c src/console.c src/enrol.c src/kmsg.c src/link.c src/linkreport.c src/session.c src/sha512crypt.c src/term.c src/util.c
 SRCS      := src/btconsole.c src/serve.c src/rfcomm.c src/control.c src/ev.c src/adapter.c src/peers.c src/links.c src/own.c src/gattd.c src/sdp.c src/ble.c src/bluez.c src/pairing.c src/devices.c $(COMMON)
 BLE_SRCS  := src/bleconsole.c src/gatt.c src/telnet.c src/devices.c src/blescan.c $(COMMON)
-ifeq ($(DBUS),basu)
-override CFLAGS += -DHAVE_BASU $(shell pkg-config --cflags basu 2>/dev/null)
-override LDLIBS += $(shell pkg-config --libs --static basu 2>/dev/null || echo -lbasu)
-else
-override CFLAGS += $(shell pkg-config --cflags libsystemd 2>/dev/null)
-override LDLIBS += $(shell pkg-config --libs libsystemd 2>/dev/null || echo -lsystemd)
-endif
+override CFLAGS += -I$(BASU)/include -pthread
+override LDLIBS += $(LIBBASU) -pthread -lrt -lm
 
 all: btconsole bleconsole
 
 HDRS      := $(wildcard src/*.h)
 
-btconsole: $(SRCS) $(HDRS)
+$(LIBBASU):
+	tools/basu.sh $(BASU)
+
+btconsole: $(SRCS) $(HDRS) $(LIBBASU)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $(SRCS) $(LDLIBS)
 
 # bleconsole: the same over Bluetooth Low Energy (docs/BLE.md)
-bleconsole: $(BLE_SRCS) $(HDRS) src/ble-profiles.inc
+bleconsole: $(BLE_SRCS) $(HDRS) src/ble-profiles.inc $(LIBBASU)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $(BLE_SRCS) $(LDLIBS)
 
 # The init system's service files: systemd, procd (OpenWrt), openrc (Alpine, Gentoo, ...),
