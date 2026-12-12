@@ -24,6 +24,7 @@
 #include <unistd.h>
 
 #include "daemon.h"
+#include "forward.h"
 #include "ev.h"
 #include "kmsg.h"
 #include "links.h"
@@ -60,6 +61,8 @@ static const struct option long_opts[] = {
 	{ "no-grab", no_argument, NULL, 'g' },
 	{ "led", required_argument, NULL, 'l' },
 	{ "pairing-window", required_argument, NULL, 'w' },
+	{ "forward-psm", required_argument, NULL, 'L' },
+	{ "forward-channel", required_argument, NULL, 'J' },
 	{ "help", no_argument, NULL, 'h' },
 	{ NULL, 0, NULL, 0 }
 };
@@ -124,6 +127,13 @@ static void serve_usage(FILE *f)
 		"      --pairing-window SECONDS\n"
 		"                        how long it stays open (default 120)\n"
 		"\n"
+		"Forwarding (btconsole -L; the access list's forward= says which device may reach\n"
+		"which port on localhost; none without it):\n"
+		"      --forward-psm PSM the classic L2CAP PSM (default 0x%04x); 0: none\n"
+		"      --forward-channel N\n"
+		"                        the RFCOMM channel, for clients that have only RFCOMM\n"
+		"                        (Windows; default %d); 0: none\n"
+		"\n"
 		"The daemon:\n"
 		"      --config FILE     the configuration file (default %s)\n"
 		"      --control PATH    the control socket (default /run/btconsole/control, or\n"
@@ -135,7 +145,7 @@ static void serve_usage(FILE *f)
 		"                        (default: agetty --noissue {pty} 115200 xterm-256color;\n"
 		"                        without agetty: /usr/libexec/login.sh (OpenWrt), busybox\n"
 		"                        getty, or /bin/login)\n",
-		DEFAULT_CONFIG, DEFAULT_MAX_SESSIONS, DEFAULT_CHANNEL, DEFAULT_PSM, DEFAULT_CONFIG);
+		DEFAULT_CONFIG, DEFAULT_MAX_SESSIONS, DEFAULT_CHANNEL, DEFAULT_PSM, DEFAULT_FORWARD_PSM, DEFAULT_FORWARD_CHANNEL, DEFAULT_CONFIG);
 }
 
 /* The command line serve was started with, for each reload. */
@@ -173,6 +183,8 @@ static void defaults(struct options *o)
 	o->grab = 1;
 	o->hold_ms = 3000;
 	o->pairing_window = 120;
+	o->forward_psm = DEFAULT_FORWARD_PSM;
+	o->forward_channel = DEFAULT_FORWARD_CHANNEL;
 }
 
 /* A line's words, as an argv (for "command" in the file). */
@@ -316,6 +328,17 @@ static int parse_options(struct options *o, char *err, size_t errlen, int *help)
 			o->psm = strtol(a, NULL, 0);
 			if (o->psm && (o->psm < 0x80 || o->psm > 0xff))
 				return snprintf(err, errlen, "--psm %s: 0x80 to 0xff, or 0 for no L2CAP channel", a), -1;
+			break;
+		case 'L':
+			o->forward_psm = strtol(a, NULL, 0);
+			if (o->forward_psm && !forward_psm_valid(o->forward_psm))
+				return snprintf(err, errlen, "--forward-psm %s: odd, its upper byte even, 0x1001 or above "
+						"(0x1001, 0x1003, ...), or 0 for none", a), -1;
+			break;
+		case 'J':
+			o->forward_channel = strtol(a, NULL, 10);
+			if (o->forward_channel < 0 || o->forward_channel > 30)
+				return snprintf(err, errlen, "--forward-channel %s: 1 to 30, or 0 for none", a), -1;
 			break;
 		case 'N':
 			if (!*a || strlen(a) > 248)
@@ -510,6 +533,10 @@ int daemon_reload(say_fn say, void *ud)
 	}
 	if (opt.ble != old.ble || opt.psm != old.psm || !same_str(opt.name, old.name)) {
 		ble_reload(&old, say, ud);
+		changes++;
+	}
+	if (opt.forward_psm != old.forward_psm || opt.forward_channel != old.forward_channel) {
+		forward_reload(&old, say, ud);
 		changes++;
 	}
 	if (!same_str(opt.button, old.button) || opt.grab != old.grab || opt.hold_ms != old.hold_ms ||
@@ -708,6 +735,7 @@ int serve_main(int argc, char **argv)
 	if (rfcomm_start() < 0)
 		return 1;
 	ble_start();
+	forward_start();
 	pairing_start();
 	control_start();
 	logmsg("btconsole " VERSION ": the console%s%s, at most %d sessions, sessions run %s",
@@ -723,6 +751,7 @@ int serve_main(int argc, char **argv)
 	peers_kill_all(SIGTERM);
 	pairing_end();
 	ble_stop("stopping");
+	forward_stop();
 	rfcomm_stop();
 	if (backend == BACKEND_OWN)
 		own_stop();

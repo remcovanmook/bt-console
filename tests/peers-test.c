@@ -237,6 +237,48 @@ int main(int argc, char **argv)
 	check(strstr(log_, "disconnect 2 ") != NULL, "dropped on the adapter the event named");
 	end();
 
+	begin("forwards keep a classic link, as sessions do; the last one closing starts the grace period");
+	EV(peers_link_up(1, A, BEARER_CLASSIC, -1));
+	check(peers_forward_open(A, why, sizeof(why)) == 0, "a forward opens");
+	EV((void)0);
+	EV(peers_session_started(A, T_RFCOMM, 100));
+	EV(peers_session_ended(100));
+	pass(10 * CLASSIC_GRACE_MS);
+	check(!strstr(log_, "disconnect"), "not dropped while a forward is open");
+	check(peers_forward_open(A, why, sizeof(why)) == 0, "a second forward");
+	EV(peers_forward_closed(A));
+	pass(10 * CLASSIC_GRACE_MS);
+	check(!strstr(log_, "disconnect"), "not dropped while one is left");
+	EV(peers_forward_closed(A));
+	pass(CLASSIC_GRACE_MS);
+	check(strstr(log_, "disconnect 1 AA:BB:CC:DD:EE:01 classic;") != NULL, "dropped after the last one");
+	check(peers_forward_open(A, why, sizeof(why)) < 0, "no new forward on a link being dropped");
+	EV(peers_link_down(A, BEARER_CLASSIC));
+	check(pending_timers() == 0, "no timer left");
+	end();
+
+	begin("a forward with no link event yet; the device is forgotten once it closes and the link is gone");
+	check(peers_forward_open(B, why, sizeof(why)) == 0, "a forward opens");
+	EV((void)0);
+	EV(peers_link_down(B, BEARER_CLASSIC));
+	EV(peers_forward_closed(B));
+	check(pending_timers() == 0 && peers_sessions_of(B) == 0, "forgotten");
+	end();
+
+	begin("at most PEER_FORWARDS forwards from one device");
+	{
+		int k, ok = 1;
+
+		for (k = 0; k < PEER_FORWARDS; k++)
+			ok &= peers_forward_open(A, why, sizeof(why)) == 0;
+		check(ok, "PEER_FORWARDS open");
+		check(peers_forward_open(A, why, sizeof(why)) < 0, "one more is refused");
+		for (k = 0; k < PEER_FORWARDS; k++)
+			peers_forward_closed(A);
+		EV((void)0);
+	}
+	end();
+
 	begin("the link goes down under a session");
 	EV(peers_link_up(1, A, BEARER_CLASSIC, -1));
 	EV(peers_session_started(A, T_RFCOMM, 100));

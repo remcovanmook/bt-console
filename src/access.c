@@ -10,7 +10,7 @@
  *   ab:cd:ef:01:23:45   remco,ops
  *   11:22:33:44:55:66   remco        sc
  *   22:33:44:55:66:77   *            command=/usr/bin/picocom -b 115200 /dev/ttyUSB0
- *   33:44:55:66:77:88   -
+ *   33:44:55:66:77:88   -            forward=22/tcp,51820/udp
  *   *                   *,!root
  *
  * users:
@@ -24,10 +24,14 @@
  *   mitm         only over a link whose pairing was authenticated (not Just Works)
  *   nopasswd     no password: the device is logged in as its one user (login -f); needs a
  *                single user name
+ *   forward=22/tcp,51820/udp
+ *                the ports on localhost it may reach through a forward (btconsole -L), whatever
+ *                its users field says; sc and mitm apply to forwards too
  *   command=...  this device's session runs this instead (the rest of the line; {pty} for the
- *                pty's name); its users field must be *
+ *                pty's name); its users field must be *; it goes last
  *
  * No file: every paired device gets in, as before. A file, but no line for the device: refused.
+ * Forwards are only what a forward= grants: no file, no line or no forward= means none.
  * A file with a line that doesn't parse, or one that can't be read: everyone refused, until it is
  * fixed; a mistake must not let anyone in.
  */
@@ -66,6 +70,40 @@ static int is_address(const char *s)
 		if (i % 3 == 2 ? s[i] != ':' : !isxdigit((unsigned char)s[i]))
 			return 0;
 	return 1;
+}
+
+int access_valid_forward(const char *list)
+{
+	char buf[128], *save = NULL, *item, *end;
+	long port;
+
+	if (!*list || strlen(list) >= sizeof(buf) || list[0] == ',' || list[strlen(list) - 1] == ',' || strstr(list, ",,"))
+		return -1;
+	strcpy(buf, list);
+	for (item = strtok_r(buf, ",", &save); item; item = strtok_r(NULL, ",", &save)) {
+		errno = 0;
+		port = strtol(item, &end, 10);
+		if (!isdigit((unsigned char)item[0]) || errno || port < 1 || port > 65535 ||
+		    (strcmp(end, "/tcp") && strcmp(end, "/udp")))
+			return -1;
+	}
+	return 0;
+}
+
+/* Whether the forward= list LIST has PORT for the protocol. */
+static int forward_has(const char *list, int udp, int port)
+{
+	char want[16];
+	const char *p = list;
+	size_t n;
+
+	n = snprintf(want, sizeof(want), "%d/%s", port, udp ? "udp" : "tcp");
+	while ((p = strstr(p, want))) {
+		if ((p == list || p[-1] == ',') && (p[n] == ',' || !p[n]))
+			return 1;
+		p += n;
+	}
+	return 0;
 }
 
 /* The users field: "-", or a comma list of *, NAME and !NAME. Fills deny, prompt, forced. */
@@ -162,7 +200,13 @@ static int parse_line(char *line, char *dev, size_t devlen, struct access_rule *
 			r->mitm = 1;
 		else if (!strcmp(tok[2], "nopasswd"))
 			r->nopasswd = 1;
-		else {
+		else if (!strncmp(tok[2], "forward=", 8) && !r->forward[0] && !access_valid_forward(tok[2] + 8))
+			snprintf(r->forward, sizeof(r->forward), "%s", tok[2] + 8);
+		else if (!strncmp(tok[2], "forward=", 8)) {
+			snprintf(r->why, sizeof(r->why), "\"%.60s\": forward= takes PORT/tcp and PORT/udp, comma separated, once",
+				 tok[2]);
+			return -1;
+		} else {
 			snprintf(r->why, sizeof(r->why), "unknown option \"%.40s\"", tok[2]);
 			return -1;
 		}
@@ -178,7 +222,9 @@ static int parse_line(char *line, char *dev, size_t devlen, struct access_rule *
 	return 1;
 }
 
-int access_lookup(const char *file, const char *peer, struct access_rule *r)
+/* PEER's line in FILE: 1, in R; 0: none (R->line -1); -1: no file (R->line 0, errno ENOENT) or a
+ * file that can't be read or doesn't parse (R->why). */
+static int find_rule(const char *file, const char *peer, struct access_rule *r)
 {
 	struct access_rule cur, found;
 	char line[1024], dev[24];
@@ -189,10 +235,11 @@ int access_lookup(const char *file, const char *peer, struct access_rule *r)
 	snprintf(r->users, sizeof(r->users), "*");
 	f = fopen(file, "re");
 	if (!f) {
-		if (errno == ENOENT)
-			return 1;		/* no list: as before */
-		snprintf(r->why, sizeof(r->why), "%s: %s", file, strerror(errno));
-		return 0;
+		int e = errno;
+
+		snprintf(r->why, sizeof(r->why), "%s: %s", file, strerror(e));
+		errno = e;
+		return -1;
 	}
 	/* The whole file, even after a match: a broken line anywhere refuses everyone. */
 	while (fgets(line, sizeof(line), f)) {
@@ -200,7 +247,8 @@ int access_lookup(const char *file, const char *peer, struct access_rule *r)
 		if (!strchr(line, '\n') && !feof(f)) {
 			snprintf(r->why, sizeof(r->why), "%s line %d: too long", file, n);
 			fclose(f);
-			return 0;
+			errno = EINVAL;
+			return -1;
 		}
 		memset(&cur, 0, sizeof(cur));
 		rc = parse_line(line, dev, sizeof(dev), &cur);
@@ -209,7 +257,8 @@ int access_lookup(const char *file, const char *peer, struct access_rule *r)
 			snprintf(r->why, sizeof(r->why), "%.150s line %d: %.100s (everyone refused until it's fixed)",
 				 file, n, cur.why);
 			fclose(f);
-			return 0;
+			errno = EINVAL;
+			return -1;
 		}
 		if (rc == 0 || have)
 			continue;
@@ -226,8 +275,39 @@ int access_lookup(const char *file, const char *peer, struct access_rule *r)
 		return 0;
 	}
 	*r = found;
+	return 1;
+}
+
+int access_lookup(const char *file, const char *peer, struct access_rule *r)
+{
+	int rc = find_rule(file, peer, r);
+
+	if (rc < 0 && errno == ENOENT) {
+		memset(r, 0, sizeof(*r));
+		snprintf(r->users, sizeof(r->users), "*");
+		return 1;		/* no list: as before */
+	}
+	if (rc <= 0)
+		return 0;
 	if (r->deny) {
 		snprintf(r->why, sizeof(r->why), "refused by %s line %d", file, r->line);
+		return 0;
+	}
+	return 1;
+}
+
+int access_forward(const char *file, const char *peer, int udp, int port, struct access_rule *r)
+{
+	int rc = find_rule(file, peer, r);
+
+	if (rc < 0 && errno == ENOENT) {
+		snprintf(r->why, sizeof(r->why), "no access list (%s): nothing is forwarded", file);
+		return 0;
+	}
+	if (rc <= 0)
+		return 0;
+	if (!forward_has(r->forward, udp, port)) {
+		snprintf(r->why, sizeof(r->why), "%s line %d doesn't forward %d/%s", file, r->line, port, udp ? "udp" : "tcp");
 		return 0;
 	}
 	return 1;
@@ -283,6 +363,8 @@ const char *access_describe(const char *file, const char *peer, char *buf, size_
 	else
 		snprintf(buf, len, "%s%s%s%s", r.users, r.sc ? " sc" : "", r.mitm ? " mitm" : "",
 			 r.nopasswd ? " nopasswd" : "");
+	if (r.line > 0 && find_rule(file, peer, &r) == 1 && r.forward[0])
+		snprintf(buf + strlen(buf), len - strlen(buf), " forward=%s", r.forward);
 	return buf;
 }
 

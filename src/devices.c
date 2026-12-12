@@ -6,7 +6,7 @@
  *   btconsole devices                      list paired devices: who has console access, who's trusted
  *   btconsole devices untrust WHO|--all    take away trust (other profiles without asking)
  *   btconsole devices remove WHO           delete the bond: no more console access
- *   btconsole devices allow WHO [--users LIST] [--sc] [--mitm] [--nopasswd] [--command CMD]
+ *   btconsole devices allow WHO [--users LIST] [--sc] [--mitm] [--nopasswd] [--forward PORTS] [--command CMD]
  *   btconsole devices deny WHO             the access list (access.c): who gets which console
  *   btconsole devices unlist WHO
  * WHO is a number from the list, a name or a unique part of one, or an address.
@@ -386,7 +386,8 @@ static void devices_usage(FILE *f)
 		"       btconsole devices untrust WHO... | --all       take away trust\n"
 		"       btconsole devices remove [--yes] WHO...        delete the bond: no more console access\n"
 		"       btconsole devices enrol WHO...                 enrol without the passkey\n"
-		"       btconsole devices allow WHO [--users LIST] [--sc] [--mitm] [--nopasswd] [--command CMD]\n"
+		"       btconsole devices allow WHO [--users LIST] [--sc] [--mitm] [--nopasswd]\n"
+		"                                   [--forward PORTS] [--command CMD]\n"
 		"       btconsole devices deny WHO                     no console for it\n"
 		"       btconsole devices unlist WHO                   take its line out of the access list\n"
 		"\n"
@@ -406,6 +407,8 @@ static void devices_usage(FILE *f)
 		"  --sc           only over a link paired with Secure Connections\n"
 		"  --mitm         only over a link with authenticated pairing (not Just Works)\n"
 		"  --nopasswd     logged in as its one user (--users NAME) without a password\n"
+		"  --forward PORTS  the ports on this machine's localhost it may reach with btconsole -L,\n"
+		"                 e.g. 22/tcp,51820/udp (--users - for forwards and no login)\n"
 		"  --command CMD  its sessions run CMD (one argument; {pty} for the pty) instead of a login\n");
 }
 
@@ -413,7 +416,7 @@ static void devices_usage(FILE *f)
 static int access_main(const char *cmd, int argc, char **argv, const char *adapter)
 {
 	struct bt_device devs[MAX_DEVICES];
-	const char *users = "*", *command = NULL;
+	const char *users = "*", *command = NULL, *forward = NULL;
 	char options[600] = "", *who[MAX_DEVICES];
 	sd_bus *bus = NULL;
 	int i, n = -1, r, rc = 0, nwho = 0, sc = 0, mitm = 0, nopasswd = 0, allow = !strcmp(cmd, "allow");
@@ -423,6 +426,8 @@ static int access_main(const char *cmd, int argc, char **argv, const char *adapt
 			users = argv[++i];
 		else if (allow && !strcmp(argv[i], "--command") && i + 1 < argc)
 			command = argv[++i];
+		else if (allow && !strcmp(argv[i], "--forward") && i + 1 < argc)
+			forward = argv[++i];
 		else if (allow && !strcmp(argv[i], "--sc"))
 			sc = 1;
 		else if (allow && !strcmp(argv[i], "--mitm"))
@@ -439,8 +444,13 @@ static int access_main(const char *cmd, int argc, char **argv, const char *adapt
 		devices_usage(stderr);
 		return 2;
 	}
-	/* in the file's order: flags, then command=, which takes the rest of the line */
-	snprintf(options, sizeof(options), "%s%s%s", sc ? " sc" : "", mitm ? " mitm" : "", nopasswd ? " nopasswd" : "");
+	if (forward && access_valid_forward(forward) < 0) {
+		fprintf(stderr, "btconsole: --forward \"%s\": PORT/tcp and PORT/udp, comma separated (22/tcp,51820/udp)\n", forward);
+		return 2;
+	}
+	/* in the file's order: flags, forward=, then command=, which takes the rest of the line */
+	snprintf(options, sizeof(options), "%s%s%s%s%s", sc ? " sc" : "", mitm ? " mitm" : "", nopasswd ? " nopasswd" : "",
+		 forward ? " forward=" : "", forward ? forward : "");
 	memmove(options, options + (options[0] == ' '), strlen(options));
 	if (command)
 		snprintf(options + strlen(options), sizeof(options) - strlen(options), "%scommand=", options[0] ? " " : "");
@@ -496,7 +506,10 @@ static int access_main(const char *cmd, int argc, char **argv, const char *adapt
 			rc = 1;
 			continue;
 		}
-		if (!allow)
+		if (forward)
+			printf("%s: may reach %s on localhost%s%s\n", name, forward, sc || mitm ? ", only with " : "",
+			       sc || mitm ? (sc && mitm ? "sc mitm" : sc ? "sc" : "mitm") : "");
+		if (!allow || !strcmp(users, "-"))
 			printf("%s: no console\n", name);
 		else if (command)
 			printf("%s: runs %s%s%s\n", name, command, sc || mitm ? ", only with " : "", options[0] && (sc || mitm) ? (sc && mitm ? "sc mitm" : sc ? "sc" : "mitm") : "");

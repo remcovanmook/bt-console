@@ -22,11 +22,21 @@ struct access_rule {
 	char users[256];	/* the users field as written ("*", "remco,ops", "*,!root", "-") */
 	char forced[64];	/* one plain name: that user, no name prompt */
 	char command[512];	/* command=: the session command for this device; "" if none */
+	char forward[128];	/* forward=: the ports it may reach on localhost, "22/tcp,51820/udp"; "" if none */
 	char why[320];		/* denied: why, for the log */
 };
 
 /* The rule for PEER (an address) in FILE. 1: let in (R says how), 0: refused (R->why says why). */
 int access_lookup(const char *file, const char *peer, struct access_rule *r);
+
+/*
+ * May PEER reach PORT (UDP: 1, TCP: 0) on localhost (forward.c)? 1: yes, R holds its line (for sc
+ * and mitm); 0: no, R->why says why. Unlike a session, no file or no forward= means no.
+ */
+int access_forward(const char *file, const char *peer, int udp, int port, struct access_rule *r);
+
+/* A forward= list ("22/tcp,51820/udp"): 0 if it is one, -1 if not. */
+int access_valid_forward(const char *list);
 
 /* Whether USER may log in under rule R. */
 int access_user_ok(const struct access_rule *r, const char *user);

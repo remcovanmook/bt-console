@@ -32,6 +32,7 @@
 
 #include "bt.h"
 #include "daemon.h"
+#include "forward.h"
 #include "enrol.h"
 #include "ev.h"
 #include "peers.h"
@@ -129,6 +130,7 @@ static void request(struct client *c, char *line)
 		pairing_status(say, c);
 		rfcomm_status(say, c);
 		ble_status(say, c);
+		forward_status(say, c);
 		peers_status(say, c);
 	} else if (!c->root && c->status) {
 		say(c, "error %s: only root may ask that", line);

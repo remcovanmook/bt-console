@@ -128,6 +128,18 @@ laptop$ bleconsole --encrypt nanopi          # the first time, to pair; then: bl
 
 A phone connects with any BLE terminal app that knows the Nordic UART Service, one session at a time. `bleconsole` itself, on Linux and macOS, uses an L2CAP channel the server offers next to it: quicker to connect, and several sessions at once. [docs/BLE.md](docs/BLE.md) has the adapters, the differences between the three clients, how the server works, and troubleshooting.
 
+## Port forwarding
+
+`btconsole -L` reaches ports on the box's localhost over the same Bluetooth link, ssh style: ssh, a web UI, or WireGuard for a full IP path, when the box's network is down. The box allows it per device and per port, and nothing by default:
+
+```bash
+sudo btconsole devices allow "Kim's MacBook" --forward 22/tcp      # on the box
+laptop$ btconsole -L 2222:22 nanopi                               # Linux, macOS, Windows; ^C stops it
+laptop$ ssh -p 2222 kim@localhost                                 # in another terminal
+```
+
+About 1.2 Mbit/s over Classic Bluetooth from Linux, 0.5 from a Mac. [docs/FORWARDING.md](docs/FORWARDING.md) has the rules, WireGuard, and how it works.
+
 ## Settings
 
 Options for the server go in `/etc/btconsole/btconsole.conf`, on every init system: one a line, by its long name without the dashes (`idle-timeout 15m`, `kmsg warn`, `command picocom -b 115200 /dev/ttyUSB0`). The installed file lists the common ones, commented out. Options on `btconsole serve`'s command line win over the file. `btconsole serve --help` lists them all. The ones you're most likely to want:
@@ -141,6 +153,7 @@ Options for the server go in `/etc/btconsole/btconsole.conf`, on every init syst
 | `--channel N` | 22 | RFCOMM channel. |
 | `--max-sessions N` | 8 | Sessions open at once, on every transport together. |
 | `--no-ble`, `--psm`, `--name` | on, `0xc3`, the adapter's | The console over BLE: off, the L2CAP channel's PSM, the advertised name. |
+| `--forward-psm PSM`, `--forward-channel N` | `0x1001`, `23` | The classic L2CAP PSM (Linux clients) and the RFCOMM channel (macOS and Windows clients) for [port forwarding](#port-forwarding); `0` turns either off. Which device may reach which port is the access list's. |
 
 **Changing them while it runs:** `sudo btconsole reload` (or `systemctl reload btconsole`, or `SIGHUP`) reads the file again and says what changed. New sessions get the new settings; open ones keep theirs. `--adapter`, `--storage` and the control socket need a restart, and the answer says so. A line the server doesn't know rejects the whole reload, and nothing changes.
 
@@ -285,7 +298,7 @@ It's a plain file, one line per device, and the first line that matches counts:
 AB:CD:EF:01:23:45   kim,ops
 11:22:33:44:55:66   remco        sc
 22:33:44:55:66:77   *            command=/usr/bin/picocom -b 115200 /dev/ttyUSB0
-33:44:55:66:77:88   -
+33:44:55:66:77:88   -            forward=22/tcp,51820/udp
 *                   *,!root
 ```
 
@@ -299,12 +312,14 @@ AB:CD:EF:01:23:45   kim,ops
   - `sc`: only over a link paired with Secure Connections;
   - `mitm`: only over a link whose pairing was authenticated (a passkey or a comparison, not Just Works);
   - `nopasswd`: no password: the device is logged in as its one user straight away (`login -f`, as a getty's autologin). Only with a single user name. The device is then the only key, so keep it to devices you'd trust with that account unlocked, and consider `sc` with it;
-  - `command=`: this device's sessions run that command instead, the rest of the line, split at spaces. Its users field is `*`: the command decides who gets in.
+  - `forward=22/tcp,51820/udp`: the ports on the box's localhost this device may reach with `btconsole -L` ([Port forwarding](#port-forwarding)), whatever its users field says; `sc` and `mitm` apply to them too. Without it, none;
+  - `command=`: this device's sessions run that command instead, the rest of the line, split at spaces. Its users field is `*`: the command decides who gets in. It goes last.
 - **No file:** every paired device gets in.
 - **A file, but no line for the device** (and no `*` line): refused. Pairing mode on its own then gives a new device nothing; an administrator has to allow it.
 - **A line that doesn't parse, or a file that can't be read:** everyone is refused, and the log says which line, until it's fixed. A typo mustn't let anyone in.
 - **Changes count from the next connection;** nothing needs restarting. `btconsole devices remove` takes a device's line out with its pairing; `btconsole devices unlist` takes out only the line.
 - **The same list** counts on every transport: RFCOMM, the L2CAP channel and the BLE service.
+- **Forwards are only what `forward=` gives:** no file, no line for the device, or a line without it means none.
 - **User names need a login.** Lines with names need sessions that run the system's login (no command after `--` on `btconsole serve`), and `login` installed; otherwise the device is refused, and the log says why. On OpenWrt that means busybox's `login`, not the root shell `login.sh` gives.
 - **Order of the gates:** the access list first, then the [enrolment passkey](#enrolment-passkey), then the password.
 
@@ -328,6 +343,7 @@ The own backend runs on one adapter: `hci0`, unless `adapter` says otherwise. It
 ## More
 
 - **[docs/BLE.md](docs/BLE.md):** the console over BLE, and bleconsole: the adapters it knows, its clients and the server.
+- **[docs/FORWARDING.md](docs/FORWARDING.md):** port forwarding, `btconsole -L`.
 - **[docs/DESIGN.md](docs/DESIGN.md):** how it works, why not BlueZ's `rfcomm`, and the hardware it runs on.
 - **[docs/BUILDING.md](docs/BUILDING.md):** building from source, and making a release.
 
