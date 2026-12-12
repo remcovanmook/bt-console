@@ -10,8 +10,10 @@
  *   reload             "reloaded" and a line per change, or "error ...": the configuration again
  *   drop ADDRESS       "dropped ADDRESS sessions=N": that device's sessions and links end
  *   pair [SECONDS]     "open", "refused ADDRESS" for a device paired already, then "paired
- *                      ADDRESS" or "closed WHY"; the connection stays open until then
+ *                      ADDRESS" or "closed WHY"; the connection stays open until then.
+ *                      Discoverable over BLE only (over classic too without BLE)
  *   pair stop          "closed"
+ *   pair-classic [SECONDS]  as pair, discoverable over classic too
  *   remove ADDRESS     "removed ADDRESS" or "unknown ADDRESS"
  *
  * Root may ask everything; the group --control-group names may ask for version and status.
@@ -157,7 +159,7 @@ static void request(struct client *c, char *line)
 			pairing_stop();
 			say(c, "closed");
 		}
-	} else if (!strcmp(line, "pair")) {
+	} else if (!strcmp(line, "pair") || !strcmp(line, "pair-classic")) {
 		unsigned secs = arg ? strtoul(arg, NULL, 10) : opt.pairing_window;
 		char why[128];
 
@@ -165,7 +167,7 @@ static void request(struct client *c, char *line)
 			say(c, "error pair: 10 to 3600 seconds");
 		else if (pairing_left())
 			say(c, "error pair: pairing mode is open already");
-		else if (pairing_open(secs, why, sizeof(why)) < 0)
+		else if (pairing_open(secs, !strcmp(line, "pair-classic"), why, sizeof(why)) < 0)
 			say(c, "error pair: %s", why);
 		else {
 			say(c, "open");

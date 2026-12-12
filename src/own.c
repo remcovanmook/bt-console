@@ -784,7 +784,7 @@ static void pair_timeout(void *ud)
 	pairing_close("timeout", NULL);
 }
 
-int own_pair_open(unsigned secs, char *why, size_t len)
+int own_pair_open(unsigned secs, int ble, char *why, size_t len)
 {
 	uint8_t on = 1, d[3] = { 1, secs & 0xff, secs >> 8 };
 
@@ -795,9 +795,11 @@ int own_pair_open(unsigned secs, char *why, size_t len)
 	pair_until = now_ms() + secs * 1000L;
 	pair_timer = ev_after(secs * 1000L, pair_timeout, NULL);
 	mgmt_cmd(0x0009, &on, 1, "bondable");
-	mgmt_cmd(0x0006, d, 3, "discoverable");	/* the kernel ends it itself after secs */
+	if (!ble)	/* BLE only: classic stays connectable, the advertisement alone says discoverable */
+		mgmt_cmd(0x0006, d, 3, "discoverable");	/* the kernel ends it itself after secs */
 	advertise(1);
-	logmsg("pairing mode open for %u s: pair from the other device now", secs);
+	logmsg("pairing mode open for %u s%s: pair from the other device now", secs,
+	       ble ? ", discoverable over BLE only" : "");
 	return 0;
 }
 

@@ -96,6 +96,7 @@ static struct {
 
 /* The pairing window. */
 static long pair_until;
+static int pair_ble;	/* pairing mode discoverable over BLE only: the advertisement says so, the adapter doesn't */
 static unsigned pair_timer;
 static int agent;		/* registered */
 
@@ -707,6 +708,18 @@ static int get_adv_includes(sd_bus *b, const char *path, const char *iface, cons
 	return ud ? sd_bus_message_append(reply, "as", 0) : sd_bus_message_append(reply, "as", 1, "local-name");
 }
 
+/*
+ * Discoverable while pairing mode is open over BLE only: the adapter's own Discoverable would
+ * make classic discoverable too, and a computer that finds the box over classic pairs over
+ * classic (Windows does, and then has no key for BLE). bluetoothd reads it when the
+ * advertisement is registered.
+ */
+static int get_adv_discoverable(sd_bus *b, const char *path, const char *iface, const char *prop,
+				sd_bus_message *reply, void *ud, sd_bus_error *err)
+{
+	return sd_bus_message_append(reply, "b", pair_ble);
+}
+
 static int get_adv_name(sd_bus *b, const char *path, const char *iface, const char *prop, sd_bus_message *reply,
 			void *ud, sd_bus_error *err)
 {
@@ -718,6 +731,7 @@ static const sd_bus_vtable adv_vtable[] = {
 	SD_BUS_PROPERTY("Type", "s", get_adv_type, 0, SD_BUS_VTABLE_PROPERTY_CONST),
 	SD_BUS_PROPERTY("ServiceUUIDs", "as", get_adv_uuids, 0, SD_BUS_VTABLE_PROPERTY_CONST),
 	SD_BUS_PROPERTY("Includes", "as", get_adv_includes, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+	SD_BUS_PROPERTY("Discoverable", "b", get_adv_discoverable, 0, 0),
 	SD_BUS_METHOD("Release", "", "", method_ok, 0),
 	SD_BUS_VTABLE_END
 };
@@ -729,6 +743,7 @@ static const sd_bus_vtable adv_named_vtable[] = {
 	SD_BUS_PROPERTY("ServiceUUIDs", "as", get_adv_uuids, 0, SD_BUS_VTABLE_PROPERTY_CONST),
 	SD_BUS_PROPERTY("Includes", "as", get_adv_includes, 0, SD_BUS_VTABLE_PROPERTY_CONST),
 	SD_BUS_PROPERTY("LocalName", "s", get_adv_name, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+	SD_BUS_PROPERTY("Discoverable", "b", get_adv_discoverable, 0, 0),
 	SD_BUS_METHOD("Release", "", "", method_ok, 0),
 	SD_BUS_VTABLE_END
 };
@@ -776,6 +791,16 @@ static const sd_bus_vtable agent_vtable[] = {
 
 /* ---- pairing mode ---- */
 
+/* The advertisement again, for pair_ble to take: bluetoothd reads its properties when it is registered. */
+static void readvertise_pairing(void)
+{
+	if (!offered)
+		return;
+	advertise_all(0);
+	if (!busy())
+		advertise_all(1);
+}
+
 static void pair_close(const char *why, const char *who)
 {
 	int i;
@@ -793,6 +818,10 @@ static void pair_close(const char *why, const char *who)
 	if (agent)
 		call("/org/bluez", "org.bluez.AgentManager1", "UnregisterAgent", "o", AGENT_PATH);
 	agent = 0;
+	if (pair_ble) {
+		pair_ble = 0;
+		readvertise_pairing();
+	}
 	if (who) {
 		logmsg("pairing mode closed: paired with %s", who);
 		control_pair_event(1, "paired %s", who);
@@ -808,7 +837,7 @@ static void pair_timeout(void *ud)
 	pair_close("timeout", NULL);
 }
 
-int bluez_pair_open(unsigned secs, char *why, size_t len)
+int bluez_pair_open(unsigned secs, int ble, char *why, size_t len)
 {
 	int i, n = 0;
 
@@ -816,6 +845,10 @@ int bluez_pair_open(unsigned secs, char *why, size_t len)
 		return snprintf(why, len, "pairing mode is open already"), -1;
 	if (!n_ad)
 		return snprintf(why, len, "no adapter"), -1;
+	if (ble && !offered) {
+		logmsg("pairing mode: discoverable over classic too: the console isn't offered over BLE");
+		ble = 0;
+	}
 	get_owner();
 	if (call("/org/bluez", "org.bluez.AgentManager1", "RegisterAgent", "os", AGENT_PATH, "NoInputNoOutput") < 0)
 		return snprintf(why, len, "bluetoothd refused the agent"), -1;
@@ -825,13 +858,22 @@ int bluez_pair_open(unsigned secs, char *why, size_t len)
 	for (i = 0; i < n_ad; i++) {
 		set_prop(ad[i].path, "PairableTimeout", "u", secs);
 		set_prop(ad[i].path, "DiscoverableTimeout", "u", secs);
-		if (set_prop(ad[i].path, "Pairable", "b", 1) < 0 || set_prop(ad[i].path, "Discoverable", "b", 1) < 0) {
+		if (set_prop(ad[i].path, "Pairable", "b", 1) < 0 ||
+		    (!ble && set_prop(ad[i].path, "Discoverable", "b", 1) < 0)) {
 			set_prop(ad[i].path, "Discoverable", "b", 0);
 			set_prop(ad[i].path, "Pairable", "b", 0);
 			continue;
 		}
-		logmsg("hci%d: pairing mode open for %u s: pair from the other device now", ad[i].index, secs);
+		logmsg("hci%d: pairing mode open for %u s%s: pair from the other device now", ad[i].index, secs,
+		       ble ? ", discoverable over BLE only" : "");
 		n++;
+	}
+	if (n && ble) {
+		pair_ble = 1;
+		readvertise_pairing();
+		if (busy())
+			logmsg("pairing mode: a session on the service has the advertisement withdrawn: "
+			       "nothing finds the box over BLE until it ends");
 	}
 	if (!n) {
 		pair_close("the adapters refused", NULL);
