@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
- * The own backend's GATT server, on LE only (docs/DESIGN.md, "No ATT over classic"), and the
- * console's service on it: a session for each connection that subscribes, its stream bridged
+ * The own backend's GATT server, on LE and over classic (PSM 31), and the console's service on
+ * it, on LE only: a session for each connection that subscribes, its stream bridged
  * here, a notification per read.
  */
 #define _GNU_SOURCE
@@ -28,10 +28,14 @@
 #define MAX_CONNS		8
 #define ATT_MTU_MAX		517	/* bluetoothd's: BT_ATT_MAX_LE_MTU */
 #define MAX_KEYS		32
+#define SOL_L2CAP		6
+#define L2CAP_OPTIONS		1
+
+struct l2cap_opts { uint16_t omtu, imtu, flush_to; uint8_t mode, fcs, max_tx; uint16_t txwin_size; };
 
 static unsigned psm;		/* the L2CAP channel's, in the service; 0: none */
 static int nus_at;		/* where the service starts in the table; 0: off */
-static int att_lfd = -1;
+static int att_lfd = -1, att_br_lfd = -1;	/* LE; classic (PSM 31) */
 
 /*
  * ---- GATT ----
@@ -336,7 +340,9 @@ static void start_session(struct conn *c)
 
 	if (c->sess >= 0)
 		return;
-	if (peers_may_start(c->peer, T_SERVICE, why, sizeof(why)) < 0) {
+	if (c->bredr)
+		snprintf(why, sizeof(why), "the service is on LE only");
+	if (c->bredr || peers_may_start(c->peer, T_SERVICE, why, sizeof(why)) < 0) {
 		uint8_t n[64] = { 0x1b, h_tx & 0xff, h_tx >> 8 };
 		int len = snprintf((char *)n + 3, sizeof(n) - 3, "\r\nbtconsole: refused: %s\r\n", why);
 
@@ -592,12 +598,13 @@ static void on_att(int fd, short revents, void *ud)
 		att_pdu(c, buf, n);
 }
 
-/* A device opened the ATT channel. */
+/* A device opened ATT, on LE or over classic (ud non-NULL): with the MTU over classic from L2CAP. */
 static void on_att_accept(int lfd, short revents, void *ud)
 {
 	struct sockaddr_l2 peer;
-	socklen_t len = sizeof(peer);
-	int s = accept4(lfd, (struct sockaddr *)&peer, &len, SOCK_CLOEXEC), i;
+	struct l2cap_opts o;
+	socklen_t len = sizeof(peer), ol = sizeof(o);
+	int s = accept4(lfd, (struct sockaddr *)&peer, &len, SOCK_CLOEXEC), i, bredr = ud != NULL;
 
 	if (s < 0)
 		return;
@@ -607,11 +614,43 @@ static void on_att_accept(int lfd, short revents, void *ud)
 		close(s);
 		return;
 	}
-	conns[i] = (struct conn){ .fd = s, .sess = -1, .mtu = 23 };
+	conns[i] = (struct conn){ .fd = s, .sess = -1, .mtu = 23, .bredr = bredr };
+	if (bredr && getsockopt(s, SOL_L2CAP, L2CAP_OPTIONS, &o, &ol) == 0)
+		conns[i].mtu = o.omtu < 23 ? 23 : o.omtu > ATT_MTU_MAX ? ATT_MTU_MAX : o.omtu;
 	ba2str(&peer.l2_bdaddr, conns[i].peer);
-	logmsg("%s: ATT channel open", conns[i].peer);
+	logmsg("%s: ATT channel open%s", conns[i].peer, bredr ? " (classic)" : "");
 	ev_add(s, POLLIN, on_att, &conns[i]);
 	att_connected(&conns[i]);
+}
+
+/*
+ * ATT over classic, on PSM 31, as bluetoothd's btd_gatt_database_new() listens: security medium,
+ * MTU 517, with no exchange (the L2CAP MTU is the ATT MTU). Not for the console, which is on LE
+ * only, but a Mac that paired under bluetoothd asks for it before RFCOMM, and drops the whole link
+ * when it is refused (tested on the i1340P). The classic link it keeps up is dropped once the
+ * console's session ends (peers.c).
+ */
+static void att_br_listen(void)
+{
+	struct sockaddr_l2 a = { .l2_family = AF_BLUETOOTH, .l2_bdaddr = own_addr, .l2_psm = htole16(31),
+				 .l2_bdaddr_type = BDADDR_BREDR };
+	struct bt_security sec = { .level = BT_SECURITY_MEDIUM };
+	struct l2cap_opts o;
+	socklen_t ol = sizeof(o);
+	int fd = socket(AF_BLUETOOTH, SOCK_SEQPACKET | SOCK_CLOEXEC, BTPROTO_L2CAP);
+
+	if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0 ||
+	    setsockopt(fd, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec)) < 0 ||
+	    getsockopt(fd, SOL_L2CAP, L2CAP_OPTIONS, &o, &ol) < 0 ||
+	    (o.imtu = o.omtu = ATT_MTU_MAX, setsockopt(fd, SOL_L2CAP, L2CAP_OPTIONS, &o, sizeof(o))) < 0 ||
+	    listen(fd, 4) < 0) {
+		logmsg("ATT over classic (PSM 31): %s", strerror(errno));
+		if (fd >= 0)
+			close(fd);
+		return;
+	}
+	att_br_lfd = fd;
+	ev_add(fd, POLLIN, on_att_accept, (void *)1);
 }
 
 /* The ATT channel on LE, as bluetoothd's btd_gatt_database_new() listens. */
@@ -632,6 +671,7 @@ int gatt_start(void)
 		return -1;
 	}
 	ev_add(att_lfd, POLLIN, on_att_accept, NULL);
+	att_br_listen();
 	return 0;
 }
 
@@ -647,6 +687,11 @@ void gatt_stop(void)
 		ev_del(att_lfd);
 		close(att_lfd);
 		att_lfd = -1;
+	}
+	if (att_br_lfd >= 0) {
+		ev_del(att_br_lfd);
+		close(att_br_lfd);
+		att_br_lfd = -1;
 	}
 }
 

@@ -222,8 +222,8 @@ The table is the new part: every policy below is a rule over it, and a bug in it
 
 **The policies,** each a small rule over the table:
 
-- **Drop a classic link nobody uses.** When a device has a classic link and no session on it for 2 s (a grace period, for `~.` followed by a quick reconnect), the daemon disconnects it. This ends cause 2 on both backends.
-- **No ATT over classic** (own backend). Nothing of ours needs GATT on PSM 31: not listening there, and leaving it out of the SDP records, means macOS has nothing to hold a classic link open with.
+- **Drop a classic link nobody uses.** When a device has a classic link and no session on it for 2 s (a grace period, for `~.` followed by a quick reconnect), the daemon disconnects it. This ends cause 2 on both backends (tested with the Mac: `btconsole`, then `bleconsole` on the L2CAP channel).
+- **ATT over classic stays** (own backend), though nothing of ours uses GATT there: a Mac that paired under bluetoothd asks for PSM 31 before RFCOMM, and drops the whole link when it is refused (tested on the i1340P, 2026-12-12). The classic link it keeps up with it is what the next policy drops.
 - **Never connect out.** The own backend adds no device to the kernel's auto-connect list, so cause 1 can't happen there. Under bluetoothd, see below.
 - **The service's one-session rule** (BLE.md) becomes a check in the table rather than a negotiation between processes.
 

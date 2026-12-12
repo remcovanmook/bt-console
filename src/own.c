@@ -960,7 +960,7 @@ int own_start(void)
 	sdp_start();
 	hold_listen();
 	ev_add(mgmt, POLLIN, on_mgmt, NULL);
-	logmsg("own backend: hci%u %s as \"%s\": GATT on LE, SDP on PSM 1", hci_index, adapter_str, own_name);
+	logmsg("own backend: hci%u %s as \"%s\": GATT on LE and PSM 31, SDP on PSM 1", hci_index, adapter_str, own_name);
 	return 0;
 }
 
