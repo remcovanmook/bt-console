@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
- * Scanning and names for bleconsole, from bluetoothd over D-Bus: an LE scan needs privileges a
+ * Scanning and names for the LE client, from bluetoothd over D-Bus: an LE scan needs privileges a
  * user doesn't have, and bluetoothd runs one for anyone. The connection itself doesn't go
  * through bluetoothd (gatt.c).
  */
@@ -97,7 +97,7 @@ static int objects(sd_bus *bus, const char *want, struct found *devs, int max, c
 			       &e, &m, "");
 	if (r < 0) {
 		if (!quiet)
-			fprintf(stderr, "bleconsole: bluetoothd doesn't answer: %s\n", e.message ? e.message : strerror(-r));
+			fprintf(stderr, "btconsole: bluetoothd doesn't answer: %s\n", e.message ? e.message : strerror(-r));
 		sd_bus_error_free(&e);
 		return -1;
 	}
@@ -167,7 +167,7 @@ static int discovery(sd_bus *bus, char adapters[][64], int n, int start)
 				       start ? "StartDiscovery" : "StopDiscovery", &e, NULL, "") >= 0)
 			ok++;
 		else if (start)
-			fprintf(stderr, "bleconsole: %s: no scan: %s\n", strrchr(adapters[i], '/') + 1,
+			fprintf(stderr, "btconsole: %s: no scan: %s\n", strrchr(adapters[i], '/') + 1,
 				e.message ? e.message : "?");
 		sd_bus_error_free(&e);
 	}
@@ -179,7 +179,7 @@ static int open_bus(sd_bus **bus)
 	int r = sd_bus_open_system(bus);
 
 	if (r < 0)
-		fprintf(stderr, "bleconsole: system bus: %s\n", strerror(-r));
+		fprintf(stderr, "btconsole: system bus: %s\n", strerror(-r));
 	return r;
 }
 
@@ -199,7 +199,7 @@ int ble_scan(const char *adapter, int seconds, int all, struct ble_dev *devs, in
 		return -1;
 	n = objects(bus, adapter, f, 256, adapters, &n_adapters);
 	if (n >= 0 && !n_adapters)
-		fprintf(stderr, "bleconsole: no Bluetooth adapter%s%s\n", adapter ? " " : "", adapter ? adapter : "");
+		fprintf(stderr, "btconsole: no Bluetooth adapter%s%s\n", adapter ? " " : "", adapter ? adapter : "");
 	if (n < 0 || !n_adapters || !discovery(bus, adapters, n_adapters, 1)) {
 		sd_bus_unref(bus);
 		return -1;
@@ -244,7 +244,7 @@ static int match(const struct found *f, int n, const char *who)
 			hits++;
 		}
 	if (hits > 1) {
-		fprintf(stderr, "bleconsole: \"%s\" matches several devices:", who);
+		fprintf(stderr, "btconsole: \"%s\" matches several devices:", who);
 		for (i = 0; i < n; i++)
 			if (f[i].le && contains(f[i].d.name, who))
 				fprintf(stderr, " \"%s\"", f[i].d.name);

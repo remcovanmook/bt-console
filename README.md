@@ -33,8 +33,7 @@ sudo btconsole pairing --now
 **4. Connect:**
 
 ```bash
-btconsole nanopi           # Classic Bluetooth: Linux, macOS, Windows
-bleconsole nanopi          # Bluetooth Low Energy: the same console
+btconsole nanopi           # over Classic Bluetooth or Low Energy, whichever answers first
 ```
 
 `~.` at the start of a line quits. Settings go in `/etc/btconsole/btconsole.conf`. The rest of this page is the detail.
@@ -87,10 +86,19 @@ A box without a shell at hand can open pairing mode by [a button](#pairing-by-bu
 ```bash
 btconsole nanopi           # by the box's Bluetooth name, or a unique part of it
 btconsole --list           # the names btconsole knows
-btconsole ping nanopi      # is the console there? -c 5 repeats
+btconsole scan             # paired devices, and what an LE scan finds
+btconsole ping nanopi      # is the console there? -c 5 repeats, --all tries each transport
 ```
 
-Type `~.` at the start of a line to quit. A name is looked up among the computer's paired devices and saved in `~/.btconsole/hosts` (`%USERPROFILE%\.btconsole\hosts` on Windows), so it keeps working if the box is renamed. That file takes lines of `name address [channel]` too.
+Type `~.` at the start of a line to quit. A name is looked up in `~/.btconsole/hosts` (`%USERPROFILE%\.btconsole\hosts` on Windows), among the computer's paired devices, and in an LE scan; one found that way is saved in the hosts file, so it keeps working if the box is renamed.
+
+**Which transport:** the client tries RFCOMM (Classic Bluetooth) and the box's L2CAP channel (Bluetooth LE) at once, the one that won last time first and the other after a head start, and keeps whichever opens first; the other is closed before anything is sent. The box's GATT service is used only when neither opens. Windows tries RFCOMM, then the service. `--no-rfcomm` and `--no-ble` take one of them out, `-v` says which started when and why one lost. The hosts file remembers the winner and how long it took, a line per box:
+
+```
+nanopi   classic=AA:BB:CC:DD:EE:FF channel=22 le=AA:BB:CC:DD:EE:FF/public last=l2cap l2cap_ms=310 rfcomm_ms=1150
+```
+
+`name address [channel]` lines work too, and `~/.bleconsole/hosts` (`name address [public|random] [profile]`) is read where it exists.
 
 **`btconsole ping`** asks the console for a one-line answer without starting a login, and times it:
 
@@ -102,31 +110,31 @@ connected to nanopi (AA:BB:CC:DD:EE:FF) channel 22 in 125 ms
 
 If the console doesn't answer, an SDP query says whether the box itself is there ("the box answers, but channel 22 doesn't"). Exit status 0 means a pong came back.
 
-**`btconsole --dmesg nanopi`** (or `-k`; `bleconsole` too, on Linux, macOS and Windows) starts with the kernel log the box has buffered, then carries on with the login prompt and new messages, when the box runs `btconsole serve --kmsg` (see [Settings](#settings)). It is meant for a box whose userspace is in trouble: login fails, the disk is full, the OOM killer is busy. Once you're logged in, `dmesg -w` does the same. A box without `--kmsg` ignores it.
+**`btconsole --dmesg nanopi`** (or `-k`) starts with the kernel log the box has buffered, then carries on with the login prompt and new messages, when the box runs `btconsole serve --kmsg` (see [Settings](#settings)). It is meant for a box whose userspace is in trouble: login fails, the disk is full, the OOM killer is busy. Once you're logged in, `dmesg -w` does the same. A box without `--kmsg` ignores it.
 
 **Nothing appears before the connection closes:** the box refused you, usually because this computer isn't paired with it. The box's log says why: `journalctl -u btconsole`, or `logread` on OpenWrt.
 
 ## Bluetooth Low Energy
 
-The box offers the same console over BLE, for clients without RFCOMM such as iPhones. `bleconsole` is its client, installed with `btconsole` on every platform, and a terminal on BLE serial adapters (Airconsole LE, HM-10, anything with a Nordic UART Service).
+The box offers the same console over BLE, for clients without RFCOMM such as iPhones, and `btconsole` uses it where RFCOMM doesn't answer. `btconsole` is also a terminal on BLE serial adapters (Airconsole LE, HM-10, anything with a Nordic UART Service).
 
 **A BLE serial adapter** on a switch's or router's console port:
 
 ```bash
-bleconsole scan                    # adapters in range (Windows: add the device in Settings instead)
-bleconsole airconsole-4f           # by name, or a unique part of it; ~. quits
-bleconsole -b 115200 airconsole-4f # Airconsole: set the serial line's speed
-bleconsole --profiles              # the adapters it knows
+btconsole scan                     # adapters in range (Windows: add the device in Settings instead)
+btconsole airconsole-4f            # by name, or a unique part of it; ~. quits
+btconsole -b 115200 airconsole-4f  # Airconsole: set the serial line's speed
+btconsole --profiles               # the adapters it knows
 ```
 
 **The box's console over BLE** is on by default, next to RFCOMM (with BlueZ, 5.62 or later; `no-ble` in the [settings](#settings) turns it off):
 
 ```bash
 sudo btconsole pairing --now                 # the same pairing, devices and passkey
-laptop$ bleconsole --encrypt nanopi          # the first time, to pair; then: bleconsole nanopi
+laptop$ btconsole --encrypt nanopi           # Linux, the first time over LE only, to pair
 ```
 
-A phone connects with any BLE terminal app that knows the Nordic UART Service, one session at a time. `bleconsole` itself, on Linux and macOS, uses an L2CAP channel the server offers next to it: quicker to connect, and several sessions at once. [docs/BLE.md](docs/BLE.md) has the adapters, the differences between the three clients, how the server works, and troubleshooting.
+A phone connects with any BLE terminal app that knows the Nordic UART Service, one session at a time. `btconsole` itself, on Linux and macOS, uses an L2CAP channel the server offers next to it: quicker to connect, and several sessions at once. [docs/BLE.md](docs/BLE.md) has the adapters, the differences between the three clients, how the server works, and troubleshooting.
 
 ## Port forwarding
 
@@ -207,8 +215,8 @@ Compare it with a serial console: a serial port gives a login prompt to anyone w
 
 Bluetooth comes in two kinds, and a box usually speaks both:
 
-- **Classic** (BR/EDR): what `btconsole` uses, over RFCOMM. Every laptop has it; phones don't let apps use it.
-- **Low Energy** (BLE): what `bleconsole` uses. Phones and BLE serial adapters only speak this.
+- **Classic** (BR/EDR): RFCOMM. Every laptop has it; phones don't let apps use it.
+- **Low Energy** (BLE): the L2CAP channel and the GATT service. Phones and BLE serial adapters only speak this.
 
 Each pairs and encrypts in its own way, and how strong the result is depends on how the two devices paired:
 
@@ -342,7 +350,7 @@ The own backend runs on one adapter: `hci0`, unless `adapter` says otherwise. It
 
 ## More
 
-- **[docs/BLE.md](docs/BLE.md):** the console over BLE, and bleconsole: the adapters it knows, its clients and the server.
+- **[docs/BLE.md](docs/BLE.md):** the console over BLE: the adapters the client knows, the client on each platform, and the server.
 - **[docs/FORWARDING.md](docs/FORWARDING.md):** port forwarding, `btconsole -L`.
 - **[docs/DESIGN.md](docs/DESIGN.md):** how it works, why not BlueZ's `rfcomm`, and the hardware it runs on.
 - **[docs/BUILDING.md](docs/BUILDING.md):** building from source, and making a release.

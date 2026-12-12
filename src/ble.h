@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * bleconsole: a serial console over Bluetooth Low Energy. BLE has no serial port profile of its
- * own; every vendor has a GATT service with one characteristic to write to and one that notifies.
- * This is the table of the ones bleconsole knows, and the pieces of bleconsole.
+ * The client over Bluetooth Low Energy. BLE has no serial port profile of its own; every vendor
+ * has a GATT service with one characteristic to write to and one that notifies. This is the table
+ * of the ones btconsole knows, and the client's LE pieces.
  */
 #ifndef BTCONSOLE_BLE_H
 #define BTCONSOLE_BLE_H
@@ -29,8 +29,6 @@
  */
 #define BLE_PSM_UUID		"abdd3056-28fa-441d-a470-55a75a52553a"
 #define BLE_DEFAULT_PSM		0xc3	/* LE's dynamic PSMs are 0x80 to 0xff */
-/* A channel to PSM of DST, encrypted (which pairs if needed). fd, or -errno. BLECONSOLE_COC_SOCKET: tests/. */
-int ble_channel_connect(const bdaddr_t *src, const char *dst, int random, unsigned psm);
 
 /* ---- UUIDs: 16 bytes, in the order they're written ---- */
 
@@ -59,6 +57,7 @@ struct gatt_want {
 	int raw;				/* plain bytes, even where the profile says Telnet */
 	long baud;				/* for a Telnet adapter: set the serial line to this */
 	int no_channel;				/* use the GATT service even where an L2CAP channel is offered */
+	int probe;				/* find the service (and channel), subscribe to nothing */
 };
 
 struct gatt {
@@ -79,11 +78,15 @@ struct gatt {
 };
 
 /*
- * An ATT channel to DST ("AA:BB:CC:DD:EE:FF") from adapter SRC (NULL: any). fd, or -errno.
- * With BLECONSOLE_ATT_SOCKET set it connects to that Unix socket instead (tests/).
+ * Start connecting to DST ("AA:BB:CC:DD:EE:FF") from adapter SRC (NULL: any): with PSM 0 its ATT
+ * channel, else the L2CAP channel PSM, encrypted (which pairs if needed). A socket whose connect
+ * is under way: poll it for POLLOUT, then ble_connect_finish. -errno if it couldn't start.
+ * BTCONSOLE_ATT_SOCKET and BTCONSOLE_COC_SOCKET name Unix sockets to connect to instead (tests).
  */
-#define GATT_CONNECT_TIMEOUT 20	/* seconds, as the macOS client */
-int gatt_connect(const bdaddr_t *src, const char *dst, int random);
+#define GATT_CONNECT_TIMEOUT 20	/* seconds, as the macOS client; the kernel would wait 30 to 45 */
+int ble_connect_start(const bdaddr_t *src, const char *dst, int random, unsigned psm);
+/* 0 once that connect succeeded (the socket blocks again), or -errno. */
+int ble_connect_finish(int fd);
 /* Find the serial service and turn its notifications on. 0, or -1 with g->err set. */
 int gatt_setup(struct gatt *g, const struct gatt_want *want);
 /* Ask for an encrypted link, which pairs if the two aren't yet. 0 or -1. */

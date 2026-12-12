@@ -1,8 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// What btconsole (IOBluetooth, src/btconsole/) and bleconsole (CoreBluetooth, src/bleconsole/) share: the
-// server's CSI sequences and the terminal size, how the link is protected, the terminal's raw mode, and the
-// keyboard with "~." to quit. Each client defines progName and dbg() for it. Built into both (see Makefile).
+// The terminal side of btconsole, whichever transport carries it: the server's CSI sequences and the terminal
+// size, how the link is protected, the terminal's raw mode, and the keyboard with "~." to quit.
 import Foundation
+
+func err(_ s: String) { FileHandle.standardError.write(s.data(using: .utf8)!) }
+func fail(_ msg: String, _ code: Int32 = 2) -> Never { restoreTerminal(); err(msg + "\n"); exit(code) }
+
+// -v, or BTCONSOLE_DEBUG in the environment: what it does, on stderr
+var verbose = ProcessInfo.processInfo.environment["BTCONSOLE_DEBUG"] != nil
+    || ProcessInfo.processInfo.environment["BLECONSOLE_DEBUG"] != nil
+func dbg(_ m: @autoclosure () -> String) { if verbose { err("[btconsole] \(m())\r\n") } }
 
 // ---- CSI sequences in the server's output (as src/term.c) ----
 
@@ -174,7 +181,7 @@ final class LinkWatch {
     func news(_ report: String?) {
         let (v, what, why) = linkVerdict(report.map { linkMerge(withReport(local), parseLink($0)) } ?? local)
         if v == .good {
-            if report != nil { FileHandle.standardError.write("[\(progName)] link \(what)\r\n".data(using: .utf8)!) }
+            if report != nil { FileHandle.standardError.write("[btconsole] link \(what)\r\n".data(using: .utf8)!) }
         } else if v.rawValue != shown {
             linkWarn(v, why)
         }

@@ -12,12 +12,11 @@
 #                                  files below pinned by their sha256. The stable link
 #                                  .../releases/latest/download/btconsole-install.ps1 always
 #                                  serves the newest release's copy.
-#   btconsole-linux-ARCH.sh        Linux self-installers: the static binaries (btconsole and
-#                                  bleconsole), the service files and the configuration file
-#   btconsole-macos.sh             the macOS clients, as a self-installer (with --macos)
-#   btconsole-windows-ARCH.exe     the Windows clients (x64, arm64),
-#   bleconsole-windows-ARCH.exe    and
-#   btconsole-windows-install.ps1  what installs them for the user
+#   btconsole-linux-ARCH.sh        Linux self-installers: the static binary, the service files and
+#                                  the configuration file
+#   btconsole-macos.sh             the macOS client, as a self-installer (with --macos)
+#   btconsole-windows-ARCH.exe     the Windows client (x64, arm64), and
+#   btconsole-windows-install.ps1  what installs it for the user
 #   btconsole_*.deb, *.rpm, *.apk  packages
 #   btconsole-VERSION-src.tar.gz, basu-TAG-src.tar.gz, SHA256SUMS
 #
@@ -96,7 +95,7 @@ zig_lib=$(${ZIG:-zig} env | sed -n -e 's/.*"lib_dir": *"\([^"]*\)".*/\1/p' -e 's
 [ -f "$zig_lib/libc/musl/COPYRIGHT" ] || die "musl's COPYRIGHT not found under zig's lib_dir ($zig_lib)"
 cp "$zig_lib/libc/musl/COPYRIGHT" "$c/doc/licenses/musl-COPYRIGHT"
 cat > "$c/doc/licenses/README" <<-EOF
-	btconsole and bleconsole are GPL-2.0-or-later (../LICENSE). The binaries are statically linked with:
+	btconsole is GPL-2.0-or-later (../LICENSE). The binaries are statically linked with:
 	  basu $BASU_TAG (sd-bus without systemd), LGPL-2.1: basu-LICENSE.LGPL2.1
 	  musl libc, MIT: musl-COPYRIGHT
 	The source of both btconsole and basu is published with each release.
@@ -134,8 +133,7 @@ for bin in dist/btconsole-linux-*; do
 	s=$stage/$arch
 	cp -R "$c" "$s"
 	cp "$bin" "$s/btconsole"
-	cp "dist/bleconsole-linux-$arch" "$s/bleconsole"
-	chmod 755 "$s/btconsole" "$s/bleconsole"
+	chmod 755 "$s/btconsole"
 	tar -C "$s" --owner=0 --group=0 --numeric-owner --sort=name -cf - . | gzip -9n > "$stage/$arch.tar.gz"
 	self_installer "$arch" "$stage/$arch.tar.gz" "$out/btconsole-linux-$arch.sh"
 
@@ -143,10 +141,10 @@ for bin in dist/btconsole-linux-*; do
 	[ $# -gt 0 ] || continue
 	goarch=$1
 	shift
-	p=$stage/pkg-$arch	# package layout: /usr/bin/btconsole, /usr/bin/bleconsole
+	p=$stage/pkg-$arch	# package layout: /usr/bin/btconsole
 	cp -R "$s" "$p"
 	sed -i 's|@PREFIX@|/usr|g' "$p/systemd/"*.service
-	sed -i 's|/usr/local/bin/b\([tl]\)econsole|/usr/bin/b\1econsole|g' "$p/sysvinit/"* "$p/openrc/"*
+	sed -i 's|/usr/local/bin/btconsole|/usr/bin/btconsole|g' "$p/sysvinit/"* "$p/openrc/"*
 	mkdir -p "$p/scripts"
 	cp packaging/postinstall.sh packaging/preremove.sh "$p/scripts/"
 	for fmt; do
@@ -155,21 +153,17 @@ for bin in dist/btconsole-linux-*; do
 	done
 done
 
-# ---- Windows: the clients and the script that installs them ------------------------------------
-for b in btconsole bleconsole; do
-	cp dist/$b-windows-x86_64.exe "$out/$b-windows-x64.exe"
-	cp dist/$b-windows-aarch64.exe "$out/$b-windows-arm64.exe"
-done
+# ---- Windows: the client and the script that installs it --------------------------------------
+cp dist/btconsole-windows-x86_64.exe "$out/btconsole-windows-x64.exe"
+cp dist/btconsole-windows-aarch64.exe "$out/btconsole-windows-arm64.exe"
 sum() { sha256sum "$out/$1" | cut -d' ' -f1; }
 sed -e "s|@VERSION@|$VERSION|g" \
     -e "s|@URL_X64@|$BASE_URL/btconsole-windows-x64.exe|" -e "s|@SUM_X64@|$(sum btconsole-windows-x64.exe)|" \
     -e "s|@URL_ARM64@|$BASE_URL/btconsole-windows-arm64.exe|" -e "s|@SUM_ARM64@|$(sum btconsole-windows-arm64.exe)|" \
-    -e "s|@BLE_URL_X64@|$BASE_URL/bleconsole-windows-x64.exe|" -e "s|@BLE_SUM_X64@|$(sum bleconsole-windows-x64.exe)|" \
-    -e "s|@BLE_URL_ARM64@|$BASE_URL/bleconsole-windows-arm64.exe|" -e "s|@BLE_SUM_ARM64@|$(sum bleconsole-windows-arm64.exe)|" \
     packaging/windows-install.ps1 > "$out/btconsole-windows-install.ps1"
 ! grep -q '@[A-Z0-9_]*@' "$out/btconsole-windows-install.ps1" || die "windows-install.ps1: a value wasn't filled in"
 
-# ---- macOS: the clients, built on a Mac -----------------------------------------------------------
+# ---- macOS: the client, built on a Mac -----------------------------------------------------------
 [ -z "$macos" ] || self_installer macos "$macos" "$out/btconsole-macos.sh"
 
 # ---- source ------------------------------------------------------------------------------------

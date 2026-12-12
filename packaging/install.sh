@@ -3,12 +3,12 @@
 #
 #   sh btconsole-linux-ARCH.sh [options]     (as root)
 #   sh btconsole-macos.sh [--prefix DIR | --uninstall | --extract DIR]
-#                    macOS: the clients, into /usr/local/bin (with sudo when that isn't writable)
+#                    macOS: the client, into /usr/local/bin (with sudo when that isn't writable)
 #
 #   --init NAME      systemd, procd, openrc, runit, sysvinit or none (default: the one running)
-#   --prefix DIR     where bin/btconsole and bin/bleconsole go (default /usr/local;
+#   --prefix DIR     where bin/btconsole goes (default /usr/local;
 #                    /usr on OpenWrt)
-#   --client         only the clients (btconsole NAME, bleconsole NAME), for a laptop: no service files
+#   --client         only the client (btconsole NAME), for a laptop: no service files
 #   --no-start       install, but don't enable or start the console
 #   --sdp            also make bluetoothd publish SDP records (bluetoothd --compat; systemd
 #                    only), which macOS clients need
@@ -74,7 +74,7 @@ if [ "$(uname -s)" = Darwin ]; then
 	if [ $uninstall = 1 ]; then
 		[ -e "$bin" ] || { say "$bin isn't there: nothing to remove"; exit 0; }
 		$as rm -f "$bin" "$dir/bleconsole"
-		say "removed $bin and bleconsole (~/.btconsole and ~/.bleconsole are left in place)"
+		say "removed $bin (~/.btconsole is left in place)"
 		exit 0
 	fi
 	tmp=$(mktemp -d "${TMPDIR:-/tmp}/btconsole.XXXXXX") || die "cannot create a temp directory"
@@ -82,14 +82,12 @@ if [ "$(uname -s)" = Darwin ]; then
 	unpack "$tmp"
 	"$tmp/btconsole" --version >/dev/null 2>&1 || die "the client doesn't run on this Mac (macOS 12 or later is needed)"
 	$as mkdir -p "$dir"
-	for b in btconsole bleconsole; do
-		[ -e "$tmp/$b" ] || continue
-		$as cp "$tmp/$b" "$dir/$b.new" && $as chmod 755 "$dir/$b.new" && $as mv -f "$dir/$b.new" "$dir/$b" ||
-			die "cannot install $dir/$b"
-	done
-	say "installed the btconsole $VERSION clients as $bin and $dir/bleconsole"
-	say "next: pair the Mac with the server (System Settings > Bluetooth), then: btconsole NAME"
-	say "a BLE serial adapter, or a box running btconsole serve: bleconsole scan, then bleconsole NAME"
+	$as cp "$tmp/btconsole" "$bin.new" && $as chmod 755 "$bin.new" && $as mv -f "$bin.new" "$bin" ||
+		die "cannot install $bin"
+	$as rm -f "$dir/bleconsole"	# a release before btconsole did both
+	say "installed the btconsole $VERSION client as $bin"
+	say "next: pair the Mac with the box (System Settings > Bluetooth), then: btconsole NAME"
+	say "a BLE serial adapter: btconsole scan, then btconsole NAME"
 	say "macOS asks once, per terminal app, to allow Bluetooth access"
 	exit 0
 fi
@@ -166,7 +164,7 @@ if [ $uninstall = 1 ]; then
 		d=$(runit_defs)
 		rm -f "$d/btconsole/run" "$d/btconsole/log/run" ;;
 	esac
-	say "removed btconsole and bleconsole; settings in /etc are left in place"
+	say "removed btconsole; settings in /etc are left in place"
 	exit 0
 fi
 
@@ -192,7 +190,7 @@ put() {	# put SRC DST MODE: atomically, so a running binary can be replaced
 	cp "$1" "$2.new" && chmod "$3" "$2.new" && mv -f "$2.new" "$2"
 }
 put_path() {	# put_path SRC DST MODE: with the binary's path filled in
-	sed -e "s|@PREFIX@|$prefix|g" -e "s|/usr/local/bin/btconsole|$bin|g" -e "s|/usr/local/bin/bleconsole|$blebin|g" \
+	sed -e "s|@PREFIX@|$prefix|g" -e "s|/usr/local/bin/btconsole|$bin|g" \
 	    -e "s|PROG=/usr/bin/btconsole|PROG=$bin|" -e "s|^\([[:space:]]*\)/usr/bin/btconsole |\1$bin |" "$1" > "$tmp/.f"
 	put "$tmp/.f" "$2" "$3"
 }
@@ -201,7 +199,7 @@ put_conf() {	# settings: only if not there yet
 }
 
 put "$tmp/btconsole" "$bin" 755
-put "$tmp/bleconsole" "$blebin" 755
+rm -f "$blebin"	# a release before btconsole did both
 [ $client = 1 ] || put_conf "$tmp/conf/btconsole.conf" /etc/btconsole/btconsole.conf
 case $init in
 systemd)
@@ -219,16 +217,16 @@ runit)
 	put "$tmp/runit/btconsole/log/run" "$d/btconsole/log/run" 755 ;;
 sysvinit) put_path "$tmp/sysvinit/btconsole" /etc/init.d/btconsole 755 ;;
 esac
-if [ $client = 1 ]; then say "installed btconsole $VERSION ($ARCH) as $bin and $blebin"
-else say "installed btconsole $VERSION ($ARCH) as $bin and $blebin, for $init"; fi
+if [ $client = 1 ]; then say "installed btconsole $VERSION ($ARCH) as $bin"
+else say "installed btconsole $VERSION ($ARCH) as $bin, for $init"; fi
 
 if [ $upgrade = 1 ]; then
 	say "btconsole is already running: restart it to use the new version (that ends open console sessions)"
 	exit 0
 fi
 if [ $client = 1 ]; then
-	say "installed the clients: pair this computer with the box, then: btconsole NAME"
-	say "a BLE serial adapter, or a box running btconsole serve: bleconsole scan, then bleconsole NAME"
+	say "installed the client: pair this computer with the box, then: btconsole NAME"
+	say "a BLE serial adapter: btconsole scan, then btconsole NAME"
 	exit 0
 fi
 [ $start = 1 ] || { say "not started (--no-start)"; exit 0; }

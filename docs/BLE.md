@@ -1,13 +1,13 @@
 # The console over Bluetooth Low Energy
 
-`btconsole` uses RFCOMM, which needs Classic Bluetooth on both ends. For clients that can't do RFCOMM (iPhones and iPads above all), `btconsole serve` offers the same console over Bluetooth Low Energy:
+RFCOMM needs Classic Bluetooth on both ends. For clients that can't do RFCOMM (iPhones and iPads above all), and for boxes or adapters that have only LE, `btconsole serve` offers the same console over Bluetooth Low Energy:
 
 - **The server:** `btconsole serve` offers the login console as a Nordic UART Service, and on an L2CAP channel next to it. On by default; `--no-ble` turns it off. Linux.
-- **The client:** `bleconsole NAME` connects to it, with terminal size, `~.` and `ping` as in btconsole. It is also a terminal on BLE serial adapters: an Airconsole LE, an HM-10, an RN4870, anything with a Nordic UART Service. Linux, macOS and Windows.
+- **The client:** `btconsole NAME` connects over RFCOMM or LE, whichever opens first ([the README](../README.md#connect) has how it picks). It is also a terminal on BLE serial adapters: an Airconsole LE, an HM-10, an RN4870, anything with a Nordic UART Service. Linux, macOS and Windows.
 
 ## Adapters it knows
 
-BLE has no serial port profile. Every vendor has a GATT service with one characteristic to write to and one that notifies. `bleconsole --profiles` lists the ones it knows; the table is `src/ble-profiles.inc`.
+BLE has no serial port profile. Every vendor has a GATT service with one characteristic to write to and one that notifies. `btconsole --profiles` lists the ones it knows; the table is `src/ble-profiles.inc`.
 
 | Profile | Devices | Service | Write | Notify |
 |---|---|---|---|---|
@@ -24,15 +24,15 @@ BLE has no serial port profile. Every vendor has a GATT service with one charact
 
 The first profile whose service and characteristics the device has is used; `-p NAME` picks one. The UUIDs come from the vendors' published specifications and, for the Airconsole, its iOS SDK.
 
-**An adapter that isn't in the table:** a vendor service with exactly one writable and one notifying characteristic is tried as it is. Otherwise name them: `bleconsole --service UUID --write UUID --notify UUID NAME`. `bleconsole` lists the services it found when it finds none it knows.
+**An adapter that isn't in the table:** a vendor service with exactly one writable and one notifying characteristic is tried as it is. Otherwise name them: `btconsole --service UUID --write UUID --notify UUID NAME`. `btconsole` lists the services it found when it finds none it knows. The options for serial adapters (`-p`, `--service`, `-b`, `--raw`, `--pace`, `-r`, `--encrypt`) mean LE only: no RFCOMM attempt.
 
 ### Airconsole
 
 The Airconsole's BLE stream is Telnet with the Com Port Control Option (RFC 2217), as on its TCP port: `0xff` is doubled, and the baud rate travels in the stream.
 
 ```bash
-bleconsole -b 115200 airconsole-4f     # 115200 8N1; without -b the adapter's own setting stays
-bleconsole --raw airconsole-4f         # plain bytes, for firmware that doesn't do Telnet
+btconsole -b 115200 airconsole-4f      # 115200 8N1; without -b the adapter's own setting stays
+btconsole --raw airconsole-4f          # plain bytes, for firmware that doesn't do Telnet
 ```
 
 It takes writes with a response, 20 bytes at a time, and needs no pairing, so its link isn't encrypted (see [Security](SECURITY.md#bluetooth-low-energy)).
@@ -40,29 +40,30 @@ It takes writes with a response, 20 bytes at a time, and needs no pairing, so it
 ## The client
 
 ```bash
-bleconsole scan                 # BLE serial adapters in range (-a: every LE device)
-bleconsole nanopi               # by name, or a unique part of it
-bleconsole AA:BB:CC:DD:EE:FF    # by address (-r: it is a random address)
-bleconsole ping nanopi          # is a btconsole server there? (a serial adapter doesn't answer)
-bleconsole --dmesg nanopi       # a server run with --kmsg: the buffered kernel log first
+btconsole scan                  # paired devices, and BLE serial adapters in range (-a: every LE device)
+btconsole nanopi                # by name, or a unique part of it
+btconsole AA:BB:CC:DD:EE:FF     # by address (-r: it is a random address, LE only)
+btconsole --no-rfcomm nanopi    # LE only; --no-channel: through the service
+btconsole ping --all nanopi     # a pong over each transport in turn (a serial adapter doesn't answer)
+btconsole --dmesg nanopi        # a server run with --kmsg: the buffered kernel log first
 ```
 
-`~.` at the start of a line quits. A name found in a scan is saved in `~/.bleconsole/hosts`.
+`~.` at the start of a line quits. A name found in a scan is saved in `~/.btconsole/hosts`, with `le=` for its LE address (on macOS its ID) and `profile=` for a serial adapter's kind.
 
 | | Linux | macOS | Windows |
 |---|---|---|---|
-| How | its own GATT client on an L2CAP socket (`src/gatt.c`) | CoreBluetooth (`macos/src/bleconsole/main.swift`) | Windows' GATT functions for desktop programs (`windows/bleconsole.c`) |
-| Finding devices | `bleconsole scan`, through bluetoothd | `bleconsole scan` | add the device in Settings first; `bleconsole --list` |
+| How | its own GATT client on an L2CAP socket (`src/gatt.c`) | CoreBluetooth (`macos/src/btconsole/le.swift`) | Windows' GATT functions for desktop programs (`windows/gatt.c`) |
+| Finding devices | `btconsole scan`, through bluetoothd | `btconsole scan` | add the device in Settings first; `btconsole scan` lists them |
 | A device is known by | address, `public` or `random` | a UUID macOS makes up, valid on that Mac only | address |
 | Packet size | what the two agree on, up to 514 bytes | what macOS agreed on | 20 bytes |
-| A `btconsole serve` box | its L2CAP channel | its L2CAP channel | its service |
-| Hosts file | `name address public\|random [profile]` | `name ID [profile]` | `name address [profile]` |
+| A `btconsole serve` box | RFCOMM and its L2CAP channel race | RFCOMM and its L2CAP channel race | RFCOMM, then its service |
+| `le=` in the hosts file | `ADDRESS/public` or `/random` | the ID | `ADDRESS` |
 
-**Linux.** The connection doesn't go through bluetoothd: `bleconsole` opens the ATT channel itself, as `gatttool` did. That needs no D-Bus for a session (without a system bus it still connects by address), always uses the LE side of a dual-mode box, and gives writes real backpressure. bluetoothd is only asked for scans and names. A device that wants an encrypted link gets one when it says so; `--encrypt` asks first. A random address that isn't in bluetoothd's cache needs `-r`. `--pace MS` slows pasted text down for adapters that drop it. A connection attempt gives up after 20 s.
+**Linux.** The connection doesn't go through bluetoothd: `btconsole` opens the ATT channel itself, as `gatttool` did. That needs no D-Bus for a session (without a system bus it still connects by address), always uses the LE side of a dual-mode box, and gives writes real backpressure. bluetoothd is only asked for scans and names. A device that wants an encrypted link gets one when it says so; `--encrypt` asks first. A random address that isn't in bluetoothd's cache needs `-r`. `--pace MS` slows pasted text down for adapters that drop it. A connection attempt gives up after 20 s.
 
-**macOS.** macOS asks once per terminal app for Bluetooth access, and shows its own pairing dialog where a device wants one. Connecting takes 2 to 5 s through a service, well under a second over the channel.
+**macOS.** macOS asks once per terminal app for Bluetooth access, and shows its own pairing dialog where a device wants one. Connecting takes 2 to 5 s through a service, well under a second over the channel. With a classic link to the box already up, the client takes RFCOMM: CoreBluetooth would reach the service over that link, where there is no L2CAP channel. A box with no `le=` yet is looked for by name in a scan when the LE attempt starts.
 
-**Windows.** The functions used only reach devices Windows has added (Settings → Bluetooth & devices → Add device), so there is no scan. They don't tell the packet size either, so writes are 20 bytes: fine for typing, slow for pasting. Windows doesn't say when a device disconnects; `bleconsole` asks every 2 seconds. The Windows client hasn't been run against real hardware.
+**Windows.** The functions used only reach devices Windows has added (Settings → Bluetooth & devices → Add device), so there is no scan. They don't tell the packet size either, so writes are 20 bytes: fine for typing, slow for pasting. Windows doesn't say when a device disconnects; `btconsole` asks every 2 seconds. The Windows client hasn't been run against real hardware.
 
 ## The server
 
@@ -73,21 +74,21 @@ bleconsole --dmesg nanopi       # a server run with --kmsg: the buffered kernel 
 
 **Pairing:** `sudo btconsole pairing --now` opens pairing mode, `btconsole devices` lists and removes devices. Both characteristics need an encrypted link, and a device that isn't bonded is refused. Pair from the client:
 
-- **Linux:** `bleconsole --encrypt NAME` during pairing mode.
+- **Linux:** `btconsole --encrypt NAME` during pairing mode (over LE), or pair in bluetoothctl.
 - **macOS, iOS:** connect during pairing mode; the system asks.
 - **Windows:** add the box in Settings during pairing mode.
 
 One pairing covers both: a device that paired over BLE also has the key for `btconsole` on that adapter (the box derives it).
 
-**How the link is protected:** every session starts with a line such as `[bleconsole] link encrypted: Secure Connections, 16-byte key, Just Works pairing`, from the server's report (and, on Linux, what the client's kernel says). LE legacy pairing, a short key or an unencrypted link get a red warning before the login prompt. A serial adapter sends no report; the Linux client then judges the link from its own kernel, and the macOS and Windows clients, which can't, warn that the link may not be encrypted. See [the README](../README.md#encryption).
+**How the link is protected:** every session starts with a line such as `[btconsole] link encrypted: Secure Connections, 16-byte key, Just Works pairing`, from the server's report (and, on Linux, what the client's kernel says). LE legacy pairing, a short key or an unencrypted link get a red warning before the login prompt. A serial adapter sends no report; the Linux client then judges the link from its own kernel, and the macOS and Windows clients, which can't, warn that the link may not be encrypted. See [the README](../README.md#encryption).
 
-**Its own name:** `name NAME` in `/etc/btconsole/btconsole.conf` advertises NAME instead of the adapter's name, so that a list of devices shows the BLE console apart from the box's classic Bluetooth. The address stays the adapter's: a client that already knows the box by it may go on showing the old name. A long name can be cut short in the advertisement (`NanoPi-R76S` shows as `NanoPi-R76`), since the 128-bit service UUID leaves little room; a unique part of the name is enough for `bleconsole NAME`.
+**Its own name:** `name NAME` in `/etc/btconsole/btconsole.conf` advertises NAME instead of the adapter's name, so that a list of devices shows the BLE console apart from the box's classic Bluetooth. The address stays the adapter's: a client that already knows the box by it may go on showing the old name. A long name can be cut short in the advertisement (`NanoPi-R76S` shows as `NanoPi-R76`), since the 128-bit service UUID leaves little room; a unique part of the name is enough for `btconsole NAME`.
 
 **From a phone:** any BLE terminal app that knows the Nordic UART Service. Apps that show the terminal-size query as text (`78` before the prompt): `no-winsize`.
 
-### The L2CAP channel: bleconsole's own clients
+### The L2CAP channel: btconsole's own clients
 
-Next to the service, the server listens on an L2CAP channel (LE credit-based flow control, PSM `0xc3`; `psm N` picks another, `psm 0` turns it off), as it listens on an RFCOMM channel. It names the PSM in a third characteristic of the service, under the UUID Apple defined for that (`abdd3056-28fa-441d-a470-55a75a52553a`). `bleconsole` on Linux and macOS reads it and opens the channel instead of subscribing; a phone app or the Windows client doesn't know it and uses the service.
+Next to the service, the server listens on an L2CAP channel (LE credit-based flow control, PSM `0xc3`; `psm N` picks another, `psm 0` turns it off), as it listens on an RFCOMM channel. It names the PSM in a third characteristic of the service, under the UUID Apple defined for that (`abdd3056-28fa-441d-a470-55a75a52553a`). `btconsole` on Linux and macOS reads it and opens the channel instead of subscribing; a phone app or the Windows client doesn't know it and uses the service.
 
 What the channel gives:
 
@@ -95,7 +96,7 @@ What the channel gives:
 - **a stream with flow control** straight into the session: no packets to cut output into, nothing lost when output comes fast;
 - **a quick start:** from a paired Mac, 150 to 500 ms to connect, against 2 to 5 s through the service.
 
-The kernel only accepts the channel on an encrypted link, and the server checks, as for the service, that the device is bonded. `bleconsole --no-channel NAME` uses the service all the same.
+The kernel only accepts the channel on an encrypted link, and the server checks, as for the service, that the device is bonded. `btconsole --no-channel NAME` uses the service all the same.
 
 The two don't mix: while sessions are open on the channel a session through the service is refused; while the service has its session, the channel refuses.
 
@@ -123,8 +124,8 @@ Throughput through the service is a few kB/s at best: enough for a console, slow
 ## Troubleshooting
 
 - **`Encryption is insufficient` when pairing:** the box still has keys for this device, and bluetoothd doesn't pair again with a device it knows (`JustWorksRepairing = never`). Remove it on the box (`btconsole devices remove NAME`), then pair during pairing mode. Pairing mode's log says so too.
-- **A Mac paired for btconsole won't pair for bleconsole** (`Peer removed pairing information`): macOS derives a Low Energy key from the classic pairing, which the box doesn't have. Forget the box in the Mac's Bluetooth settings, then connect during pairing mode.
-- **`btconsole` refused after pairing through `bleconsole`:** the adapter has to be connectable, which `btconsole serve` sees to on the adapters it serves. On an adapter it doesn't serve, the kernel only takes classic connections from devices that paired over classic Bluetooth.
+- **A Mac paired over classic won't pair over LE** (`Peer removed pairing information`): macOS derives a Low Energy key from the classic pairing, which the box doesn't have. Forget the box in the Mac's Bluetooth settings, then connect during pairing mode.
+- **RFCOMM refused after pairing over LE:** the adapter has to be connectable, which `btconsole serve` sees to on the adapters it serves. On an adapter it doesn't serve, the kernel only takes classic connections from devices that paired over classic Bluetooth.
 - **Paired clients suddenly locked out** after an interactive `bluetoothctl` ran on the box: it registers an agent with a keyboard and display, and the box then asks for an authenticated pairing that the key from pairing mode isn't. Open pairing mode once to put it back, then remove the client on the box and pair again. A desktop's Bluetooth settings can do the same.
 - **A phone that isn't paired is dropped** when it connects outside pairing mode; Android apps report that as GATT status 19.
 - **`closed without a pong` right after the last session ended:** under bluetoothd, through the service, a device that is back within a moment can get its session from the old registration and lose it. Try again, or use the channel.

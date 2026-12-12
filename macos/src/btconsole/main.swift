@@ -1,148 +1,60 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// btconsole for macOS: connect to a btconsole server (or any RFCOMM serial port) and use it as a terminal.
+// btconsole for macOS: connect to a btconsole server over Bluetooth, RFCOMM or LE, or to a serial adapter (an
+// RFCOMM serial port, or a BLE one), and use it as a terminal.
 //
-//   btconsole NAME|ADDRESS [channel]          interactive; "~." at the start of a line quits
-//   btconsole --probe NAME|ADDRESS [channel]  send one CR, print what comes back for 8 s, exit
-//   btconsole ping [-c N] NAME|ADDRESS [channel]  is the console there? (no login; see src/btconsole.c)
-//   btconsole -L LOCAL:REMOTE[/udp] NAME|ADDRESS  forward ports to the box's localhost (forward.swift)
-//   btconsole --list                          ~/.btconsole/hosts and the Mac's paired devices
-//   btconsole --version
+//   btconsole [options] NAME|ADDRESS|ID [channel]    interactive; "~." at the start of a line quits
+//   btconsole ping [--all] [-c N] NAME|ADDRESS|ID    is the console there? (no login; see src/session.c)
+//   btconsole scan [-a] [-t SECONDS]                 what an LE scan finds, and the paired devices
+//   btconsole -L LOCAL:REMOTE[/udp] NAME|ADDRESS     forward ports to the box's localhost (forward.swift)
+//   btconsole --probe NAME|ADDRESS [channel]         send one CR, print what comes back for 8 s, exit
+//   btconsole --list | --profiles | --version
 //
-// The default channel is 22, as for "btconsole serve". The address is the server's Bluetooth address
-// (Linux: bluetoothctl show), with : or - separators. Pair the two first (System Settings > Bluetooth).
+// Connecting is a race (docs/PLAN.md, "One client"): RFCOMM (rfcomm.swift) against the box's L2CAP channel
+// over LE (le.swift), the expected winner first and the other after a head start. The first open stream wins,
+// and the other is closed completely before anything is sent. The GATT service never races: it is used once
+// RFCOMM has failed too, or when RFCOMM isn't a candidate. With a classic link to the box up already it is
+// RFCOMM alone: LE would reach the service over that link, where the channel can't be. What it knows of each
+// box, and which transport won the last time, is in ~/.btconsole/hosts (hosts.swift). Everything runs on the
+// main run loop: IOBluetooth's callbacks and CoreBluetooth's.
 //
-// Why not /dev/cu.<name>: on macOS 26 the serial port node of a paired device never opens a channel.
-// This opens it directly through IOBluetooth. What macOS 26 needs for that, found by trial:
-//  1. an SDP query of the device from this process first (the server's Serial Port record helps); on a
-//     first connection its callback may never come, see startSDP;
-//  2. openRFCOMMChannelAsync issued from the running run loop, not inside the SDP callback
-//     (openRFCOMMChannelSync fails at once with 0xe00002bc);
-//  3. a strong reference to the channel until it opens.
-// Bluetooth access (TCC) needs NSBluetoothAlwaysUsageDescription, so Info.plist is linked into the binary.
-// macOS asks once per terminal app that runs it. Build: make (see ../../Makefile). BTCONSOLE_DEBUG=1 traces.
+// Bluetooth access (TCC) needs NSBluetoothAlwaysUsageDescription, so Info.plist is linked into the binary;
+// macOS asks once per terminal app that runs it. Build: make (see ../../Makefile). -v or BTCONSOLE_DEBUG=1
+// traces.
 //
 // Terminal size (as in src/term.h): the server asks with CSI 18 t and turns on CSI ? 2048 h. We answer the
 // first and send the resize reports ourselves, so the size reaches the server whatever the terminal supports.
-// That, "~." and the link report are in ../Common.swift, shared with bleconsole.
+// That, "~." and the link report are in ../Common.swift.
+import CoreBluetooth
 import Foundation
 import IOBluetooth
 
 setvbuf(stdout, nil, _IONBF, 0)
 
-let progName = "btconsole"
+enum Transport: String { case rfcomm, l2cap, gatt }
 
-final class Console: NSObject, IOBluetoothRFCOMMChannelDelegate {
-    var channel: IOBluetoothRFCOMMChannel?
-    let probe: Bool
-    var received = Data()
-    var gotData = false
-    var mode2048 = false
-    var flushGeneration = 0
-    let linkScanner = LinkScanner(), link = LinkWatch()
-    lazy var scanner = CSIScanner { [unowned self] c in
-        if c.priv == 0 && !c.inter && c.final == UInt8(ascii: "t") && c.params == [18] {
-            if let r = sizeReport(8) { DispatchQueue.main.async { self.send(r) } }
-            return true
-        }
-        if c.priv == UInt8(ascii: "?") && (c.final == UInt8(ascii: "h") || c.final == UInt8(ascii: "l")) && c.params.contains(2048) {
-            self.mode2048 = c.final == UInt8(ascii: "h")
-            if self.mode2048, let r = sizeReport(48) { DispatchQueue.main.async { self.send(r) } }
-            return c.params.count == 1   // combined with other modes: let the terminal have those
-        }
-        return false
-    }
-
-    init(probe: Bool) { self.probe = probe }
-    var ping = false
-    var onData: (() -> Void)?
-    var onClosed: (() -> Void)?
-    var onOpen: ((IOReturn, IOBluetoothRFCOMMChannel?) -> Void)?
-    var pending: IOBluetoothRFCOMMChannel?   // strong reference while the async open runs (else ARC frees it)
-
-    var onSDP: ((IOReturn) -> Void)?
-    @objc func sdpQueryComplete(_ device: IOBluetoothDevice!, status: IOReturn) { onSDP?(status) }
-
-    func rfcommChannelOpenComplete(_ rfcommChannel: IOBluetoothRFCOMMChannel!, status error: IOReturn) {
-        onOpen?(error, rfcommChannel)   // the channel on failure too: Opener needs to know which attempt failed
-    }
-
-    func rfcommChannelData(_ rfcommChannel: IOBluetoothRFCOMMChannel!, data dataPointer: UnsafeMutableRawPointer!, length dataLength: Int) {
-        let d = Data(bytes: dataPointer, count: dataLength)
-        gotData = true
-        if probe || ping { received.append(d); onData?(); return }
-        let out = scanner.feed(link.feed(linkScanner, [UInt8](d)))
-        if !out.isEmpty { FileHandle.standardOutput.write(Data(out)) }
-        if !scanner.buf.isEmpty || linkScanner.holding {   // unfinished: if nothing follows soon, it wasn't one of ours (e.g. a lone ESC)
-            flushGeneration += 1
-            let gen = flushGeneration
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
-                guard gen == self.flushGeneration else { return }
-                let b = self.scanner.feed(self.linkScanner.flush()) + self.scanner.flush()
-                if !b.isEmpty { FileHandle.standardOutput.write(Data(b)) }
-            }
-        }
-    }
-
-    func rfcommChannelClosed(_ rfcommChannel: IOBluetoothRFCOMMChannel!) {
-        if ping { onClosed?(); return }
-        restoreTerminal()
-        if !probe { FileHandle.standardError.write("\r\n[btconsole] channel closed\r\n".data(using: .utf8)!) }
-        if !gotData {
-            FileHandle.standardError.write("  (before any output: is this Mac paired with the server? Its log says why)\n".data(using: .utf8)!)
-            exit(1)
-        }
-        exit(0)
-    }
-
-    func send(_ bytes: [UInt8]) {
-        guard let ch = channel else { return }
-        var buf = bytes
-        let mtu = Int(ch.getMTU())
-        var off = 0
-        while off < buf.count {
-            let n = min(mtu, buf.count - off)
-            _ = buf.withUnsafeMutableBytes { p in ch.writeSync(p.baseAddress! + off, length: UInt16(n)) }
-            off += n
-        }
-    }
+// An open byte stream to the box, whichever transport carries it.
+protocol Link: AnyObject {
+    var transport: Transport { get }
+    var what: String { get }        // what carries it, for "connected to NAME over ..."
+    var local: LinkInfo { get }     // how it's protected, as far as this side can tell
+    var onData: ([UInt8]) -> Void { get set }
+    var onClosed: () -> Void { get set }
+    func send(_ bytes: [UInt8])
+    func close()                    // all of it: the channel, a pending connection, the link where this opened it
 }
 
+// ---- what is known of the box ----
 
-func fail(_ msg: String, _ code: Int32 = 2) -> Never {
-    FileHandle.standardError.write((msg + "\n").data(using: .utf8)!)
-    exit(code)
-}
-
-// ~/.btconsole/hosts: "name address [channel]" lines, shared with the Linux client.
-let btconsoleDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".btconsole")
-let hostsFile = btconsoleDir.appendingPathComponent("hosts")
-
-func isAddress(_ s: String) -> Bool {
-    s.range(of: "^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$", options: .regularExpression) != nil
-}
-
-func readHosts() -> [(name: String, address: String, channel: Int?)] {
-    guard let text = try? String(contentsOf: hostsFile, encoding: .utf8) else { return [] }
-    return text.split(separator: "\n").compactMap { line in
-        let f = line.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)[0]
-            .split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
-        guard f.count >= 2, isAddress(f[1]) else { return nil }
-        return (f[0], f[1], f.count > 2 ? Int(f[2]) : nil)
-    }
-}
-
-func saveHost(_ name: String, _ address: String, _ channel: Int, comment: String) {
-    let clean = String(name.map { $0.isWhitespace ? "-" : $0 })
-    try? FileManager.default.createDirectory(at: btconsoleDir, withIntermediateDirectories: true,
-                                             attributes: [.posixPermissions: 0o700])
-    var text = (try? String(contentsOf: hostsFile, encoding: .utf8)) ?? """
-        # btconsole hosts: name  address  [channel]
-        # "btconsole NAME" connects to ADDRESS. A name found among the paired devices is added here.
-
-        """
-    text += "\(clean.padding(toLength: max(16, clean.count), withPad: " ", startingAt: 0)) \(address) \(channel)    # \(comment)\n"
-    try? text.write(to: hostsFile, atomically: true, encoding: .utf8)
-    FileHandle.standardError.write("[btconsole] saved as \"\(clean)\" in \(hostsFile.path)\n".data(using: .utf8)!)
+struct Target {
+    var name: String                // as given
+    var entry: String?              // its name in the hosts file; nil for an address or an ID
+    var classic: String?            // AA:BB:CC:DD:EE:FF
+    var channel = 22
+    var le: UUID?
+    var scanNames: [String] = []    // to look for it by in an LE scan, while le is nil
+    var profile: String?
+    var last: Transport?
+    var ms: [Transport: Int] = [:]
 }
 
 // IOBluetooth can list a device twice (e.g. after re-pairing); one entry per address.
@@ -153,45 +65,426 @@ func pairedDevices() -> [IOBluetoothDevice] {
         .sorted { ($0.name ?? "").lowercased() < ($1.name ?? "").lowercased() }
 }
 
-// Address as Linux writes it: AA:BB:CC:DD:EE:FF
-func linuxAddress(_ s: String) -> String { s.replacingOccurrences(of: "-", with: ":").uppercased() }
+func device(_ address: String) -> IOBluetoothDevice {
+    guard let d = IOBluetoothDevice(addressString: address.replacingOccurrences(of: ":", with: "-")) else {
+        fail("btconsole: bad address \(address)")
+    }
+    return d
+}
 
-// CFBundleShortVersionString of the Info.plist linked into the binary; the Makefile fills it in.
-let btconsoleVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "unknown"
+// WHO: an address, an ID, or a name: from the hosts file, a paired device's (exact, or a unique part of 3+
+// characters; then saved), and while no le= is known, a name to look for in an LE scan.
+func resolve(_ who: String, leOnly: Bool) -> Target {
+    var t = Target(name: who)
+    if isAddress(who) { t.classic = linuxAddress(who); return t }
+    if let id = UUID(uuidString: who) { t.le = id; return t }
+    t.entry = String(who.map { $0.isWhitespace ? "-" : $0 })
+    let h = findHost(who)
+    if let h = h {
+        t.entry = h.name
+        if let c = h["classic"], isAddress(c) { t.classic = linuxAddress(c) }
+        if let c = h["channel"].flatMap({ Int($0) }) { t.channel = c }
+        t.le = h["le"].flatMap { UUID(uuidString: $0) }
+        t.profile = h["profile"]
+        t.last = h["last"].flatMap { Transport(rawValue: $0) }
+        for tr in [Transport.rfcomm, .l2cap] { if let v = h["\(tr.rawValue)_ms"].flatMap({ Int($0) }), v > 0 { t.ms[tr] = v } }
+    }
+    var known = t.classic.map { device($0).name } ?? nil
+    if t.classic == nil && t.profile == nil && !leOnly {
+        let paired = pairedDevices()
+        var matches = paired.filter { ($0.name ?? "").lowercased() == who.lowercased() }
+        if matches.isEmpty && who.count >= 3 {
+            matches = paired.filter { ($0.name ?? "").lowercased().contains(who.lowercased()) }
+        }
+        if matches.count > 1 && h == nil {
+            fail("btconsole: \"\(who)\" matches several paired devices: " + matches.map { $0.name ?? "?" }.joined(separator: ", "))
+        }
+        if matches.count == 1, let d = matches.first, let a = d.addressString {
+            t.classic = linuxAddress(a)
+            known = d.name
+            err("[btconsole] \(who): \(d.name ?? "?") (\(t.classic!))\n")
+            saveHost(t.entry!, comment: d.name ?? "") { $0["classic"] = t.classic }
+        }
+    }
+    if t.le == nil { t.scanNames = [who] + (known.map { [$0] } ?? []) }
+    return t
+}
 
-let usage = """
-    btconsole \(btconsoleVersion) (macOS client): a login console over Bluetooth RFCOMM
+// After a connection: the winner, and its time to connect, smoothed: new = (3 * old + this) / 4.
+func remember(_ link: Link, _ ms: Int, raced: Bool) {
+    guard let entry = target.entry else { return }
+    saveHost(entry) { h in
+        if raced { h["last"] = link.transport.rawValue }
+        guard link.transport != .gatt else { return }
+        let key = "\(link.transport.rawValue)_ms"
+        h[key] = String(h[key].flatMap { Int($0) }.map { (3 * $0 + ms) / 4 } ?? ms)
+    }
+}
 
-    usage: btconsole [-k] NAME|ADDRESS [channel]      connect ("~." at the start of a line quits)
-           btconsole ping [-c N] NAME|ADDRESS [channel]  is the console there? (-c, --count: N rounds)
-           btconsole -L LOCAL:REMOTE[/udp] [-L ...] NAME|ADDRESS   forward ports to the box's localhost
-           btconsole --probe NAME|ADDRESS [channel]   send one CR, print what comes back for 8 s
-           btconsole -l, --list                       ~/.btconsole/hosts and the Mac's paired devices
-           btconsole -V, --version
-    NAME is a name from ~/.btconsole/hosts ("name address [channel]" lines) or of a device paired with
-    this Mac; one found that way is added to the hosts file. The default channel is 22.
-    -k, --dmesg: start with the kernel log the server has buffered (a server run with --kmsg;
-    others show only new messages, or none).
-    -L LOCAL:REMOTE: listen on 127.0.0.1 port LOCAL and carry each connection (or each UDP sender)
-    to port REMOTE on the box's localhost, as ssh -L does; /udp for UDP; PORT alone for the same port
-    at both ends. The box's access list must give the port to this Mac (btconsole devices allow
-    --forward). --forward-channel N: the box's RFCOMM channel for it, if it isn't 23. A console session can run next to
-    it: btconsole NAME in another terminal.
-    """
-var args = Array(CommandLine.arguments.dropFirst())
-if args.isEmpty { fail(usage) }
-if args.first == "-h" || args.first == "--help" { print(usage); exit(0) }
-if args.first == "--version" || args.first == "-V" {
-    print("btconsole \(btconsoleVersion) (macOS client)")
+// ---- the race ----
+
+// RFCOMM and the L2CAP channel race: the expected winner (the last one, else the channel where the box's LE
+// ID is known, else RFCOMM) first, the other after a head start (the first's usual time to connect, 1.2 s
+// without one) or at once when the first fails. The first open stream wins; the other is closed completely
+// before the winner is handed on. The GATT service (SERVICEOK) only once RFCOMM has failed or with none.
+final class Race {
+    enum State { case waiting, running, noChannel, failed }
+    let rf: RFCOMMLink?, le: LELink?, serviceOK: Bool
+    var both: Bool { rf != nil && le != nil }
+    private var rfState = State.waiting, leState = State.waiting
+    private var over = false, rfStart = Date()
+    private let t0 = Date()
+    private var reasons: [String] = []
+    private var done: (Link?, Int, String) -> Void = { _, _, _ in }   // the winner and its time to connect, or why none
+
+    init(rf: RFCOMMLink?, le: LELink?, serviceOK: Bool) { self.rf = rf; self.le = le; self.serviceOK = serviceOK }
+
+    private func trace(_ m: String) { dbg("race +\(Int(Date().timeIntervalSince(t0) * 1000)) ms: \(m)") }
+
+    func run(last: Transport?, ms: [Transport: Int], _ done: @escaping (Link?, Int, String) -> Void) {
+        self.done = done
+        guard let le = le, rf != nil, le.useChannel else {   // nothing races
+            if rf != nil { startRF() } else { startLE() }
+            return
+        }
+        let leFirst = last.map { $0 != .rfcomm } ?? (le.id != nil)
+        let head = ms[leFirst ? .l2cap : .rfcomm] ?? 1200
+        trace("\(leFirst ? "l2cap" : "rfcomm") first, the other after \(head) ms" + (last != nil ? " (last time: \(last!.rawValue))" : ""))
+        leFirst ? startLE() : startRF()
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(head)) { [self] in
+            guard !over, (leFirst ? rfState : leState) == .waiting else { return }
+            trace("head start over")
+            leFirst ? startRF() : startLE()
+        }
+    }
+
+    private func startRF() {
+        guard let rf = rf, rfState == .waiting, !over else { return }
+        rfState = .running
+        rfStart = Date()
+        trace("rfcomm: started (\(rf.device.addressString ?? "?") channel \(rf.channelID))")
+        rf.open { [self] why in
+            guard !over else { return }
+            guard let why = why else { win(rf, since: rfStart); return }
+            rfState = .failed
+            reasons.append("rfcomm: \(why)")
+            trace("rfcomm: failed: \(why)")
+            guard let le = le else { lost(); return }
+            le.useService = serviceOK
+            switch leState {
+            case .waiting: startLE()
+            case .noChannel: if serviceOK { trace("gatt: using the service"); le.serviceNow() } else { lost() }
+            case .failed: lost()
+            case .running: break   // the service is allowed now, if the channel fails
+            }
+        }
+    }
+
+    private func startLE() {
+        guard let le = le, leState == .waiting, !over else { return }
+        leState = .running
+        le.useService = serviceOK && (rf == nil || rfState == .failed)
+        trace("ble: started (\(le.id?.uuidString ?? "a scan for \"\(le.names.first ?? "")\""); "
+              + "\(le.useChannel ? "the L2CAP channel" : "")\(le.useChannel && le.useService ? ", then " : "")\(le.useService ? "the service" : ""))")
+        le.open { [self] outcome in
+            guard !over else { return }
+            switch outcome {
+            case .open: win(le, since: le.connectStart)
+            case .noChannel(let why):
+                leState = .noChannel
+                reasons.append("ble: no L2CAP channel (\(why))")
+                trace("ble: no L2CAP channel (\(why)); the service only if rfcomm fails")
+                if rfState == .waiting { startRF() } else if rf == nil || rfState == .failed { lost() }
+            case .failed(let why):
+                leState = .failed
+                reasons.append("ble: \(why)")
+                trace("ble: failed: \(why)")
+                if rfState == .waiting { startRF() } else if rf == nil || rfState == .failed { lost() }
+            }
+        }
+    }
+
+    private func win(_ link: Link, since: Date) {
+        over = true
+        let ms = Int(Date().timeIntervalSince(since) * 1000)
+        trace("\(link.transport.rawValue) won, open in \(ms) ms")
+        if link === rf, let le = le, leState != .failed {
+            trace("ble: closed (\(leState == .waiting ? "not started" : leState == .noChannel ? "connected, no channel" : "still connecting"))")
+            le.close()
+        } else if link === le, let rf = rf, rfState != .failed {
+            trace("rfcomm: closed (\(rfState == .waiting ? "not started" : "still opening"))")
+            rf.close()
+        }
+        done(link, ms, "")
+    }
+
+    private func lost() {
+        over = true
+        rf?.close(); le?.close()
+        done(nil, 0, reasons.joined(separator: "; "))
+    }
+}
+
+// The race for the box: RFCOMM where a classic address is known, LE where an ID is or a name to scan for.
+// ONLY: that transport alone (ping --all).
+func newRace(only: Transport? = nil, announce: Bool) -> Race {
+    var rf: RFCOMMLink?, lel: LELink?
+    if (only.map { $0 == .rfcomm } ?? (!noRFCOMM && !leOnly)), let c = target.classic {
+        rf = RFCOMMLink(device(c), channel: target.channel, strictSDP: mode == .ping)
+    }
+    if (only.map { $0 != .rfcomm } ?? !noBLE) && (target.le != nil || !target.scanNames.isEmpty) {
+        if let r = rf, r.device.isConnected() {
+            dbg("race: a classic link to \(target.classic!) is up already: RFCOMM only")
+        } else {
+            let l = LELink(id: target.le, names: target.scanNames, opts: leOpts,
+                           useChannel: only.map { $0 == .l2cap } ?? !noChannel, useService: false)
+            l.announce = announce && rf == nil
+            l.found = { id, name in
+                target.le = id
+                if let e = target.entry { saveHost(e, comment: name) { $0["le"] = id.uuidString } }
+            }
+            lel = l
+        }
+    }
+    rf?.announce = announce && lel == nil
+    return Race(rf: rf, le: lel, serviceOK: only.map { $0 == .gatt } ?? true)
+}
+
+// ---- the session ----
+
+final class Session {
+    let link: Link
+    var gotData = false, mode2048 = false, flushGeneration = 0
+    let linkScanner = LinkScanner(), watch = LinkWatch()
+    lazy var scanner = CSIScanner { [unowned self] c in
+        if c.priv == 0 && !c.inter && c.final == UInt8(ascii: "t") && c.params == [18] {
+            if let r = sizeReport(8) { DispatchQueue.main.async { self.link.send(r) } }
+            return true
+        }
+        if c.priv == UInt8(ascii: "?") && (c.final == UInt8(ascii: "h") || c.final == UInt8(ascii: "l")) && c.params.contains(2048) {
+            self.mode2048 = c.final == UInt8(ascii: "h")
+            if self.mode2048, let r = sizeReport(48) { DispatchQueue.main.async { self.link.send(r) } }
+            return c.params.count == 1   // combined with other modes: let the terminal have those
+        }
+        return false
+    }
+
+    init(_ link: Link) { self.link = link }
+
+    func start() {
+        err("[btconsole] connected to \(target.name) over \(link.what); ~. to quit\r\n")
+        watch.local = link.local
+        link.onData = { [unowned self] in incoming($0) }
+        link.onClosed = { [unowned self] in closed() }
+        if isatty(STDIN_FILENO) != 0 {
+            tcgetattr(STDIN_FILENO, &savedTermios); termiosSaved = true
+            var raw = savedTermios
+            cfmakeraw(&raw)
+            tcsetattr(STDIN_FILENO, TCSANOW, &raw)
+            restoreTerminalOnSignals()
+        }
+        if dmesg { link.send(Array("\u{1b}]btconsole;kmsg-replay\u{07}".utf8)) }
+        if sendCR { link.send([13]) }
+        signal(SIGWINCH, SIG_IGN)
+        winchSource = DispatchSource.makeSignalSource(signal: SIGWINCH, queue: .main)
+        winchSource?.setEventHandler { [unowned self] in if mode2048, let r = sizeReport(48) { link.send(r) } }
+        winchSource?.resume()
+        startKeyboard(send: { [unowned self] in link.send($0) },
+                      quit: { [unowned self] in restoreTerminal(); err("\r\n[btconsole] closed\r\n"); end() },
+                      // the end of input: give what was sent a moment to go out
+                      end: { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [unowned self] in end() } })
+    }
+
+    func end() -> Never {
+        restoreTerminal()
+        link.close()
+        exit(0)
+    }
+
+    func incoming(_ bytes: [UInt8]) {
+        gotData = true
+        let out = scanner.feed(watch.feed(linkScanner, bytes))
+        if !out.isEmpty { FileHandle.standardOutput.write(Data(out)) }
+        if !scanner.buf.isEmpty || linkScanner.holding {   // unfinished: if nothing follows soon, it wasn't one of ours (e.g. a lone ESC)
+            flushGeneration += 1
+            let gen = flushGeneration
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [unowned self] in
+                guard gen == flushGeneration else { return }
+                let b = scanner.feed(linkScanner.flush()) + scanner.flush()
+                if !b.isEmpty { FileHandle.standardOutput.write(Data(b)) }
+            }
+        }
+    }
+
+    // The far end closed the channel, or the link dropped.
+    func closed() {
+        restoreTerminal()
+        err("\r\n[btconsole] connection closed\r\n")
+        if !gotData {
+            err("  (before any output: is this Mac paired with the box? Its log says why)\n")
+            exit(1)
+        }
+        exit(0)
+    }
+}
+
+// --probe: one CR, and what comes back within 8 s.
+func probe(_ link: Link) {
+    var received: [UInt8] = []
+    func done() -> Never {
+        print("received: \(String(decoding: received, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))")
+        link.close()
+        exit(received.isEmpty ? 1 : 0)
+    }
+    link.onData = { received += $0 }
+    link.onClosed = { done() }
+    link.send([13])
+    DispatchQueue.main.asyncAfter(deadline: .now() + 8) { done() }
+}
+
+// ---- ping: the marker, and the pong line; the server answers it without starting a login (ping_check in
+// src/session.c). Each round on a connection of its own; --all: the rounds over each transport in turn. ----
+
+var pingWays: [Transport?] = []
+var pingRound = 0, pongs = 0, pingConnects: [Int] = [], pingFailed = 0
+
+func describePong(_ line: String) -> String {
+    var kv: [String: String] = [:]
+    for f in line.split(separator: " ") { let p = f.split(separator: "=", maxSplits: 1); if p.count == 2 { kv[String(p[0])] = String(p[1]) } }
+    let host = kv["host"] ?? "?"
+    if kv["enrolled"] == "no" { return "host \(host) (this Mac isn't enrolled: it gets a passkey prompt first)" }
+    var up = "?"
+    if let u = Int(kv["uptime"] ?? ""), u >= 0 {
+        up = u >= 86400 ? "\(u / 86400)d \(u % 86400 / 3600)h" : u >= 3600 ? "\(u / 3600)h \(u % 3600 / 60)m" : "\(u / 60)m"
+    }
+    let n = Int(kv["sessions"] ?? "") ?? -1
+    return "host \(host), btconsole \(kv["version"] ?? "?"), up \(up), \(n) session\(n == 1 ? "" : "s") open"
+}
+
+func pingNextWay() {
+    guard let way = pingWays.first else { exit(pingFailed == 0 ? 0 : 1) }
+    if pingAll { print("\(way?.rawValue ?? ""):") }
+    pingRound = 0; pongs = 0; pingConnects = []
+    pingOnce(way)
+}
+
+func pingOnce(_ way: Transport?) {
+    pingRound += 1
+    var done = false, received: [UInt8] = [], link: Link?, connect = 0, t2 = Date()
+    func finish(_ ok: Bool, _ line: String) {
+        guard !done else { return }
+        done = true
+        print(line)
+        if ok { pongs += 1; pingConnects.append(connect) }
+        link?.close()
+        if pingRound < pingCount {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { pingOnce(way) }
+            return
+        }
+        if pingCount > 1 {
+            var s = "\(pingCount) pings, \(pongs) pongs"
+            if !pingConnects.isEmpty {
+                s += ", connect min/avg/max \(pingConnects.min()!)/\(pingConnects.reduce(0, +) / pingConnects.count)/\(pingConnects.max()!) ms"
+            }
+            print(s)
+        }
+        if pongs == 0 { pingFailed += 1 }
+        pingWays.removeFirst()
+        DispatchQueue.main.asyncAfter(deadline: .now() + (pingWays.isEmpty ? 0 : 1)) { pingNextWay() }
+    }
+    func check() {
+        // bytes, not String: Swift counts "\r\n" as one Character, so a search for "\n" misses it
+        let tag = Array("btconsole-pong".utf8)
+        guard let l = link, received.count >= tag.count,
+              let s = (0...(received.count - tag.count)).first(where: { Array(received[$0..<($0 + tag.count)]) == tag }),
+              let nl = received[s...].firstIndex(of: 10) else { return }
+        let line = String(decoding: received[s..<nl], as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        finish(true, "  pong in \(Int(Date().timeIntervalSince(t2) * 1000)) ms: \(describePong(line))" + linkPingLines(line, l.local))
+    }
+    race = newRace(only: way, announce: false)
+    let r = race!
+    r.run(last: target.last, ms: target.ms) { l, ms, why in
+        guard let l = l else { finish(false, "no answer from \(target.name): \(why)"); return }
+        link = l; connect = ms; t2 = Date()
+        remember(l, ms, raced: way == nil && r.both)
+        print("connected to \(target.name) over \(l.what) in \(ms) ms")
+        l.onData = { received += $0; check() }
+        l.onClosed = { check(); finish(false, "  closed without a pong") }
+        l.send(Array("\u{1b}]btconsole;ping\u{07}".utf8))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+            finish(false, String(decoding: received, as: UTF8.self).contains("too many sessions")
+                ? "  btconsole answers, but all its sessions are in use"
+                : "  no pong within 3 s: not a btconsole server (a serial adapter doesn't answer a ping), or an older one")
+        }
+    }
+}
+
+// ---- scan, --list ----
+
+// What an LE scan finds and the paired devices, one line per box: by the hosts file's name for it, else by
+// its own. Without -a, only what looks like a serial port: an LE service it knows, a paired device with a
+// Serial Port record (or none known yet), or one in the hosts file.
+func scan() {
+    var seen: [UUID: (name: String, rssi: Int, services: [CBUUID])] = [:]
+    central.discovered = { p, name, services, rssi in
+        let old = seen[p.identifier]
+        seen[p.identifier] = (name.isEmpty ? (old?.name ?? "") : name, rssi, services.isEmpty ? (old?.services ?? []) : services)
+    }
+    central.whenOn {
+        err("scanning for \(Int(scanSeconds)) s...\n")
+        central.manager.scanForPeripherals(withServices: nil, options: nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + scanSeconds) {
+            central.manager.stopScan()
+            printScan(seen)
+        }
+    }
+}
+
+func printScan(_ seen: [UUID: (name: String, rssi: Int, services: [CBUUID])]) -> Never {
+    struct Row { var name = "", address: String?, id: UUID?, rssi: Int?, profile: String?, known = false }
+    let hosts = readHosts()
+    var rows: [String: Row] = [:]
+    func key(_ h: Host?, _ name: String, _ other: String) -> String {
+        h.map { $0.name.lowercased() } ?? (name.isEmpty ? other : name.lowercased())
+    }
+    for d in pairedDevices() {
+        guard let a = d.addressString.map(linuxAddress) else { continue }
+        let h = hosts.first { $0["classic"].map(linuxAddress) == a }
+        let serial = d.services == nil || (d.services ?? []).isEmpty || d.getServiceRecord(for: IOBluetoothSDPUUID(uuid16: 0x1101)) != nil
+        guard scanAll || serial || h != nil else { continue }
+        let k = key(h, d.name ?? "", a)
+        rows[k, default: Row()].name = d.name ?? h?.name ?? "?"
+        rows[k]!.address = a
+        rows[k]!.known = rows[k]!.known || h != nil
+    }
+    for (id, s) in seen {
+        let h = hosts.first { $0["le"].flatMap { UUID(uuidString: $0) } == id }
+        let profile = profiles.first { s.services.contains($0.service) }?.name
+        let k = key(h, s.name, id.uuidString)
+        guard scanAll || profile != nil || h != nil || rows[k] != nil else { continue }
+        if rows[k] == nil || rows[k]!.name == "?" { rows[k, default: Row()].name = s.name.isEmpty ? (h?.name ?? "-") : s.name }
+        rows[k]!.id = id; rows[k]!.rssi = s.rssi; rows[k]!.profile = profile
+    }
+    if rows.isEmpty {
+        print("nothing found" + (scanAll ? "" : " that looks like a serial port (btconsole scan -a shows every device)"))
+        exit(1)
+    }
+    func pad(_ s: String, _ n: Int) -> String { s.padding(toLength: max(n, s.count), withPad: " ", startingAt: 0) }
+    print(pad("name", 24) + " " + pad("transports", 11) + " " + pad("address", 17) + " " + pad("LE ID", 36) + "  rssi  profile")
+    let sorted = rows.values.sorted { ($0.rssi ?? -999, $1.name.lowercased()) > ($1.rssi ?? -999, $0.name.lowercased()) }
+    for r in sorted {
+        let tr = [r.address != nil ? "rfcomm" : nil, r.id != nil ? "le" : nil].compactMap { $0 }.joined(separator: ",")
+        print(pad(r.name, 24) + " " + pad(tr, 11) + " " + pad(r.address ?? "-", 17) + " " + pad(r.id?.uuidString ?? "-", 36) + "  "
+              + (r.rssi.map { String(format: "%4d", $0) } ?? "   -") + "  \(r.profile ?? "-")")
+    }
     exit(0)
 }
-if args.first == "--list" || args.first == "-l" {
+
+func list() -> Never {
     print("\(hostsFile.path):")
     let hosts = readHosts()
     if hosts.isEmpty { print("  (none)") }
-    for h in hosts {
-        print("  \(h.name.padding(toLength: max(24, h.name.count), withPad: " ", startingAt: 0)) \(h.address)  channel \(h.channel ?? 22)")
-    }
+    for h in hosts { print("  " + h.line) }
     print("paired with this Mac (connect by name, or a unique part of it):")
     let paired = pairedDevices()
     if paired.isEmpty { print("  (none)") }
@@ -201,357 +494,216 @@ if args.first == "--list" || args.first == "-l" {
     }
     exit(0)
 }
-let probe = args.first == "--probe"
-if probe { args.removeFirst() }
-// --dmesg: the server's buffered kernel log first (serve --kmsg); a marker before the wake-up CR
-let dmesg = !probe && args.first != "ping" && (args.contains("-k") || args.contains("--dmesg"))
-if dmesg { args.removeAll { $0 == "-k" || $0 == "--dmesg" } }
-// -L LOCAL:REMOTE[/udp] (several), --forward-channel N: forward ports instead of a console (forward.swift)
-var forwardSpecs: [ForwardSpec] = []
-var forwardChannel = 23
-while let i = args.firstIndex(where: { $0 == "-L" || $0 == "--forward" || $0 == "--forward-channel" }) {
-    guard i + 1 < args.count else { fail(usage) }
-    if args[i] == "--forward-channel" {
-        guard let c = Int(args[i + 1]), (1...30).contains(c) else { fail("btconsole: --forward-channel \(args[i + 1]): 1-30") }
-        forwardChannel = c
-    } else {
-        guard let f = parseForward(args[i + 1]), forwardSpecs.count < 16 else {
-            fail("btconsole: -L \(args[i + 1]): LOCAL:REMOTE, LOCAL:REMOTE/udp or PORT (16 at most)")
+
+// ---- options ----
+
+// CFBundleShortVersionString of the Info.plist linked into the binary; the Makefile fills it in.
+let btconsoleVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "unknown"
+
+let usage = """
+    btconsole \(btconsoleVersion) (macOS client): a login console over Bluetooth, RFCOMM or LE
+
+    usage: btconsole [options] NAME|ADDRESS|ID [channel]  connect ("~." at the start of a line quits)
+           btconsole ping [--all] [-c N] NAME|ADDRESS|ID  is the console there? (--all: over each transport
+                                                         in turn; -c, --count: N rounds)
+           btconsole scan [-a] [-t SECONDS]           what an LE scan finds, and the paired devices (-a: all)
+           btconsole -L LOCAL:REMOTE[/udp] [-L ...] NAME|ADDRESS   forward ports to the box's localhost
+           btconsole --probe NAME|ADDRESS [channel]   send one CR, print what comes back for 8 s
+           btconsole -l, --list                       ~/.btconsole/hosts and the Mac's paired devices
+           btconsole --profiles                       the BLE serial adapters it knows
+           btconsole -V, --version
+    NAME is a name from ~/.btconsole/hosts, of a device paired with this Mac, or one a device advertises over
+    LE; what is found is added to the hosts file. ADDRESS is a Bluetooth address (RFCOMM, channel 22 unless
+    given), ID the UUID macOS gives an LE device (btconsole scan).
+    It tries RFCOMM and the box's L2CAP channel over LE, the one that won the last time first, and uses the
+    first that opens; the box's GATT service only if RFCOMM doesn't.
+    options:
+      --no-rfcomm, --no-ble  only the other
+      --no-channel         over LE, the GATT service, not the L2CAP channel
+      -k, --dmesg          a btconsole server run with --kmsg: start with the kernel log it has buffered,
+                           not only new messages
+      --no-cr              don't send a CR on connecting
+      -v, --verbose        say which attempt started when, which won, and why (also: BTCONSOLE_DEBUG=1)
+    a BLE serial adapter (these imply --no-rfcomm):
+      -p, --profile NAME   the adapter's kind (default: found by its services)
+      --service UUID --write UUID --notify UUID
+                           an adapter it doesn't know: its service and characteristics
+      -b, --baud N         Airconsole: set the serial line to N baud, 8N1
+      --raw                Airconsole: plain bytes, no Telnet
+      --pace MS            wait MS after each packet sent, for an adapter that drops pasted text
+    port forwarding, over RFCOMM:
+      -L LOCAL:REMOTE      listen on 127.0.0.1 port LOCAL and carry each connection (or each UDP sender)
+                           to port REMOTE on the box's localhost, as ssh -L does; /udp for UDP; PORT alone
+                           for the same port at both ends. The box's access list must give the port to this
+                           Mac (btconsole devices allow --forward). A console session can run next to it:
+                           btconsole NAME in another terminal.
+      --forward-channel N  the box's RFCOMM channel for it, if it isn't 23
+    """
+
+enum Mode { case connect, probe, ping, scan, forward }
+var mode = Mode.connect
+var noRFCOMM = false, noBLE = false, noChannel = false, leOnly = false
+var leOpts = LEOptions()
+var sendCR = true, dmesg = false, scanAll = false, scanSeconds = 8.0, pingCount = 1, pingAll = false
+var forwardSpecs: [ForwardSpec] = [], forwardChannel = 23
+var positional: [String] = []
+
+var args = Array(CommandLine.arguments.dropFirst())
+if args.isEmpty { fail(usage) }
+switch args[0] {
+case "-h", "--help": print(usage); exit(0)
+case "-V", "--version": print("btconsole \(btconsoleVersion) (macOS client)"); exit(0)
+case "-l", "--list": list()
+case "--profiles":
+    for p in profiles { print("\(p.name.padding(toLength: 11, withPad: " ", startingAt: 0)) \(p.what)\n            service \(p.service.uuidString.lowercased())") }
+    exit(0)
+case "scan": mode = .scan; args.removeFirst()
+case "ping": mode = .ping; args.removeFirst()
+default: break
+}
+var i = 0
+func value() -> String {
+    i += 1
+    guard i < args.count else { fail("btconsole: \(args[i - 1]) needs a value\n" + usage) }
+    return args[i]
+}
+while i < args.count {
+    let a = args[i]
+    switch a {
+    case "-v", "--verbose": verbose = true
+    case "-k", "--dmesg": dmesg = true
+    case "--no-cr": sendCR = false
+    case "--no-rfcomm": noRFCOMM = true
+    case "--no-ble": noBLE = true
+    case "--no-channel": noChannel = true
+    case "--probe" where mode == .connect: mode = .probe
+    case "-p", "--profile":
+        let n = value()
+        guard profiles.contains(where: { $0.name == n.lowercased() }) else { fail("btconsole: no profile \"\(n)\" (btconsole --profiles lists them)") }
+        leOpts.profile = n.lowercased(); leOnly = true
+    case "--service": leOpts.service = parseUUID(value()); leOnly = true
+    case "--write": leOpts.write = parseUUID(value()); leOnly = true
+    case "--notify": leOpts.notify = parseUUID(value()); leOnly = true
+    case "-b", "--baud":
+        guard let b = Int(value()), b > 0 else { fail("btconsole: --baud takes a number") }
+        leOpts.baud = b; leOnly = true
+    case "--raw": leOpts.raw = true; leOnly = true
+    case "--pace":
+        guard let p = Int(value()), (0...1000).contains(p) else { fail("btconsole: --pace takes 0 to 1000 (ms)") }
+        leOpts.paceMs = p; leOnly = true
+    case "-L", "--forward":
+        let v = value()
+        guard let f = parseForward(v), forwardSpecs.count < 16 else {
+            fail("btconsole: -L \(v): LOCAL:REMOTE, LOCAL:REMOTE/udp or PORT (16 at most)")
         }
         forwardSpecs.append(f)
+    case "--forward-channel":
+        let v = value()
+        guard let c = Int(v), (1...30).contains(c) else { fail("btconsole: --forward-channel \(v): 1-30") }
+        forwardChannel = c
+    case "-a" where mode == .scan, "--all" where mode == .scan: scanAll = true
+    case "-t" where mode == .scan, "--time" where mode == .scan:
+        guard let t = Double(value()), t > 0 else { fail("btconsole: --time takes a number of seconds") }
+        scanSeconds = t
+    case "--all" where mode == .ping: pingAll = true
+    case "-c" where mode == .ping, "--count" where mode == .ping:
+        guard let n = Int(value()), n > 0 else { fail("btconsole: --count takes a number, 1 or more") }
+        pingCount = n
+    default:
+        if a.hasPrefix("-") { fail(usage) }
+        positional.append(a)
     }
-    args.removeSubrange(i...(i + 1))
+    i += 1
 }
-if !forwardSpecs.isEmpty && (probe || dmesg || args.first == "ping" || args.count != 1) { fail(usage) }
-let pingMode = args.first == "ping"
-var pingCount = 1
-if pingMode {
-    args.removeFirst()
-    if args.first == "-c" || args.first == "--count", args.count > 1, let n = Int(args[1]), n > 0 { pingCount = n; args.removeFirst(2) }
+if verbose { setenv("BTCONSOLE_DEBUG", "1", 1) }   // for forward.swift
+if !forwardSpecs.isEmpty {
+    guard mode == .connect, !dmesg else { fail(usage) }
+    mode = .forward
 }
-guard let who = args.first, !who.hasPrefix("-"), args.count <= 2 else { fail(usage) }
-let channelArg = args.count > 1 ? Int(args[1]) : nil
-var channel = channelArg ?? 22
-var address = who
-
-// Resolve WHO: an address, a name from ~/.btconsole/hosts, or a paired device's name
-// (exact, or a unique part of 3+ characters), which is then saved to the hosts file.
-if !isAddress(who) {
-    if let h = readHosts().first(where: { $0.name.lowercased() == who.lowercased() }) {
-        address = h.address
-        if let c = h.channel { channel = channelArg ?? c }
-    } else {
-        let paired = pairedDevices()
-        var matches = paired.filter { ($0.name ?? "").lowercased() == who.lowercased() }
-        if matches.isEmpty && who.count >= 3 {
-            matches = paired.filter { ($0.name ?? "").lowercased().contains(who.lowercased()) }
-        }
-        if matches.count > 1 {
-            fail("btconsole: \"\(who)\" matches several paired devices: " + matches.map { $0.name ?? "?" }.joined(separator: ", "))
-        }
-        guard let d = matches.first, let a = d.addressString else {
-            fail("btconsole: don't know \"\(who)\": not an address, not in ~/.btconsole/hosts, not a paired device\n  (btconsole --list shows what is known)")
-        }
-        address = linuxAddress(a)
-        FileHandle.standardError.write("[btconsole] \(who): \(d.name ?? "?") (\(address))\n".data(using: .utf8)!)
-        saveHost(who, address, channel, comment: d.name ?? "")
+if leOpts.service != nil || leOpts.write != nil || leOpts.notify != nil {
+    guard leOpts.service != nil, leOpts.write != nil || leOpts.notify != nil else {
+        fail("btconsole: --service goes with --write and --notify (one of them, if it's the same characteristic)")
     }
+    leOpts.write = leOpts.write ?? leOpts.notify
+    leOpts.notify = leOpts.notify ?? leOpts.write
 }
-guard (1...30).contains(channel) else { fail("btconsole: channel must be 1-30") }
-let channelID = BluetoothRFCOMMChannelID(UInt8(channel))
+if noBLE && (noRFCOMM || leOnly) { fail("btconsole: --no-ble with --no-rfcomm, or with an option for a BLE adapter, leaves nothing") }
+if (mode == .probe || mode == .forward) && (noRFCOMM || leOnly) { fail("btconsole: --probe and -L go over RFCOMM") }
 
-guard let device = IOBluetoothDevice(addressString: address.replacingOccurrences(of: ":", with: "-")) else {
-    fail("btconsole: bad address \(address)")
-}
-let console = Console(probe: probe)
-let verbose = ProcessInfo.processInfo.environment["BTCONSOLE_DEBUG"] != nil
-func dbg(_ m: String) { if verbose { FileHandle.standardError.write("[btconsole] \(m)\r\n".data(using: .utf8)!) } }
-
-var opener: Opener?   // the open in progress (the IOBluetooth callbacks don't keep it alive)
-
-// The SDP query, with a watchdog. On a first connection macOS can run the query on the wire (btmon on the
-// server shows it complete in under a second) and never call sdpQueryComplete: it seems to merge ours with its
-// own lookup of a newly connected device. So while waiting, check the device: if its service records were
-// updated after we asked, the query is done; if the link has been up for 1.5 s with no answer, ask again
-// (a query on a link that is already up answers at once). Gives up after 15 s.
-var sdpGeneration = 0
-func startSDP() {
-    sdpGeneration += 1
-    let gen = sdpGeneration, asked = Date()
-    var queries = 0, connectedSince: Date?, lastQuery = asked
-    func query() {
-        queries += 1; lastQuery = Date()
-        let q = device.performSDPQuery(console)
-        dbg(String(format: "performSDPQuery (query %d): 0x%08x", queries, q))
-        if q != kIOReturnSuccess { console.onSDP?(q) }
-    }
-    query()
-    Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { t in
-        guard gen == sdpGeneration, console.onSDP != nil else { t.invalidate(); return }
-        let now = Date()
-        if let u = device.getLastServicesUpdate(), u >= asked {
-            dbg("SDP: no callback, but the device's services were updated: carrying on")
-            t.invalidate(); console.onSDP?(kIOReturnSuccess); return
-        }
-        if device.isConnected() {
-            if connectedSince == nil { connectedSince = now; dbg("SDP: link up, no answer yet") }
-        } else { connectedSince = nil }
-        if let c = connectedSince, now.timeIntervalSince(c) >= 1.5, now.timeIntervalSince(lastQuery) >= 1.5, queries < 3 {
-            dbg("SDP: no answer 1.5 s after the link came up: asking again")
-            query()
-        } else if now.timeIntervalSince(asked) >= 15 {
-            t.invalidate(); console.onSDP?(kIOReturnTimeout)
-        }
-    }
+if mode == .scan {
+    guard positional.isEmpty else { fail(usage) }
+    scan()
+    RunLoop.main.run()
 }
 
-// Opening the RFCOMM channel, retrying only when that is safe: after the open fails outright, or after the
-// link drops. Never on a timer: a retry while the first open is still being set up (about 1.2 s on a first
-// connection) left macOS reporting the open on a channel object that carried nothing, and the first write
-// blocked the run loop for good. A stall before the open was the SDP callback (see startSDP), not the open.
-final class Opener: NSObject {
-    let device: IOBluetoothDevice, channelID: BluetoothRFCOMMChannelID
-    let announce: Bool   // say so on stderr when retrying (sessions; ping only reports the total time)
-    let maxAttempts = 4
-    var attempts = 0, finished = false
-    var tries: [IOBluetoothRFCOMMChannel] = []
-    var notes: [IOBluetoothUserNotification] = []
-    var done: (IOReturn, IOBluetoothRFCOMMChannel?) -> Void = { _, _ in }
-
-    init(_ device: IOBluetoothDevice, _ channelID: BluetoothRFCOMMChannelID, announce: Bool) {
-        self.device = device; self.channelID = channelID; self.announce = announce
-    }
-
-    func start(_ done: @escaping (IOReturn, IOBluetoothRFCOMMChannel?) -> Void) {
-        self.done = done
-        console.onOpen = { [unowned self] status, ch in self.completed(status, ch) }
-        if let n = device.register(forDisconnectNotification: self, selector: #selector(linkDropped(_:device:))) { notes.append(n) }
-        attempt()
-    }
-
-    func attempt() {
-        attempts += 1
-        var ch: IOBluetoothRFCOMMChannel?
-        let st = device.openRFCOMMChannelAsync(&ch, withChannelID: channelID, delegate: console)
-        dbg(String(format: "openRFCOMMChannelAsync(channel %d), attempt %d: 0x%08x", Int(channelID), attempts, st))
-        if let ch = ch { tries.append(ch); console.pending = ch }
-        if st != kIOReturnSuccess { completed(st, ch) }
-    }
-
-    func retry(_ why: String) {
-        guard !finished else { return }
-        guard attempts < maxAttempts else {
-            finish(kIOReturnTimeout, nil); return
-        }
-        dbg("retrying: \(why)")
-        if announce { FileHandle.standardError.write("[btconsole] \(why); trying again\r\n".data(using: .utf8)!) }
-        attempt()
-    }
-
-    @objc func linkDropped(_ note: IOBluetoothUserNotification, device: IOBluetoothDevice) {
-        guard !finished else { return }
-        dbg("link dropped")
-        retry("the link dropped")
-    }
-
-    func completed(_ status: IOReturn, _ ch: IOBluetoothRFCOMMChannel?) {
-        guard !finished else { return }   // a superseded attempt reporting late: the same channel, leave it
-        dbg(String(format: "open complete: 0x%08x", status))
-        if status == kIOReturnSuccess, let ch = ch { finish(status, ch); return }
-        if let ch = ch, ch !== tries.last { return }   // an attempt we already gave up on
-        guard attempts < maxAttempts else { finish(status, nil); return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [self] in
-            retry(String(format: "the open failed (0x%08x)", status))
-        }
-    }
-
-    func finish(_ status: IOReturn, _ ch: IOBluetoothRFCOMMChannel?) {
-        finished = true
-        notes.forEach { $0.unregister() }; notes = []
-        tries = []
-        console.pending = nil
-        done(status, ch)
-    }
+guard let who = positional.first, positional.count <= (mode == .forward ? 1 : 2) else { fail(usage) }
+var target = resolve(who, leOnly: leOnly || noRFCOMM)
+if positional.count > 1 {
+    guard let c = Int(positional[1]), (1...30).contains(c) else { fail("btconsole: channel must be 1-30") }
+    target.channel = c
 }
-dbg("device \(device.addressString ?? "?") name=\(device.name ?? "?") paired=\(device.isPaired()) connected=\(device.isConnected())")
+if target.profile != nil { leOnly = true }   // a serial adapter: LE only, through its service
+if noBLE && leOnly { fail("btconsole: \(who) is a BLE serial adapter (profile= in ~/.btconsole/hosts), and --no-ble leaves nothing") }
+if mode == .probe { noBLE = true }
+if leOpts.profile == nil, let p = target.profile, profiles.contains(where: { $0.name == p }) { leOpts.profile = p }
+var race: Race?
 
 // btconsole -L: listen now; open channels once the SDP query is done (macOS wants one first, as for RFCOMM)
-if !forwardSpecs.isEmpty {
-    let forwarder = Forwarder(device: device, name: who, channel: forwardChannel)
+if mode == .forward {
+    guard let c = target.classic else { fail("btconsole: -L: no Bluetooth address known for \"\(who)\" (btconsole --list)") }
+    let dev = device(c)
+    let forwarder = Forwarder(device: dev, name: who, channel: forwardChannel)
     signal(SIGPIPE, SIG_IGN)
     forwarder.listen(forwardSpecs)
-    console.onSDP = { status in
-        console.onSDP = nil
-        dbg(String(format: "SDP query complete: 0x%08x", status))
-        if status != kIOReturnSuccess {
-            FileHandle.standardError.write(String(format: "[btconsole] no SDP answer from %@ (0x%08x): trying anyway\n", who, status).data(using: .utf8)!)
+    let sdp = RFCOMMLink(dev, channel: forwardChannel)
+    DispatchQueue.main.async {
+        sdp.querySDP { status in
+            dbg(String(format: "SDP query complete: 0x%08x", status))
+            if status != kIOReturnSuccess {
+                err(String(format: "[btconsole] no SDP answer from %@ (0x%08x): trying anyway\n", who, status))
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { forwarder.start() }   // not inside the callback
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { forwarder.start() }   // not inside the callback
     }
-    DispatchQueue.main.async { startSDP() }
     RunLoop.main.run()
 }
 
-// "btconsole ping": SDP query (is the box there?), open the channel, send the ping marker, wait for the
-// pong line. The server answers it without starting a login (see ping_check in src/btconsole.c).
-if pingMode {
-    let marker: [UInt8] = Array("\u{1b}]btconsole;ping\u{07}".utf8)
-    var round = 0, pongs = 0
-    var connects: [Int] = []
-    func ms(_ since: Date) -> Int { Int(Date().timeIntervalSince(since) * 1000) }
-    func describe(_ line: String) -> String {
-        var kv: [String: String] = [:]
-        for f in line.split(separator: " ") { let p = f.split(separator: "=", maxSplits: 1); if p.count == 2 { kv[String(p[0])] = String(p[1]) } }
-        let host = kv["host"] ?? "?"
-        if kv["enrolled"] == "no" { return "host \(host) (this Mac isn't enrolled: it gets a passkey prompt first)" }
-        var up = "?"
-        if let u = Int(kv["uptime"] ?? ""), u >= 0 {
-            up = u >= 86400 ? "\(u / 86400)d \(u % 86400 / 3600)h" : u >= 3600 ? "\(u / 3600)h \(u % 3600 / 60)m" : "\(u / 60)m"
+if mode == .probe && target.classic == nil { fail("btconsole: --probe: no Bluetooth address known for \"\(who)\" (btconsole --list)") }
+let first = newRace(announce: mode != .ping)
+if first.rf == nil && first.le == nil {
+    fail(target.entry == nil ? "btconsole: \(who): an address is for RFCOMM, an ID for LE"
+        : "btconsole: don't know \"\(who)\": not in ~/.btconsole/hosts, not a paired device\n  (btconsole --list shows what is known)")
+}
+
+if mode == .ping {
+    if pingAll {
+        if first.rf != nil { pingWays.append(.rfcomm) }
+        if first.le != nil || (target.le != nil || !target.scanNames.isEmpty) && !noBLE {
+            if !noChannel && !leOnly { pingWays.append(.l2cap) }
+            pingWays.append(.gatt)
         }
-        let n = Int(kv["sessions"] ?? "") ?? -1
-        return "host \(host), btconsole \(kv["version"] ?? "?"), up \(up), \(n) session\(n == 1 ? "" : "s") open"
+    } else {
+        pingWays = [nil]
     }
-    func pingRound() {
-        round += 1
-        let mine = round
-        var done = false
-        func finish(_ ok: Bool, _ line: String) {
-            guard !done, mine == round else { return }
-            done = true
-            print(line)
-            if ok { pongs += 1 }
-            console.channel?.close(); console.channel = nil
-            if round < pingCount {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { pingRound() }
-            } else {
-                if pingCount > 1 {
-                    var s = "\(pingCount) pings, \(pongs) pongs"
-                    if !connects.isEmpty { s += ", connect min/avg/max \(connects.min()!)/\(connects.reduce(0, +) / connects.count)/\(connects.max()!) ms" }
-                    print(s)
-                }
-                exit(pongs > 0 ? 0 : 1)
-            }
-        }
-        let t0 = Date()
-        var sdpMs = 0, t1 = Date(), t2 = Date()
-        console.received = Data()
-        func opened(_ status: IOReturn, _ opened: IOBluetoothRFCOMMChannel?) {
-            t2 = Date()
-            guard status == kIOReturnSuccess, let opened = opened else {
-                finish(false, String(format: "%@ (%@): the box answers (SDP in %d ms), but channel %d doesn't open: 0x%08x", who, address, sdpMs, Int(channelID), status))
-                return
-            }
-            console.channel = opened
-            print("connected to \(who) (\(address)) channel \(channelID) in \(Int(t2.timeIntervalSince(t1) * 1000)) ms (SDP \(sdpMs) ms)")
-            console.send(marker)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-                let got = String(decoding: console.received, as: UTF8.self)
-                finish(false, got.contains("too many sessions")
-                    ? "  btconsole answers, but all its sessions are in use"
-                    : "  no pong within 3 s: an older btconsole, or another service on that channel")
-            }
-        }
-        console.onSDP = { status in
-            console.onSDP = nil
-            sdpMs = ms(t0)
-            guard status == kIOReturnSuccess else {
-                finish(false, String(format: "no answer from %@ (%@): SDP query failed: 0x%08x (out of range, switched off, or not connectable)", who, address, status))
-                return
-            }
-            // as for a session: not from inside the IOBluetooth callback
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                t1 = Date()
-                opener = Opener(device, channelID, announce: false)
-                opener!.start(opened)
-            }
-        }
-        console.onData = {
-            // bytes, not String: Swift counts "\r\n" as one Character, so a search for "\n" misses it
-            let got = [UInt8](console.received), tag = Array("btconsole-pong".utf8)
-            guard got.count >= tag.count,
-                  let start = (0...(got.count - tag.count)).first(where: { Array(got[$0..<($0 + tag.count)]) == tag }),
-                  let nl = got[start...].firstIndex(of: 10) else { return }
-            let line = String(decoding: got[start..<nl], as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            let connect = Int(t2.timeIntervalSince(t1) * 1000)
-            connects.append(connect)
-            var local = LinkInfo()
-            local.le = 0
-            local.encrypted = device.getEncryptionMode() == 0 ? 0 : 1   // kEncryptionDisabled
-            finish(true, "  pong in \(ms(t2)) ms: \(describe(line))" + linkPingLines(line, local))
-        }
-        console.onClosed = {
-            console.onData?()   // the pong may have come in with the close
-            if console.channel != nil && !done {
-                finish(false, "  closed without a pong")
-            }
-        }
-        startSDP()
-    }
-    console.ping = true
-    DispatchQueue.main.async { pingRound() }
+    DispatchQueue.main.async { pingNextWay() }
     RunLoop.main.run()
 }
 
-// Once the channel is open: probe, or bridge the terminal.
-func start(_ opened: IOBluetoothRFCOMMChannel) {
-    console.channel = opened
-    if probe {
-        console.send([13])
-        DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
-            print("received: \(String(decoding: console.received, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))")
-            opened.close()
-            exit(0)
-        }
-        return
-    }
-    FileHandle.standardError.write("[btconsole] connected to \(address) channel \(channelID); ~. to quit\r\n".data(using: .utf8)!)
-    console.link.local.le = 0
-    console.link.local.encrypted = device.getEncryptionMode() == 0 ? 0 : 1   // kEncryptionDisabled; without a report only (withReport)
-    dbg("encryption mode \(device.getEncryptionMode())")
-    if isatty(STDIN_FILENO) != 0 {
-        tcgetattr(STDIN_FILENO, &savedTermios); termiosSaved = true
-        var raw = savedTermios
-        cfmakeraw(&raw)
-        tcsetattr(STDIN_FILENO, TCSANOW, &raw)
-        restoreTerminalOnSignals()
-    }
-    if dmesg { console.send(Array("\u{1b}]btconsole;kmsg-replay\u{07}".utf8)) }
-    console.send([13])
-    signal(SIGWINCH, SIG_IGN)
-    winchSource = DispatchSource.makeSignalSource(signal: SIGWINCH, queue: .main)
-    winchSource?.setEventHandler { if console.mode2048, let r = sizeReport(48) { console.send(r) } }
-    winchSource?.resume()
-    startKeyboard(send: { console.send($0) },
-                  quit: {
-                      restoreTerminal()
-                      FileHandle.standardError.write("\r\n[btconsole] closed\r\n".data(using: .utf8)!)
-                      opened.close()
-                      exit(0)
-                  },
-                  end: { opened.close(); restoreTerminal(); exit(0) })
-}
-
-// Open asynchronously, from the running run loop. On macOS 26 openRFCOMMChannelSync called before the run loop
-// runs fails at once with kIOReturnError (0xe00002bc) without ever reaching bluetoothd; the async open works.
-// Query the device's services first: on macOS 26 an RFCOMM open only completes after an SDP query in this process.
-console.onSDP = { status in
-    dbg(String(format: "SDP query complete: 0x%08x", status))
-    console.onSDP = nil
-    // Not from inside the IOBluetooth callback: an open issued there is accepted but never sent.
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-        opener = Opener(device, channelID, announce: !probe)
-        opener!.start { status, opened in
-            guard status == kIOReturnSuccess, let opened = opened else {
-                FileHandle.standardError.write(String(format: "btconsole: open RFCOMM channel %d on %@ failed: 0x%08x\n",
-                                                      Int(channelID), address, status).data(using: .utf8)!)
-                exit(1)
+var session: Session?
+race = first
+DispatchQueue.main.async {
+    first.run(last: target.last, ms: target.ms) { link, ms, why in
+        guard let link = link else {
+            if target.classic == nil && target.le == nil && target.entry != nil {
+                fail("btconsole: don't know \"\(who)\": not in ~/.btconsole/hosts, not a paired device, not seen in a scan\n"
+                     + "  (btconsole scan shows what is in range)", 1)
             }
-            start(opened)
+            fail("btconsole: no connection to \(who): \(why)", 1)
         }
+        remember(link, ms, raced: first.both)
+        if mode == .probe { probe(link); return }
+        session = Session(link)
+        session!.start()
     }
-}
-DispatchQueue.main.async { startSDP() }
-DispatchQueue.main.asyncAfter(deadline: .now() + 30) {
-    if console.channel == nil { FileHandle.standardError.write("btconsole: no RFCOMM connection within 30 s\n".data(using: .utf8)!); exit(1) }
 }
 RunLoop.main.run()

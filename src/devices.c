@@ -186,7 +186,7 @@ static int no_bluetoothd(void)
 	return !owned;
 }
 
-/* Only btconsole has the daemon's control socket (control.c); bleconsole lists, and no more. */
+/* The daemon's control socket (control.c); weak, so that the unit tests link without it. */
 int control_request(const char *given, const char *line, char *why, size_t len) __attribute__((weak));
 int control_read_line(int fd, char *buf, size_t len) __attribute__((weak));
 int control_daemon(void) __attribute__((weak));

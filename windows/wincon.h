@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * The Windows clients' side of the terminal, shared by btconsole.c and bleconsole.c: the console in
+ * The Windows client's side of the terminal, for both of btconsole.c's transports: the console in
  * its VT modes, the keyboard thread with "~.", terminal size (src/term.h).
  */
 #ifndef BTCONSOLE_WINCON_H
