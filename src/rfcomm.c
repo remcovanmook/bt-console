@@ -492,7 +492,7 @@ static void on_accept(int fd, short revents, void *ud)
 	if (getsockname(nsk, (struct sockaddr *)&laddr, &llen) < 0)
 		laddr.rc_bdaddr = bt_addr_any;
 	link_describe(link, sizeof(link), opt.storage, -1, &laddr.rc_bdaddr, &raddr.rc_bdaddr, 0, -1);
-	session_start(nsk, peer, link, "rfcomm");
+	session_start(nsk, peer, link, T_RFCOMM);
 	close(nsk);
 }
 

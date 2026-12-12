@@ -15,7 +15,7 @@ DBUS      ?= 1
 # What btconsole and bleconsole share: sessions, the terminal loop, the enrolment passkey.
 COMMON    := src/access.c src/console.c src/enrol.c src/kmsg.c src/link.c src/linkreport.c src/mgclient.c src/session.c src/sha512crypt.c src/term.c src/util.c
 # pairing and devices: over D-Bus with bluetoothd, or without it through minigatt (DBUS=0: only that)
-SRCS      := src/btconsole.c src/serve.c src/rfcomm.c src/control.c src/ev.c src/adapter.c src/pairing.c src/devices.c $(COMMON)
+SRCS      := src/btconsole.c src/serve.c src/rfcomm.c src/control.c src/ev.c src/adapter.c src/peers.c src/links.c src/pairing.c src/devices.c $(COMMON)
 BLE_SRCS  := src/bleconsole.c src/gatt.c src/telnet.c src/devices.c $(COMMON)
 ifeq ($(DBUS),1)
 BLE_SRCS  += src/blescan.c src/bleserve.c src/blebridge.c
@@ -133,13 +133,18 @@ uninstall:
 	for f in btconsole btconsole-pairing bleconsole minigatt; do rm -f $(DESTDIR)$(RUNIT_SVDIR)/$$f/run $(DESTDIR)$(RUNIT_SVDIR)/$$f/log/run; done
 
 # Unit tests (no Bluetooth needed); tests/ble.sh is the end-to-end test of bleconsole.
-check: tests/kmsg-test
+check: tests/kmsg-test tests/peers-test
 	tests/kmsg-test
+	tests/peers-test
 
 tests/kmsg-test: tests/kmsg-test.c src/kmsg.c src/kmsg.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ tests/kmsg-test.c src/kmsg.c
 
+# the peer table against a fake loop and backend (tests/peers-test.c)
+tests/peers-test: tests/peers-test.c src/peers.c $(HDRS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $(LDFLAGS) -o $@ tests/peers-test.c src/peers.c
+
 clean:
-	rm -f btconsole bleconsole minigatt btconsole.service.tmp tests/kmsg-test
+	rm -f btconsole bleconsole minigatt btconsole.service.tmp tests/kmsg-test tests/peers-test
 
 .PHONY: all check install install-bin install-systemd install-procd install-openrc install-sysvinit install-runit install-sdp uninstall clean

@@ -32,6 +32,7 @@
 #include "daemon.h"
 #include "enrol.h"
 #include "ev.h"
+#include "peers.h"
 #include "util.h"
 
 #define MAX_CLIENTS	8
@@ -118,7 +119,7 @@ static void request(struct client *c, char *line)
 	} else if (!strcmp(line, "status") && c->status) {
 		say(c, "btconsole " VERSION " pid=%d", (int)getpid());
 		rfcomm_status(say, c);
-		sessions_status(say, c);
+		peers_status(say, c);
 	} else if (!c->root && c->status) {
 		say(c, "error %s: only root may ask that", line);
 	} else if (!strcmp(line, "reload")) {
@@ -134,7 +135,7 @@ static void request(struct client *c, char *line)
 			logmsg("reload: %s", h.lines[i]);
 		}
 	} else if (!strcmp(line, "drop") && arg && str2ba(arg, &ba) == 0) {
-		say(c, "dropped %s sessions=%d", arg, sessions_drop(arg));
+		say(c, "dropped %s sessions=%d", arg, peers_drop(arg));
 	} else if (!strcmp(line, "drop")) {
 		say(c, "error drop: give a device's address");
 	} else if (!strcmp(line, "pair") || !strcmp(line, "remove")) {

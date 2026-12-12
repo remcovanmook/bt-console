@@ -22,6 +22,8 @@
 #include "daemon.h"
 #include "ev.h"
 #include "kmsg.h"
+#include "links.h"
+#include "peers.h"
 #include "session.h"
 #include "util.h"
 
@@ -323,83 +325,38 @@ static void apply_session_options(void)
 
 /* ---- sessions ---- */
 
-static struct sess {
-	pid_t pid;
-	char peer[18];
-	const char *transport;
-	long started;
-} sess[MAX_SESSIONS_LIMIT];
-static int n_sess;
-
-int sessions_open(void)
+pid_t session_start(int sk, const char *peer, const char *link, enum transport t)
 {
-	return n_sess;
-}
-
-pid_t session_start(int sk, const char *peer, const char *link, const char *transport)
-{
+	char why[128];
 	pid_t pid;
 
-	if (n_sess >= opt.max_sessions) {
-		static const char msg[] = "\r\nbtconsole: too many sessions\r\n";
+	if (peers_may_start(peer, t, why, sizeof(why)) < 0) {
+		char msg[200];
 
-		logmsg("%s: refused, %d sessions open", peer, n_sess);
-		write_all(sk, msg, sizeof(msg) - 1);
+		logmsg("%s: refused on %s: %s", peer, transport_name(t), why);
+		snprintf(msg, sizeof(msg), "\r\nbtconsole: refused: %s\r\n", why);
+		write_all(sk, msg, strlen(msg));
 		return -1;
 	}
 	pid = fork();
 	if (pid == 0) {
 		ev_close_all();	/* the listeners, the control socket, the signalfd, ... */
-		session(sk, peer, link, opt.command, n_sess);
+		session(sk, peer, link, opt.command, peers_sessions());
 	}
 	if (pid < 0) {
 		logmsg("fork: %s", strerror(errno));
 		return -1;
 	}
-	sess[n_sess].pid = pid;
-	snprintf(sess[n_sess].peer, sizeof(sess[n_sess].peer), "%s", peer);
-	sess[n_sess].transport = transport;
-	sess[n_sess].started = now_ms();
-	n_sess++;
+	peers_session_started(peer, t, pid);
 	return pid;
 }
 
 static void reap(void)
 {
 	pid_t pid;
-	int i;
 
 	while ((pid = waitpid(-1, NULL, WNOHANG)) > 0)
-		for (i = 0; i < n_sess; i++)
-			if (sess[i].pid == pid) {
-				sess[i] = sess[--n_sess];
-				break;
-			}
-}
-
-int sessions_drop(const char *peer)
-{
-	int i, n = 0;
-
-	for (i = 0; i < n_sess; i++)
-		if (!strcasecmp(sess[i].peer, peer)) {
-			kill(sess[i].pid, SIGTERM);	/* it hangs up its command, then the link */
-			n++;
-		}
-	if (n)
-		logmsg("%s: ending %d session%s, as asked", peer, n, n > 1 ? "s" : "");
-	return n;
-}
-
-void sessions_status(say_fn say, void *ud)
-{
-	long now = now_ms();
-	int i;
-
-	say(ud, "sessions open=%d max=%d", n_sess, opt.max_sessions);
-	for (i = 0; i < n_sess; i++)
-		say(ud, "session pid=%d peer=%s transport=%s age=%lds", (int)sess[i].pid, sess[i].peer,
-		    sess[i].transport, (now - sess[i].started) / 1000);
+		peers_session_ended(pid);
 }
 
 /* ---- reloading ---- */
@@ -456,7 +413,7 @@ int daemon_reload(say_fn say, void *ud)
 
 	if (opt.max_sessions != old.max_sessions) {
 		say(ud, "max-sessions: %d (was %d)%s", opt.max_sessions, old.max_sessions,
-		    n_sess > opt.max_sessions ? "; the sessions open go on" : "");
+		    peers_sessions() > opt.max_sessions ? "; the sessions open go on" : "");
 		changes++;
 	}
 	if (opt.idle_ms != old.idle_ms) {
@@ -530,6 +487,7 @@ static void on_signal(int fd, short revents, void *ud)
 
 int serve_main(int argc, char **argv)
 {
+	static const struct peers_env env = { links_disconnect, kill };
 	char err[256];
 	sigset_t sigs;
 	int help, sfd, i;
@@ -559,6 +517,8 @@ int serve_main(int argc, char **argv)
 	signal(SIGPIPE, SIG_IGN);
 	ev_add(sfd, POLLIN, on_signal, NULL);
 
+	peers_init(&env);
+	links_start();
 	if (!opt.rfcomm)
 		logmsg("no transport to offer the console on (--no-rfcomm)");
 	if (rfcomm_start() < 0)
@@ -573,9 +533,9 @@ int serve_main(int argc, char **argv)
 	 * Hang up the sessions; each hangs up its command on the pty. Only them: the process group
 	 * can be a supervisor's (runsv), which a kill(0) would take down too.
 	 */
-	for (i = 0; i < n_sess; i++)
-		kill(sess[i].pid, SIGTERM);
+	peers_kill_all(SIGTERM);
 	rfcomm_stop();
+	links_stop();
 	control_stop();
 	return 0;
 }

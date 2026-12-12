@@ -40,20 +40,19 @@ extern struct options opt;
 /* btconsole serve [options] [-- command]: argv[0] is "serve". */
 int serve_main(int argc, char **argv);
 
+enum bearer { BEARER_CLASSIC, BEARER_LE, N_BEARERS };
+enum transport { T_RFCOMM, T_CHANNEL, T_SERVICE, N_TRANSPORTS };
+
 /* What a reload or a request answers, a line at a time (control.c gives the client's). */
 typedef void (*say_fn)(void *ud, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 
-/* ---- sessions (serve.c), on every transport together ---- */
+/* ---- sessions (serve.c; the peer table, peers.h, keeps them) ---- */
 
-int sessions_open(void);
 /*
- * Start a session on sk for peer, unless --max-sessions are open: its process, or -1 (then sk
- * has been told why). The caller closes sk either way.
+ * Start a session on sk for peer, if the peer table allows it: its process, or -1 (then sk has
+ * been told why). The caller closes sk either way.
  */
-pid_t session_start(int sk, const char *peer, const char *link, const char *transport);
-/* End the sessions of one device; how many there were. */
-int sessions_drop(const char *peer);
-void sessions_status(say_fn say, void *ud);
+pid_t session_start(int sk, const char *peer, const char *link, enum transport t);
 
 /* Re-read the configuration and apply what changed; 0, or -1 if it didn't parse (nothing changed). */
 int daemon_reload(say_fn say, void *ud);
