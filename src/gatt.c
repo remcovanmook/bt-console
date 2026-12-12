@@ -330,9 +330,12 @@ static size_t att_other(struct gatt *g, const uint8_t *pdu, size_t n)
 		rsp[1] = ATT_MAX_MTU & 0xff;
 		rsp[2] = ATT_MAX_MTU >> 8;
 		att_write(g, rsp, 3);
-		if (n >= 3 && (pdu[1] | pdu[2] << 8) >= ATT_DEFAULT_MTU && (pdu[1] | pdu[2] << 8) < g->mtu &&
-		    g->mtu == ATT_DEFAULT_MTU)
-			g->mtu = ATT_DEFAULT_MTU;
+		/* the link's MTU is the smaller of the two: the far end's, if it asks for less */
+		if (n >= 3 && (pdu[1] | pdu[2] << 8) >= ATT_DEFAULT_MTU && (pdu[1] | pdu[2] << 8) < g->mtu) {
+			g->mtu = pdu[1] | pdu[2] << 8;
+			if (g->chunk > (size_t)g->mtu - 3)
+				g->chunk = g->mtu - 3;
+		}
 		return 0;
 	}
 	/* Requests have an even opcode below 0x40 and want an answer; commands (bit 6) don't. */
