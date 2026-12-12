@@ -1,5 +1,5 @@
 #!/bin/sh
-# A static libbasu (sd-bus without systemd), which btconsole and bleconsole link in.
+# A static libbasu (sd-bus without systemd), which btconsole links in.
 #
 #   tools/basu.sh PREFIX [CROSS_FILE]    into PREFIX/lib/libbasu.a and PREFIX/include/basu
 #

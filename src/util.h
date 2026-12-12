@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* Small things btconsole and bleconsole both use. */
+/* Small things the server and the client both use. */
 #ifndef BTCONSOLE_UTIL_H
 #define BTCONSOLE_UTIL_H
 
