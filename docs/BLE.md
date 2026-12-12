@@ -44,7 +44,7 @@ btconsole scan                  # paired devices, and BLE serial adapters in ran
 btconsole nanopi                # by name, or a unique part of it
 btconsole AA:BB:CC:DD:EE:FF     # by address (-r: it is a random address, LE only)
 btconsole --no-rfcomm nanopi    # LE only; --no-channel: through the service
-btconsole ping --all nanopi     # a pong over each transport in turn (a serial adapter doesn't answer)
+btconsole ping --all nanopi     # a pong over each transport in turn (Linux and macOS; a serial adapter doesn't answer)
 btconsole --dmesg nanopi        # a server run with --kmsg: the buffered kernel log first
 ```
 

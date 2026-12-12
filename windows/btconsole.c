@@ -4,7 +4,7 @@
  * adapter, and use it as a terminal, in Windows Terminal or the console host (Windows 10 1809 or later).
  *
  *   btconsole [options] NAME|ADDRESS [channel]   "~." at the start of a line quits
- *   btconsole ping [--all] [-c N] NAME|ADDRESS   is the console there? (no login)
+ *   btconsole ping [-c N] NAME|ADDRESS           is the console there? (no login)
  *   btconsole -L LOCAL:REMOTE[/udp] NAME         forward ports to the box's localhost (forward.c)
  *   btconsole scan, btconsole --list             the devices Windows knows; and the hosts file
  *
@@ -603,17 +603,17 @@ done:
 
 /*
  * Which transports to try: T_RFCOMM and T_GATT bits; 0 having said why there are none. The GATT
- * service only where RFCOMM isn't one, unless EACH (ping --all): an LE link Windows opens to a box
- * it paired over classic only is unencrypted and refused, and when it drops, bluetoothd on the box
+ * service only where RFCOMM isn't one, ping --all included: an LE link Windows opens to a box it
+ * paired over classic only is unencrypted and refused, and when it drops, bluetoothd on the box
  * forgets the device, classic key and all.
  */
-static int candidates(const char *who, const struct opts *o, const struct target *t, int each)
+static int candidates(const char *who, const struct opts *o, const struct target *t)
 {
 	int m = 0;
 
 	if (t->classic[0] && !o->no_rfcomm)
 		m |= 1 << T_RFCOMM;
-	if (t->le >= 0 && !o->no_ble && (each || !m))
+	if (t->le >= 0 && !o->no_ble && !m)
 		m |= 1 << T_GATT;
 	if (m)
 		return m;
@@ -725,7 +725,7 @@ static int sdp_ping(const char *address, int *records)
 }
 
 /*
- * Open a link over the transport in MASK: RFCOMM, or the GATT service (both: ping --all). The
+ * Open a link over the transport in MASK: RFCOMM or the GATT service. The
  * transport, and the time to connect in *MS; or -1 having said why. PING: say it on stdout.
  */
 static int open_link(const char *who, const struct opts *o, struct target *t, int mask, long *ms, int ping)
@@ -935,7 +935,7 @@ static int ping_rounds(const char *who, const struct opts *o, struct target *t, 
 static void usage(FILE *f)
 {
 	fprintf(f, "usage: btconsole [options] NAME|ADDRESS [channel]   connect (\"~.\" at the start of a line quits)\n"
-		   "       btconsole ping [--all] [-c N] [options] NAME|ADDRESS [channel]   is the console there? (no login)\n"
+		   "       btconsole ping [-c N] [options] NAME|ADDRESS [channel]   is the console there? (no login)\n"
 		   "       btconsole -L LOCAL:REMOTE[/udp] [-L ...] NAME|ADDRESS   forward ports to the box's localhost\n"
 		   "       btconsole scan                     the devices Windows knows, and over what\n"
 		   "       btconsole --list                   the hosts file, and the devices Windows knows\n"
@@ -949,7 +949,7 @@ static void usage(FILE *f)
 		   "  --no-rfcomm          only the GATT service;  --no-ble: only RFCOMM\n"
 		   "  --no-channel         LE through the service only (the only way here)\n"
 		   "  -v, --verbose        say what is tried, when, and why it failed (also BTCONSOLE_DEBUG=1)\n"
-		   "  -c, --count N        ping: N rounds;  --all: ping over each transport the box has\n"
+		   "  -c, --count N        ping: N rounds (--all is taken, but here a box has one transport)\n"
 		   "options for LE only (imply --no-rfcomm):\n"
 		   "  -p, --profile NAME   the adapter's kind (default: found by its services)\n"
 		   "  --service UUID --write UUID --notify UUID\n"
@@ -1077,7 +1077,11 @@ int main(int argc, char **argv)
 		}
 	}
 	if (!who) {
-		usage(stderr);
+		if (do_ping)
+			fprintf(stderr, "btconsole: ping which box? btconsole ping [-c N] NAME|ADDRESS\n"
+				"  (btconsole --list shows the names)\n");
+		else
+			usage(stderr);
 		return 2;
 	}
 	if (chan) {
@@ -1136,7 +1140,7 @@ int main(int argc, char **argv)
 		}
 		return fwd_main(parse_address(t.classic), who, fchannel, fl, nfl);
 	}
-	mask = candidates(who, &o, &t, do_ping && all);
+	mask = candidates(who, &o, &t);
 	if (!mask)
 		return 2;
 	if (do_ping) {
