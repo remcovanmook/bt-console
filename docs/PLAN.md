@@ -60,48 +60,52 @@ One pairing gives keys for both transports: the side that pairs derives the othe
 - **macOS** (`macos/src/btconsole/main.swift`, `macos/src/bleconsole/main.swift`, `Common.swift`): IOBluetooth for RFCOMM, CoreBluetooth for LE, in one process on the main run loop. One binary also means one Bluetooth permission prompt per terminal app instead of two.
 - **Windows** (`windows/btconsole.c`, `windows/bleconsole.c`): Winsock for RFCOMM, the desktop GATT functions (`BluetoothGATT*`) for LE. Those reach only devices added in Settings, offer no scan and no L2CAP channel, so there is nothing to race: RFCOMM, and the service when the box has no RFCOMM.
 
-## A tunnel for WireGuard
+## Port forwarding
 
-**Status:** proposed, not built. Out-of-band IP to a box over Bluetooth: when the box's network is down, `ssh`, `scp`, `rsync` and a web UI work, not only a tty. Over Classic Bluetooth it carries about 1 Mbit/s, measured: enough for a shell, a web UI and files of a few megabytes.
+**Status:** proposed, not built. Reach a box's local ports over Bluetooth when its network is down, ssh style: `btconsole -L 2222:22 NAME`, then `ssh -p 2222 localhost`. TCP and UDP. Over Classic Bluetooth it carries about 1 Mbit/s, measured: enough for a shell, a web UI and files of a few megabytes.
 
 ### The idea
 
-WireGuard needs a carrier for datagrams, and an L2CAP channel is one: it keeps message boundaries (one SDU in, one SDU out; `SOCK_SEQPACKET` on Linux), so one SDU carries one WireGuard UDP packet, with no framing of our own.
-
 ```
- laptop: wg ── UDP 127.0.0.1:P ── relay ══ L2CAP over BR/EDR ══ btconsole serve ── UDP 127.0.0.1:51820 ── wg
+ laptop: ssh ── TCP 127.0.0.1:2222 ── btconsole -L ══ L2CAP over BR/EDR ══ btconsole serve ── TCP 127.0.0.1:22 ── sshd
 ```
 
-- **The carrier: a classic L2CAP channel,** basic mode, on a PSM of its own (dynamic, 0x1001 or above), published in an SDP record next to the console's Serial Port record. The SDU size is set to 1500 or more, WireGuard's MTU to about 1420 (its overhead is 60 bytes per packet over IPv4, 80 over IPv6).
-- **The box:** `btconsole serve` listens on that PSM. Each connection gets a UDP socket to the local WireGuard port (`tunnel-port 51820`); SDUs go to it as datagrams, its datagrams come back as SDUs. No pty, no session process: a relay in the main loop.
-- **The relay never blocks on the channel.** It reads UDP all the time and keeps a short queue toward L2CAP, dropping the oldest packet when it is full; WireGuard and TCP inside it recover from a drop, not from a stalled loop. Both ends need this.
-- **The client:** `btconsole --tunnel NAME LOCALPORT` finds the PSM by SDP, opens the channel and relays between it and a UDP socket on localhost. The WireGuard peer's `Endpoint` is `127.0.0.1:LOCALPORT`. WireGuard doesn't know what carries it.
-- **Low Energy as a fallback:** the same relay over an LE credit-based channel, its PSM named in the GATT service as the console's is, for a box with an LE-only controller. A few tens of kB/s: a shell, not file transfers.
+- **One L2CAP channel per forwarded connection,** all on one PSM of its own (dynamic, 0x1001 or above), published in an SDP record next to the console's Serial Port record. A classic link carries many channels, and the kernel does flow control per channel, so a slow copy doesn't stall an interactive session, and there is no multiplexer to write. Opening a channel on a link that is up takes milliseconds; paging a new link took 0.8–1.7 s.
+- **The first SDU names the target:** `tcp 22` or `udp 51820`. The box answers `ok` or a refusal, then the channel is raw: bytes for TCP, one datagram per SDU for UDP (basic mode keeps message boundaries; `SOCK_SEQPACKET` on Linux). The SDU size is 2048, so a 1500-byte datagram fits whole.
+- **The box:** `btconsole serve` accepts on that PSM, checks the target against its list, and connects to it on localhost: a TCP connection, or a UDP socket whose replies come back as SDUs. No pty, no session process: a relay in the main loop.
+- **The client:** `btconsole -L LOCAL:REMOTE[/udp] NAME`, several at once, with or without a console session on the same link. It finds the PSM by SDP, listens on `127.0.0.1:LOCAL`, and opens a channel for each TCP connection it accepts, or for each UDP source address it sees.
+- **The relay never blocks on the channel.** It keeps reading its socket and queues toward L2CAP: for TCP the queue is bounded and reading stops while it is full (TCP's own flow control does the rest); for UDP the oldest datagram is dropped. Both ends need this.
+- **Low Energy as a fallback:** the same over LE credit-based channels, the PSM named in the GATT service as the console's is, for a box with an LE-only controller. A few tens of kB/s.
 
-### What protects it
+### What may be forwarded
 
-- **WireGuard does the cryptography:** a peer without its key gets nothing, and the tunnel's traffic is safe even over a weakly paired link (legacy pairing, E0, a short key).
-- **The bond still gates the channel:** only bonded devices may open it, checked as for the console, so a stranger in range can't reach the WireGuard port at all.
-- **A separate grant:** a shell login and a network path are different things to give a device. The access list gets an option for it (`tunnel`), off unless a device's line says so. The tunnel is off on the box unless `tunnel-port` is set.
+- **The box lists what it offers,** always on localhost: `forward 22/tcp`, `forward 80/tcp`, `forward 51820/udp` in btconsole.conf. Nothing else is reachable, and nothing is unless a line says so. A target the client chooses freely would make the box a way into whatever network it sits on; for the same reason there is no `-D` (SOCKS) and no `-R`.
+- **The bond gates the channel:** only bonded devices may open it, checked as for the console.
+- **A separate grant:** a shell login and a port are different things to give a device. The access list gets an option for it (`forward`), off unless a device's line says so.
+- **Confidentiality is the protocol's own.** ssh and https encrypt end to end; plain HTTP to a web UI is protected only by the Bluetooth link's encryption, as strong as how the devices paired (legacy pairing and E0 are weak). Where that matters, forward WireGuard and run anything over it.
+
+### WireGuard
+
+`forward 51820/udp` on the box and `btconsole -L 51820:51820/udp NAME` on the laptop; the WireGuard peer's `Endpoint` is `127.0.0.1:51820`. That gives a full IP path to the box with WireGuard's own cryptography, whatever the pairing. WireGuard's MTU about 1420 (its overhead is 60 bytes per packet over IPv4, 80 over IPv6).
 
 ### Limits
 
-- **Throughput** is shared with whatever else uses the radio: a console session on the same link, and on combo chips (Wi-Fi and Bluetooth in one) the Wi-Fi side's coexistence scheduling.
+- **Throughput** is shared with whatever else uses the radio: other forwarded connections, a console session on the same link, and on combo chips (Wi-Fi and Bluetooth in one) the Wi-Fi side's coexistence scheduling.
 - **Platforms:**
   - Linux: kernel L2CAP sockets.
   - macOS: IOBluetooth opens classic L2CAP channels (`openL2CAPChannelSync`).
-  - Windows: Winsock's Bluetooth sockets do RFCOMM only. There the tunnel needs RFCOMM with a length prefix on each packet, which the box would then also offer on a channel of its own.
+  - Windows: Winsock's Bluetooth sockets do RFCOMM only. TCP forwards over RFCOMM as it is (a stream, one RFCOMM connection per forwarded connection, on a channel of the box's own); UDP would need a length prefix on each datagram.
   - iOS: no classic Bluetooth for apps; not planned.
-- **Both backends** offer it: the channel is a kernel socket, and the SDP record goes where the console's goes.
+- **Both backends** offer it: the channels are kernel sockets, and the SDP record goes where the console's goes.
 
 ### The alternatives
 
-- **BNEP (Bluetooth PAN):** IP over Bluetooth as the spec has it. It needs bluetoothd's network plugin on the box, which the own backend leaves out by design, bridge or NAT configuration on both ends, and client support is uneven: some systems offer only the role that shares their own connection.
-- **PPP over Bluetooth (PPPoB):** `pppd` on both ends over a stream, as dial-up networking did over RFCOMM. The nearest alternative: no WireGuard needed, and RFCOMM reaches Windows. But it brings `pppd` and its configuration to both ends, HDLC framing over a stream, and only the Bluetooth link's encryption, so it inherits every weakness of how the devices paired.
+- **BNEP (Bluetooth PAN):** IP over Bluetooth as the spec has it. It needs bluetoothd's network plugin on the box, which the own backend leaves out by design, bridge or NAT configuration on both ends, and client support is uneven: some systems offer only the role that shares their own connection. And it reaches every port on the box.
+- **PPP over Bluetooth (PPPoB):** `pppd` on both ends over a stream, as dial-up networking did over RFCOMM. It brings `pppd` and its configuration to both ends, HDLC framing over a stream, only the link's encryption, and like BNEP a whole IP path where a list of ports is what was wanted.
 
 ### Measured
 
-A throwaway relay (Python, blocking, no queue) on one Linux host, between a CSR-clone USB dongle and an Intel controller, both EDR 2 Mbps; WireGuard in userspace (`wireguard-go`), MTU 1420, SDU size 2048:
+WireGuard's UDP through a throwaway relay (Python, blocking, no queue) on one Linux host, between a CSR-clone USB dongle and an Intel controller, both EDR 2 Mbps. WireGuard in userspace (`wireguard-go`), MTU 1420, SDU size 2048:
 
 | | Throughput |
 |---|---|
@@ -114,4 +118,4 @@ The radio sets the ceiling, about 1.2 Mbit/s with this dongle. The loss under lo
 
 ### Next
 
-Measure between better controllers and from a Mac, with a relay that queues, to see how close TCP gets to the channel's rate.
+Build the forward in the daemon and the client with queueing relays; measure TCP between better controllers and from a Mac to see how close it gets to the channel's rate.
