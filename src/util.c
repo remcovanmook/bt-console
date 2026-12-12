@@ -3,6 +3,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -65,4 +66,77 @@ long parse_duration_ms(const char *s)
 	if (*end || v > 30UL * 24 * 3600)
 		return -1;
 	return (long)v * 1000;
+}
+
+/* The next line of an /etc file split at ':' into at most max fields; the count, or -1 at the end. */
+static int etc_fields(FILE *f, char **line, size_t *cap, char **field, int max)
+{
+	char *p;
+	int n;
+
+	while (getline(line, cap, f) >= 0) {
+		(*line)[strcspn(*line, "\n")] = 0;
+		if (!**line || **line == '#')
+			continue;
+		for (n = 0, p = *line; n < max && p; n++)
+			field[n] = strsep(&p, ":");
+		return n;
+	}
+	return -1;
+}
+
+int etc_user(uid_t uid, char *name, size_t name_len, gid_t *gid, char *home, size_t home_len)
+{
+	FILE *f = fopen("/etc/passwd", "re");
+	char *line = NULL, *fld[7];
+	size_t cap = 0;
+	int n, r = -1;
+
+	if (!f)
+		return -1;
+	while ((n = etc_fields(f, &line, &cap, fld, 7)) >= 0) {
+		/* name:password:uid:gid:gecos:home:shell */
+		if (n < 6 || strtoul(fld[2], NULL, 10) != uid || !*fld[2])
+			continue;
+		if (name)
+			snprintf(name, name_len, "%s", fld[0]);
+		if (gid)
+			*gid = strtoul(fld[3], NULL, 10);
+		if (home)
+			snprintf(home, home_len, "%s", fld[5]);
+		r = 0;
+		break;
+	}
+	free(line);
+	fclose(f);
+	return r;
+}
+
+int etc_group(const char *name, gid_t gid, gid_t *gid_out, const char *user, int *member)
+{
+	FILE *f = fopen("/etc/group", "re");
+	char *line = NULL, *fld[4], *m;
+	size_t cap = 0;
+	int n, r = -1;
+
+	if (!f)
+		return -1;
+	while ((n = etc_fields(f, &line, &cap, fld, 4)) >= 0) {
+		/* name:password:gid:member,member */
+		if (n < 3 || !*fld[2] || (name ? strcmp(fld[0], name) : strtoul(fld[2], NULL, 10) != gid))
+			continue;
+		if (gid_out)
+			*gid_out = strtoul(fld[2], NULL, 10);
+		if (member) {
+			*member = 0;
+			while (user && n == 4 && (m = strsep(&fld[3], ",")))
+				if (!strcmp(m, user))
+					*member = 1;
+		}
+		r = 0;
+		break;
+	}
+	free(line);
+	fclose(f);
+	return r;
 }

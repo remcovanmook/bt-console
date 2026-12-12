@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * bleconsole for Windows: connect to a BLE serial adapter (an Airconsole, an HM-10, anything with
- * a Nordic UART Service, ...) or to a "bleconsole serve" box, and use it as a terminal.
+ * a Nordic UART Service, ...) or to a "btconsole serve" box, and use it as a terminal.
  *
  *   bleconsole [options] NAME|ADDRESS    "~." at the start of a line quits
- *   bleconsole ping [-c N] NAME|ADDRESS  is a bleconsole server there? (no login)
+ *   bleconsole ping [-c N] NAME|ADDRESS  is a btconsole server there? (no login)
  *   bleconsole --list                    %USERPROFILE%\.bleconsole\hosts and the devices Windows knows
  *
  * Add the device in Settings > Bluetooth & devices first: this uses Windows' GATT functions for
@@ -733,7 +733,7 @@ static int subscribe(const struct ledev *dev)
 		hr = BluetoothGATTSetDescriptorValue(service, &desc[i], &v, BLUETOOTH_GATT_FLAG_CONNECTION_ENCRYPTED);
 	if (FAILED(hr)) {
 		fprintf(stderr, "bleconsole: %s: turning notifications on failed: %s\n"
-			"  (a bleconsole server has to be in pairing mode when Windows adds it; its log says why)\n",
+			"  (a btconsole server has to be in pairing mode when Windows adds it; its log says why)\n",
 			dev->name, hr_text(hr));
 		return -1;
 	}
@@ -796,7 +796,7 @@ static int ping_once(const char *who, const struct want *want, long *ms)
 			return 1;
 		}
 	}
-	printf("  no pong within %d s: not a bleconsole server (a serial adapter doesn't answer a ping)\n",
+	printf("  no pong within %d s: not a btconsole server (a serial adapter doesn't answer a ping)\n",
 	       PING_REPLY_MS / 1000);
 	return 0;
 }
@@ -832,7 +832,7 @@ static int ping(const char *who, const struct want *want, int count)
 static void usage(FILE *f)
 {
 	fprintf(f, "usage: bleconsole [options] NAME|ADDRESS   connect (\"~.\" at the start of a line quits)\n"
-		   "       bleconsole ping [-c N] NAME|ADDRESS is a bleconsole server there? (no login)\n"
+		   "       bleconsole ping [-c N] NAME|ADDRESS is a btconsole server there? (no login)\n"
 		   "       bleconsole --list                   the hosts file and the devices Windows knows\n"
 		   "       bleconsole --profiles               the adapters it knows\n"
 		   "       bleconsole --version\n"
@@ -844,7 +844,7 @@ static void usage(FILE *f)
 		   "  -b, --baud N         Airconsole: set the serial line to N baud, 8N1\n"
 		   "  --raw                Airconsole: plain bytes, no Telnet\n"
 		   "  --no-cr              don't send a CR on connecting\n"
-		   "  -k, --dmesg          a bleconsole server run with --kmsg: start with the kernel\n"
+		   "  -k, --dmesg          a btconsole server run with --kmsg: start with the kernel\n"
 		   "                       log it has buffered, not only new messages\n");
 }
 
@@ -982,6 +982,6 @@ int main(int argc, char **argv)
 	wincon_restore();
 	fprintf(stderr, "\r\n[bleconsole] connection closed\r\n");
 	if (!received)
-		fprintf(stderr, "  (before any output: a bleconsole server only talks to a device paired in its pairing mode; its log says why)\n");
+		fprintf(stderr, "  (before any output: a btconsole server only talks to a device paired in its pairing mode; its log says why)\n");
 	ExitProcess(received ? 0 : 1);
 }

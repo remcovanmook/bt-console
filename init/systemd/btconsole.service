@@ -1,19 +1,17 @@
 [Unit]
-Description=Bluetooth serial console (btconsole)
+Description=Bluetooth console (btconsole serve)
 Documentation=https://github.com/remcovanmook/bt-console
-# bluetoothd, or minigatt where there is none (it starts only then)
-After=bluetooth.service minigatt.service
-Wants=bluetooth.service minigatt.service
-# restart with bluetoothd: its SDP record and the connectable setting don't survive a bluetoothd restart
-PartOf=bluetooth.service
+# After bluetoothd if there is one, without needing it: with no bluetoothd on the system bus the
+# daemon owns the controller itself. When bluetoothd comes or goes it exits (status 1) and starts
+# again on the other backend.
+After=bluetooth.service dbus.service
 
 [Service]
-# BTCONSOLE_OPTS, e.g. "--channel 22 --adapter hci0"; see btconsole --help
-Environment=BTCONSOLE_OPTS=
-EnvironmentFile=-/etc/default/btconsole
-ExecStart=@PREFIX@/bin/btconsole serve $BTCONSOLE_OPTS
+# Options: /etc/btconsole/btconsole.conf (btconsole serve --help)
+ExecStart=@PREFIX@/bin/btconsole serve
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5s
 
 [Install]
-WantedBy=bluetooth.target
+WantedBy=multi-user.target

@@ -599,7 +599,7 @@ static int subscribe(struct gatt *g, const struct svc *s, const struct chr *c, c
 		len = att_req(g, req, sizeof(req), rsp, sizeof(rsp));
 		if (len < 0) {
 			set_err(g, "the link dropped when turning notifications on: refused by the device? "
-				   "(a bleconsole server's log says why)");
+				   "(the btconsole server's log says why)");
 			return -1;
 		}
 		if (len > 0)
@@ -621,7 +621,7 @@ static int subscribe(struct gatt *g, const struct svc *s, const struct chr *c, c
 	return -1;
 }
 
-/* The PSM a bleconsole server names in its service: 0 if it can't be read. */
+/* The PSM a btconsole server names in its service: 0 if it can't be read. */
 static unsigned read_psm(struct gatt *g, const struct chr *c)
 {
 	uint8_t req[3] = { ATT_READ_REQ }, rsp[8];
@@ -731,7 +731,7 @@ int gatt_setup(struct gatt *g, const struct gatt_want *want)
 		w = chr_by_uuid(chrs, nc, p->write, PROP_WRITE | PROP_WRITE_NO_RSP);
 		nt = chr_by_uuid(chrs, nc, p->notify, PROP_NOTIFY | PROP_INDICATE);
 		if (w && nt && !want->no_channel) {
-			/* a bleconsole server that also offers an L2CAP channel: the caller opens that */
+			/* a btconsole server that also offers an L2CAP channel: the caller opens that */
 			const struct chr *pc = chr_by_uuid(chrs, nc, BLE_PSM_UUID, PROP_READ);
 
 			if (pc && (g->psm = read_psm(g, pc)) != 0) {

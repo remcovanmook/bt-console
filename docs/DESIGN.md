@@ -28,7 +28,112 @@ On a NanoPi R76S with a session open and idle, over 10 s:
 
 **It doesn't work with getty and login.** A getty expects a terminal it can hang up and reopen; `/dev/rfcommN` is the Bluetooth link itself. util-linux `login` calls `vhangup()` on its terminal at startup, to drop other processes' access to it. On `/dev/rfcommN` the hangup shuts the tty port down, and `rfcomm_dev_shutdown()` closes the RFCOMM DLC. The client sees the connection close right after it sends the user name. Nothing reaches PAM, so nothing is logged. `agetty` itself doesn't hang up the terminal unless asked to, which is why the prompt appears and only the login fails.
 
-## How `btconsole serve` works
+## The daemon
+
+```
+            ┌──────────────── btconsole serve ────────────────┐
+ RFCOMM ───▶│ transports: RFCOMM listener, L2CAP channel,      │──fork──▶ session (session.c)
+ LE ───────▶│ the GATT service                                 │          pty, getty, kmsg,
+            │ peers: every link and session, per device        │          access list, passkey
+            │ pairing: window, button, LED                     │
+            │ control socket: pair, reload, remove, status     │
+            ├──────────────────────────────────────────────────┤
+            │ backend: own (mgmt + ATT)  │ bluetoothd (D-Bus)  │
+            └──────────────────────────────────────────────────┘
+```
+
+**One process owns every link,** so it knows what each device has open on every transport, and the policies below are decisions in one place rather than negotiations between processes.
+
+**One service, several transports,** like an inetd service that answers on TCP and UDP alike. The daemon delivers one console, with one set of features, and the transports only carry it. Whatever applies to a session applies on every transport or on none: the kernel log (`--kmsg`), the access list, the enrolment passkey, the bonded-only check, the idle and first-input timeouts, the window size, the ping and the link report. So does `--max-sessions`, which counts sessions on every transport together, 8 by default; the service's one-session rule is a limit of that transport, not a setting. A session can't tell which transport it runs on except from the link report. The only per-transport options are how each one listens: `--no-rfcomm`, `--channel`, `--no-sdp`, `--no-connectable` (RFCOMM); `--no-ble`, `--psm`, `--name` (BLE).
+
+**One process, sessions forked.** The main process does everything that concerns the controller and the links, in one `poll()` loop (`src/ev.c`). Each session is a process of its own (`src/session.c`): a crash or a hang in one session takes nothing else down, and the getty gets a clean process to start from. For the GATT service the main process paces the session's output into notifications, without blocking: a session whose notifications can't go out yet waits on a timer.
+
+**The transports don't depend on the backend.** The RFCOMM listener and the L2CAP channel are kernel sockets under either backend. Only the GATT service differs: our own ATT server, or bluetoothd's GATT server.
+
+**Configuration:** one source, `/etc/btconsole/btconsole.conf`, and the command line for tests and overrides. The units start `btconsole serve` with no options.
+
+### The peer table
+
+Every policy is a rule over one table (`src/peers.c`), with tests (`tests/peers-test.c`) that drive it through fake events and check its state after each one.
+
+**What it holds,** for each device (by its identity address: the public address, which is also its LE address on our boxes):
+
+- **links,** one per bearer (classic, LE): up since when, which side is central on LE, and who opened it as far as the daemon knows (the device, or the daemon itself). Links are the kernel's connections: the daemon learns of them from mgmt's Device Connected and Disconnected events and holds no descriptor for them.
+- **sessions:** each with its process, transport (RFCOMM, L2CAP channel, service) and start time.
+- **what is stored:** bonded or not, the key type for the link report, enrolled or not. Read from the key files when the device first appears, and again after a pairing or a removal.
+
+**Its invariants,** checked by the tests after every event:
+
+- every session belongs to a device whose link for its transport's bearer is up, or is ending;
+- the sessions counted against `--max-sessions` are the sessions in the table, on every transport;
+- a link the daemon has asked to drop isn't counted as up, and no new session starts on it;
+- a device with nothing in the table (no link, no session) is forgotten, except what is stored.
+
+**What it answers:** the status (`btconsole status`); whether a new session may start; which links nobody uses; and, for `drop` and `remove`, everything a device has.
+
+**The policies,** each a small rule over the table:
+
+- **Drop a classic link nobody uses.** When a device has a classic link and no session on it for 2 s (a grace period, for `~.` followed by a quick reconnect), the daemon disconnects it. macOS opens ATT over classic during a `btconsole` session, which keeps the link up after `~.`; the next `bleconsole` would then run GATT over classic, where there is no LE credit-based channel.
+- **ATT over classic is served** (own backend), though nothing of ours uses GATT there: a Mac that paired under bluetoothd asks for PSM 31 before RFCOMM, and drops the whole link when it is refused. The classic link it keeps up with it is what the previous policy drops.
+- **Never connect out.** The own backend adds no device to the kernel's auto-connect list. Under bluetoothd, `PreferredBearer=last-used` (its default) puts a dual-mode device that connected over LE after a classic connection on that list (`device_update_last_used()` → `device_set_auto_connect()`), and the box then connects back to the client as central, a link on which macOS opens no L2CAP channel.
+- **The service's one session,** and none next to the channel's: a check in the table.
+
+### The two backends
+
+Chosen at startup:
+
+- **Own:** no `org.bluez` on the system bus (no bluetoothd, or no D-Bus at all). The daemon owns one controller (`hci0`, or `--adapter`) through the kernel's management socket (`src/own.c`): settings, advertising, pairing, keys in `/var/lib/bluetooth` in bluetoothd's format, the SDP server on PSM 1 (`src/sdp.c`), and ATT on LE and on classic (`src/gattd.c`). One adapter: more would mean a GATT table, SDP records and keys per adapter, for a rare case on a box that is only a console. The adapter is the controller with that address: when it goes away and comes back under another index (a USB reset can renumber it), the daemon takes it up there. Whether advertising took, mgmt doesn't say: it accepts the advertisement before the kernel has sent the controller the commands. So the daemon reads the controller's answers to those commands on a raw HCI socket, and when one is refused it adds the advertisement again, up to three times; `btconsole status` says whether advertising is on.
+- **bluetoothd:** `org.bluez` has an owner on the system bus (`src/bluez.c`). Everything that is bluetoothd's goes through it: the GATT application and advertisement (`GattManager1`, `LEAdvertisingManager1`), the agent, adapter properties, `Adapter1.RemoveDevice`. Connectable and the SDP record stay on the mgmt socket and `/run/sdp` (`bluetoothd --compat`). The links come from mgmt's events, read-only.
+
+What a backend provides:
+
+| | own | bluetoothd |
+|---|---|---|
+| the adapter, and its coming and going | mgmt index events | D-Bus `ObjectManager` |
+| connectable, advertising | mgmt | mgmt; `LEAdvertisingManager1` |
+| the GATT service, writes, notifications | own ATT server | `GattManager1`, `AcquireNotify`, `WriteValue` |
+| pairing window, yes/no to a pairing | mgmt (`USER_CONFIRM_REPLY`, …) | `Agent1`, `Pairable`/`Discoverable` |
+| keys: bonded?, key type for the link report | bluetoothd's files, written by us | bluetoothd's files |
+| link up/down per device and bearer | mgmt events | mgmt events (read-only) |
+| disconnect a device, remove a bond | mgmt | mgmt; `RemoveDevice` |
+
+**If bluetoothd appears** on a box where the daemon owns the controller, the two would fight over it. The daemon watches for `org.bluez` to get an owner, logs it, and exits; the init system restarts it, and it starts on the bluetoothd backend. When bluetoothd goes away, the same in reverse. It never shares the controller with bluetoothd. The keys stay in bluetoothd's format and place, so switching loses no pairings.
+
+**The same GATT handles on both.** macOS caches a paired device's handles. Under bluetoothd the service is registered at fixed object paths in a fixed order, and the handle bluetoothd gave it is kept in `/var/lib/btconsole/ble-handle`; the own backend lays out its table as bluetoothd does (Generic Access, Generic Attribute, Device Information, then the service at that handle), so a Mac finds the console where it expects it on either.
+
+### The control socket
+
+Everything outside the daemon that wants it to do something goes through one Unix socket: the CLI, a button script, the init system's reload.
+
+**Where:** `/run/btconsole/control`, in the daemon's runtime directory, mode 0750, owned by root. Where there is no `/run` the daemon uses `/var/run/btconsole/` (OpenWrt, where `/var/run` lives in `/tmp`); the CLI looks in the same two places, in the same order. `--control PATH` on both sides overrides it, for tests.
+
+**Who:** the daemon checks the caller with `SO_PEERCRED`. Root may do everything. `version` and `status` are also open to one group, if `--control-group` names it. Nobody else gets an answer.
+
+**The protocol:** the daemon greets with `btconsole VERSION protocol 1`; the client checks the protocol number, sends one request line, reads the answer and the daemon closes, except where noted. Plain text, so a script can use it too. A new request is a new word, existing requests keep their answers, and the protocol number goes up only if one has to change.
+
+| Request | Answer | |
+|---|---|---|
+| `pair [SECONDS]` | `open`, then `paired ADDRESS` or `refused ADDRESS` (already paired), then `closed WHY` | opens the pairing window (default `--pairing-window`, 120 s). The connection stays open for the events; closing it doesn't close the window, so a button script can ask and go |
+| `pair stop` | `closed` | closes it early |
+| `reload` | `reloaded`, then a line per change; `restart needed: WHAT` for what can't change while running; `ignored (set on command line): WHAT` for what the command line sets again | reads the configuration again (below) |
+| `remove ADDRESS` | `removed ADDRESS` or `unknown ADDRESS` | deletes the bond, ends the device's sessions and links |
+| `drop ADDRESS` | `dropped ADDRESS sessions=N` | ends the device's sessions and links, keeps the bond |
+| `status` | the backend, the adapter, the transports, pairing mode, and a line per device with its links and sessions (the peer table) | |
+| `version` | `btconsole vX.Y.Z` | |
+
+An unknown request gets `error WHAT`.
+
+**The CLI** is the front end: `btconsole pairing --now [-w SECONDS]`, `btconsole devices remove`, `btconsole reload`, `btconsole status`, `btconsole drop NAME`. They take names, as the client does, and turn them into addresses before asking. `btconsole pairing --now` at a terminal waits for the window to close and sends `pair stop` on Ctrl-C; from a script (no terminal, or `--detach`) it returns as soon as the window is open, as the OpenWrt button script needs.
+
+**Reload:** the configuration file is read again, strictly: an option it doesn't know rejects the whole reload, and nothing changes. `SIGHUP` is the same as `reload` (systemd's `ExecReload=`, procd's `reload_signal`, OpenRC's `reload`). What a reload changes, and what it can't:
+
+- **At once, for new sessions:** the kernel log, the timeouts, the window size, `--max-sessions`, the session command. Sessions already open keep what they started with; none are ended to fit a lower limit. The access list and the passkey are read at each connection anyway.
+- **At once, by reopening:** a transport turned on or off, `--channel`, `--psm`, `--name`, `--no-sdp`, `--no-connectable`, and the pairing button and LED. The listener, the SDP record or the advertisement is replaced; sessions on it go on.
+- **Not while running:** `--adapter`, `--storage`, the control socket, and the backend. The answer says `restart needed`, and the daemon keeps the old value until it restarts.
+
+**On the wire, fixed:** the ping, the link report, the size query and the kmsg markers, the keys' format and location, the RFCOMM channel (22), the L2CAP PSM (`0xc3`) and the GATT handles. Clients depend on each of them.
+
+## RFCOMM and the sessions
 
 ```
  RFCOMM socket ──accept──▶ session process ──pty master/slave──▶ agetty → login → shell
@@ -36,13 +141,13 @@ On a NanoPi R76S with a session open and idle, over 10 s:
 ```
 
 **Main process:**
-- **Listening socket:** binds an RFCOMM socket on the channel, with `BT_SECURITY_MEDIUM`, which requires an encrypted link. It waits in `poll()` on that socket, a `signalfd` (`SIGCHLD`, `SIGTERM`, …) and the mgmt socket.
+- **Listening socket:** binds an RFCOMM socket on the channel, with `BT_SECURITY_MEDIUM`, which requires an encrypted link, and waits on it in the daemon's `poll()` loop.
 - **Connections:** each accepted connection is checked for a bond (see Security below). If it passes, it gets a forked **session process**, up to `--max-sessions`.
 - **Ping:** the session process first reads the client's first bytes, for up to 300 ms. Every client sends a CR as soon as it connects, so that costs a session nothing. If the bytes are the ping marker (`ESC ] btconsole;ping BEL`), it consumes them, answers one line, `btconsole-pong host=… version=… uptime=… sessions=…`, and closes, without starting a login. To a device that hasn't entered the enrolment passkey yet it gives only `host=… enrolled=no`. Bytes that aren't a ping go to the session as its first input. After the pong the server waits up to 2 s for the client to hang up: on macOS a close can overtake the data. Reads are non-blocking, because after a quick hang-up RFCOMM can report POLLHUP with nothing to read and no EOF, and a blocking read() then hangs. The client falls back to an SDP query (L2CAP PSM 1, no root needed) to tell "box there, console not answering" from "nothing there".
 - **macOS first connection:** on a first connection to a box macOS may run the client's SDP query on the wire and never call it back, apparently merged with its own lookup of the new device. The Mac client watches the device instead: when its service records are updated it carries on, and if the link has been up 1.5 s with no answer it asks again. The RFCOMM open is retried only after an outright failure or a dropped link, never on a timer: a retry while the first open was still being set up left a channel that carried nothing.
 - **Connectable:** it sets the adapter connectable through the kernel's management API (`MGMT_OP_SET_CONNECTABLE` on `HCI_CHANNEL_CONTROL`). `bluetoothd` doesn't keep page scan on, and turns it off when pairing mode's discoverable timeout ends; without it the box answers "Host is down" even to paired devices. It also watches `MGMT_EV_NEW_SETTINGS` and `MGMT_EV_INDEX_ADDED`, and turns connectable back on when it drops, after a power cycle or a dongle replug. When the kernel answers "busy" (`MGMT_STATUS_BUSY`, typically bluetoothd's own changes right after a power-on or replug), it tries again a second later, up to 10 times.
 - **Which adapters:** by default every adapter: the ones listed at startup (`MGMT_OP_READ_INDEX_LIST`) and any added later, so a USB dongle can be plugged in, pulled and replugged, under whatever `hciN` it gets. With no adapter at all it waits for one. `--adapter hciN` limits connectable to that index. `--adapter ADDRESS` limits it to that adapter, matched by address (`HCIGETDEVINFO`) whichever index it gets, and binds the RFCOMM listener to that address, so connections to other adapters aren't accepted.
-- **SDP record:** it registers a Serial Port record for its channel through the local SDP server (`/run/sdp`, which `bluetoothd --compat` provides). The record lives as long as that connection, so it goes away when `btconsole` stops. macOS needs it; Linux clients connect by channel number.
+- **SDP record:** macOS needs a Serial Port record for the channel; Linux clients connect by channel number. Under bluetoothd it is registered through the local SDP server (`/run/sdp`, which `bluetoothd --compat` provides) and lives as long as that connection, so it goes away when `btconsole` stops. On the own backend the daemon's SDP server has it.
 - **Nobody there:** a connection that sends no key within `--first-input-timeout` of connecting (default 30 s) is dropped without a warning: no one is reading it. The client's wake-up CR and its replies to the terminal-size query don't count as keys. This is much shorter than login's own 60 s timeout, and it also covers a client that connects and never answers the prompt.
 - **Idle logout:** with `--idle-timeout` (seconds, or `15m`, `1h`), a session that has had no input from the client for that long is hung up, like a closed link. A minute before, it prints a warning on the terminal; any key resets the timer. It counts input, not output, so a forgotten `top` or `tail -f` doesn't keep a logged-in console open. Off by default.
 - **Stopping:** on `SIGTERM` it sends `SIGTERM` to each session process it started, which hangs up its command, and exits. Only those: under runit the server shares its process group with its `runsv`, so signalling the group would take the supervisor down too.
@@ -57,12 +162,12 @@ On a NanoPi R76S with a session open and idle, over 10 s:
 
 **Security:**
 - **Encryption isn't proof of pairing.** With no pairing agent registered, `bluetoothd` sets the adapter's IO capability to NoInputNoOutput. The kernel then auto-accepts "just works" pairing that doesn't bond, from any device, even when the adapter isn't pairable. The result is an encrypted link with a throwaway key. `BT_SECURITY_MEDIUM` is satisfied by that link, so on its own it doesn't keep unknown devices out. (`rfcomm watch` uses no security level at all.)
-- **Bonded devices only:** after `accept()`, `btconsole` looks for a stored link key in `bluetoothd`'s state, `/var/lib/bluetooth/<adapter>/<peer>/info` (`[LinkKey]`). Without one it closes the connection before any session starts. The check reads `bluetoothd`'s files rather than asking it over D-Bus, so `btconsole serve` doesn't need D-Bus.
+- **Bonded devices only:** after `accept()`, `btconsole` looks for a stored key in `/var/lib/bluetooth/<adapter>/<peer>/info` (`[LinkKey]`, or the LE keys). Without one it closes the connection before any session starts. The check reads the files rather than asking bluetoothd over D-Bus, so it is the same on both backends.
 - **Then a login:** the getty still asks for a user name and password.
 
 ## The kernel log (`--kmsg`)
 
-With `serve --kmsg[=LEVEL]` (`btconsole serve` and `bleconsole serve`, under bluetoothd or minigatt), each connection also carries the kernel log, like a serial console with `console=ttyS0`: at the login prompt, in a session, whoever is logged in. It's for when userspace is broken (login fails, the disk is full, fork fails, the OOM killer runs), so the session process reads `/dev/kmsg` itself: no fork, no exec, no shell.
+With `serve --kmsg[=LEVEL]`, each connection, on every transport, also carries the kernel log, like a serial console with `console=ttyS0`: at the login prompt, in a session, whoever is logged in. It's for when userspace is broken (login fails, the disk is full, fork fails, the OOM killer runs), so the session process reads `/dev/kmsg` itself: no fork, no exec, no shell.
 
 - **One reader per connection:** the session process opens `/dev/kmsg` after the ping check and the enrolment passkey, nonblocking, and polls it with the socket and the pty. Each open has its own read position, so connections don't share state. Nothing is opened for a ping.
 - **New messages only,** from `lseek(SEEK_END)`, unless the client sent `ESC ] btconsole;kmsg-replay BEL` before its wake-up CR (`btconsole --dmesg`, `bleconsole --dmesg`). The server looks for it while it waits for a ping (300 ms) and, for a slow BLE link where it comes later, at the start of the client's first input. Then it reads from the oldest record kept, as fast as the link takes it: reading waits while the queue is full, and the kernel keeps the records meanwhile. After a boot that is 100 KB to 1 MB, a few seconds over RFCOMM, minutes over the BLE service. The replay is a client option because only the person connecting knows whether they want it. The server takes the marker out of the stream whether `--kmsg` is on or not.
@@ -73,21 +178,18 @@ With `serve --kmsg[=LEVEL]` (`btconsole serve` and `bleconsole serve`, under blu
 - **No Telnet escaping:** Telnet (`telnet.c`) is only between the client and the serial adapters that speak it; the servers' stream is plain bytes.
 - **After logout** the connection closes, as now: there is no state between sessions for the log to appear in (see Respawn below).
 
-## Pairing mode (`btconsole pairing`)
+## Pairing mode
 
-A headless box has no display or keyboard, so it can't do passkey or numeric-comparison pairing; only "just works" is possible. `btconsole pairing` limits *when* that can happen:
+A headless box has no display or keyboard, so it can't do passkey or numeric-comparison pairing; only "just works" is possible. Pairing mode limits *when* that can happen. It is the daemon's (`src/pairing.c`), and opens on a `pair` request on the control socket (`btconsole pairing --now`) or a long press of the button, for `--pairing-window` seconds (120 by default).
 
-- **The agent:** an `org.bluez.Agent1` on the system bus (sd-bus), registered with `bluetoothd` as the default agent only while pairing mode is open.
-  - **Accepts** `RequestConfirmation` and `RequestAuthorization` while open, and only from `bluetoothd`'s unique bus name.
-  - **Refuses** legacy PIN and passkey entry.
-  - **Refuses** `AuthorizeService`, i.e. untrusted devices using other profiles.
-- **Opening:** it sets the adapter's `Pairable` and `Discoverable` properties with matching timeouts. The adapters are looked up when the window opens (`GetManagedObjects`), not at startup, so a replugged or renumbered dongle is found: every adapter by default, or the one `--adapter` names, as `hciN` or by address.
-- **Closing:** it watches `PropertiesChanged` for a device under those adapters whose `Paired` or `Bonded` turns true. It closes at the first one or at the timeout: discoverable and pairable off, agent unregistered. Paired devices are **not** marked trusted.
-- **A device that is paired already:** `bluetoothd` doesn't pair again with a device it has keys for (`JustWorksRepairing = never`, the default) and doesn't ask the agent. Pairing mode watches the kernel's management socket for the failed attempt (`MGMT_EV_AUTH_FAILED`) and logs what to do: `btconsole devices remove`, then pair.
-- **The trigger:** a long press of a key on one named evdev device, held for `--hold`. It takes the device with `EVIOCGRAB`, so that logind's power or reboot handling for that button doesn't fire. Devices with bus type Bluetooth or virtual are refused, so a paired AVRCP remote can't open pairing mode. `--now` opens pairing mode once from a shell.
-- **LED:** it sets the LED's trigger to `timer` while open, and restores the previous trigger and brightness afterwards.
+- **While open,** the adapter is discoverable and pairable, and a device that asks to pair with "just works" is accepted. The first device that pairs closes it; so does the timeout, or `pair stop`. Paired devices are **not** marked trusted.
+- **Always refused:** legacy PIN and passkey entry, and a device that has keys already: "just works" doesn't pair again with a device the box knows (`JustWorksRepairing = never`, bluetoothd's default, and the own backend's rule). The daemon sees the failed attempt (`MGMT_EV_AUTH_FAILED`) and says what to do: `btconsole devices remove`, then pair.
+- **Own backend:** bondable and discoverable through mgmt; it answers the kernel's User Confirmation Request itself, yes only while the window is open.
+- **bluetoothd:** an `org.bluez.Agent1`, registered as the default agent only while the window is open. It accepts `RequestConfirmation` and `RequestAuthorization`, only from bluetoothd's unique bus name, and refuses `AuthorizeService`, i.e. untrusted devices using other profiles. It sets the served adapters' `Pairable` and `Discoverable` with matching timeouts, and watches `PropertiesChanged` for a device whose `Paired` or `Bonded` turns true.
+- **The button:** a long press of a key on one named evdev device (`--button DEV[:KEY]`), held for `--hold`. The daemon takes the device with `EVIOCGRAB` (unless `--no-grab`), so that logind's power or reboot handling for that button doesn't fire. Devices with bus type Bluetooth or virtual are refused, so a paired AVRCP remote or a program on the box can't open pairing mode. A device that is missing or goes away is looked for again every 10 s.
+- **LED:** `--led NAME` sets the LED's trigger to `timer` while the window is open, and restores the previous trigger and brightness afterwards.
 
-**Requirements:** no `CONFIG_BT_RFCOMM_TTY`, no `/dev/rfcommN`, and no BlueZ deprecated tools at runtime. `sdptool` isn't needed, and neither is libbluetooth: btconsole sends bluetoothd a fixed, pre-encoded record over its local SDP socket, and gets the socket definitions from `src/bt.h`.
+**Requirements:** no `CONFIG_BT_RFCOMM_TTY`, no `/dev/rfcommN`, and no BlueZ deprecated tools at runtime. `sdptool` isn't needed, and neither is libbluetooth: btconsole has a fixed, pre-encoded record, which it sends bluetoothd over its local SDP socket or serves from its own SDP server, and gets the socket definitions from `src/bt.h`.
 
 ## Window size
 
@@ -134,208 +236,26 @@ A name found among the paired devices is appended to the hosts file under the na
 
 All three clients connect to RFCOMM channel 22 directly, answer the server's size query for the terminal, and quit on `~.` at the start of a line. Escape sequences in what is typed (arrow keys, the terminal's own replies) don't count as typing for `~.`.
 
-- **Linux** (`btconsole NAME`, in `src/btconsole.c`): with several adapters it connects from the one paired with the box; `-i hci1` picks one. It looks names up among the paired devices through BlueZ over D-Bus; built with `DBUS=0` it only knows addresses and the hosts file.
+- **Linux** (`btconsole NAME`, in `src/btconsole.c`): with several adapters it connects from the one paired with the box; `-i hci1` picks one. It looks names up among the paired devices through BlueZ over D-Bus; without bluetoothd it knows only addresses and the hosts file.
 - **macOS** (`macos/src/btconsole/main.swift`, IOBluetooth): `/dev/cu.<name>` doesn't work on macOS 26: the port opens but no channel is ever set up. The client opens the channel itself; the header of the Swift file lists what macOS 26 needs for that. macOS asks once per terminal app for Bluetooth access. `BTCONSOLE_DEBUG=1` traces the SDP query and channel open. `--probe NAME` prints the prompt and exits. The first connection after the box restarted can time out ("no RFCOMM connection within 30 s"); the next one works.
 - **Windows** (`windows/btconsole.c`): Winsock's Bluetooth sockets, so no COM port. It runs the console in its VT modes, so Windows Terminal and the console window (Windows 10 1809 or later) handle what a Linux console sends. `BTCONSOLE_DEBUG=1` traces each key event and what is sent, passwords included. The release builds aren't code-signed, so Smart App Control blocks them.
 - **Other clients:** anything that speaks the Serial Port Profile should work, such as `rfcomm connect hci0 ADDRESS 22` with `screen /dev/rfcomm0`, or Android serial-terminal apps. Most terminals report their size at the start; kitty, foot, ghostty and other terminals with "mode 2048" follow resizes too. Otherwise the session stays at 80×24: run `stty rows N cols M`. A client that isn't a terminal (a script) sees the size queries as escape codes: `btconsole serve --no-winsize` turns them off.
 
-## bleconsole
+## The console over BLE
 
-The console over Bluetooth Low Energy is a second binary, `bleconsole`, that shares the session (`src/session.c`), the client's terminal loop (`src/console.c`) and the device management with btconsole. [BLE.md](BLE.md) describes it. The choices that aren't obvious:
+The daemon serves the console over Bluetooth Low Energy too; `bleconsole` is the client for it, sharing the session (`src/session.c`), the client's terminal loop (`src/console.c`) and the device management with btconsole. [BLE.md](BLE.md) describes both. The choices that aren't obvious:
 
-- **A binary of its own,** not `btconsole --ble`: RFCOMM and GATT share nothing below the session, the options differ, and a box with only one kind of controller needs only one of them running.
-- **The Linux client speaks ATT itself** on an L2CAP socket, not through bluetoothd's GATT client. bluetoothd picks the bearer for a dual-mode device by itself (and picks BR/EDR for a box it paired with that way), its write sockets give no backpressure, and a `DBUS=0` build would have no client at all.
-- **The server does go through bluetoothd:** the kernel gives the ATT channel of an incoming LE connection to whoever listens on it, and that is bluetoothd, which also owns pairing and the GATT database every central expects.
+- **The client is a binary of its own,** `bleconsole`: RFCOMM and GATT share nothing below the session, and the options differ. [PLAN.md](PLAN.md) has the plan for one client.
+- **The Linux client speaks ATT itself** on an L2CAP socket, not through bluetoothd's GATT client. bluetoothd picks the bearer for a dual-mode device by itself (and picks BR/EDR for a box it paired with that way), its write sockets give no backpressure, and a box without bluetoothd would have no client at all.
+- **Under bluetoothd the server goes through it:** the kernel gives the ATT channel of an incoming LE connection to whoever listens on it, and that is bluetoothd, which also owns pairing and the GATT database every central expects. On the own backend the daemon listens there itself.
 - **The Nordic UART Service** for the server, not a UUID of our own: every BLE terminal app knows it.
-- **Writes arrive as method calls** (`WriteValue`), not through a socket from `AcquireWrite`: a call says which device wrote, a socket doesn't.
+- **Writes arrive as method calls** under bluetoothd (`WriteValue`), not through a socket from `AcquireWrite`: a call says which device wrote, a socket doesn't.
 
 ## Link report and access list
 
-**Link report:** each server works out how a link is protected when a session starts (`src/link.c`): whether it is encrypted, from the kernel (`HCIGETCONNINFO`); Secure Connections or legacy, and Just Works or authenticated, from the key type bluetoothd or minigatt stored for the device; and over LE the key size (`BT_SECURITY` on the socket). It sends that as `ESC ] btconsole;link link=… encryption=… keysize=… mitm=… BEL` before anything else, and appends the same fields to the pong. The clients take the sequence out of the output (`src/linkreport.c`, and a copy in each Swift client), add what their own system tells them, and print one line or a warning. A terminal that gets the sequence anyway ignores it.
+**Link report:** each server works out how a link is protected when a session starts (`src/link.c`): whether it is encrypted, from the kernel (`HCIGETCONNINFO`); Secure Connections or legacy, and Just Works or authenticated, from the key type stored for the device (by bluetoothd or the own backend); and over LE the key size (`BT_SECURITY` on the socket). It sends that as `ESC ] btconsole;link link=… encryption=… keysize=… mitm=… BEL` before anything else, and appends the same fields to the pong. The clients take the sequence out of the output (`src/linkreport.c`, and a copy in each Swift client), add what their own system tells them, and print one line or a warning. A terminal that gets the sequence anyway ignores it.
 
 **Access list:** `src/access.c` reads `/etc/btconsole/access` in the session process, at each connection, before the enrolment passkey. The whole file is parsed every time; a line that doesn't parse refuses everyone, so a mistake can't let anyone in. For a line with user names, the session process asks the name itself on the pty (canonical mode, so the line discipline does the editing), checks it, and execs `login -p NAME` (`login -p -f NAME` for `nopasswd`); a name that isn't allowed gets the same `Login incorrect` as a wrong password. The device's address is what it goes by: the sessions need an encrypted link, and a device using a bonded device's address can't encrypt it without that bond's key.
-
-## Plan: one daemon
-
-**Status:** proposed, not built. It has two parts. The server: one daemon replaces `btconsole serve`, `bleconsole serve`, `btconsole pairing` and `minigatt`. The client: one `btconsole` replaces `btconsole` and `bleconsole`, finds out which transports a box offers, and connects over whichever comes up first ([below](#plan-one-client)). What goes over the air stays as it is, so either part works with the other's old version.
-
-### Why
-
-Today a server box runs up to four processes that each own part of the same links:
-
-| Process | Owns |
-|---|---|
-| `btconsole serve` | the RFCOMM listener, connectable, the SDP record |
-| `bleconsole serve` | the GATT service, the advertisement, the L2CAP channel's listener under bluetoothd |
-| `btconsole pairing` | the pairing window, the agent, the button |
-| `minigatt` (no bluetoothd) | the controller, keys, SDP, ATT on LE and on PSM 31, the GATT service and the L2CAP channel under minigatt |
-
-None of them knows what the others have open to the same device, and bluetoothd and the kernel make decisions about those links that none of them sees. Two found on 2026-12-12 with a Mac and the i1340P, both of which make macOS `bleconsole` fall back from the L2CAP channel to the service ("No such L2CAP connection"):
-
-1. **bluetoothd reconnects to the client.** With `PreferredBearer=last-used`, bluetoothd's default, a dual-mode device that connects over LE after its last connection was classic goes on the kernel's auto-connect list (`device_update_last_used()` → `device_set_auto_connect()`). After the session, the box connects back to the Mac as central as soon as the Mac advertises, and the next `bleconsole` gets that link, on which the Mac is peripheral and macOS opens no L2CAP channel.
-2. **macOS keeps the classic link up.** During a `btconsole` session macOS also opens ATT over classic (PSM 31), which both bluetoothd and minigatt serve. That keeps the link up after `~.`, and the next `bleconsole` runs GATT over classic, where there is no LE credit-based channel.
-
-The code is split the same way. `devices.c` and `pairing.c` each have a bluetoothd path and a minigatt path; `bleserve.c` hands its own options to minigatt over a control socket (`minigatt.h`, `mgclient.c`) when minigatt runs; the GATT table, the advertisement and the L2CAP listener exist once in `bleserve.c` and once in `minigatt.c`.
-
-### The shape
-
-```
-            ┌──────────────── btconsole serve ────────────────┐
- RFCOMM ───▶│ transports: RFCOMM listener, L2CAP channel,      │──fork──▶ session (session.c)
- LE ───────▶│ the GATT service                                 │          pty, getty, kmsg,
-            │ peers: every link and session, per device        │          access list, passkey
-            │ pairing: window, button, LED                     │
-            │ control socket: pair, reload, remove, status     │
-            ├──────────────────────────────────────────────────┤
-            │ backend: bluetoothd (D-Bus)  │  own (mgmt + ATT) │
-            └──────────────────────────────────────────────────┘
-```
-
-**One service, several transports,** like an inetd service that answers on TCP and UDP alike. The daemon delivers one console, with one set of features, and the transports only carry it. Whatever applies to a session applies on every transport or on none: the kernel log (`--kmsg`), the access list, the enrolment passkey, the bonded-only check, the idle and first-input timeouts, the window size, the ping and the link report. So does `--max-sessions`, which counts sessions on every transport together, 8 by default (today RFCOMM has the option with a default of 4, the L2CAP channel a fixed 8 and the service 1; the service's one-session rule stays, as a limit of that transport, not a setting). There are no per-transport settings for any of them, and a session can't tell which transport it runs on except from the link report. The only per-transport options are how each one listens: `--no-rfcomm`, `--channel`, `--no-sdp`, `--no-connectable` (RFCOMM); `--no-ble`, `--psm`, `--name`, `--gap` (BLE).
-
-**One process, sessions still forked.** The main process does everything that concerns the controller and the links, in one `poll()` loop as each server does now. Each session is still a process of its own (`src/session.c`): a crash or a hang in one session takes nothing else down, and the getty gets a clean process to start from.
-
-**The transports don't depend on the backend.** The RFCOMM listener and the L2CAP channel are kernel sockets under either backend, as they are now. Only the GATT service differs: bluetoothd's GATT server under bluetoothd, our own ATT server (minigatt's) otherwise.
-
-**Peers.** The main process keeps a table of each device's links (classic, LE, who is central) and its sessions on each transport. That table is what today's split lacks, and what the policies below work from.
-
-**Pairing** moves in: the button, the LED and the window are the daemon's. `btconsole pairing --now`, `btconsole devices remove` and `btconsole devices` ask the daemon over its [control socket](#the-control-socket).
-
-### The control socket
-
-Everything outside the daemon that wants it to do something goes through one Unix socket: the CLI, a button script, a provisioning tool, the init system's reload. It takes over minigatt's (`/run/minigatt.sock`) and replaces signalling a separate pairing process.
-
-**Where:** `/run/btconsole/control`. `/run/btconsole/` is the daemon's runtime directory (systemd's `RuntimeDirectory=btconsole`; the other init files create it), mode 0750, owned by root. Where there is no `/run` the daemon uses `/var/run/btconsole/` (OpenWrt, where `/var/run` lives in `/tmp`); the CLI looks in the same two places, in the same order. `--control PATH` on both sides overrides it, for tests. The SDP socket path, `/var/run/sdp` in `btconsole.c` and `/run/sdp` in `minigatt.c` today, follows the same rule.
-
-**Who:** the daemon checks the caller with `SO_PEERCRED`. Root may do everything. `status` is also open to one group, if `--control-group` names it, so that a monitoring user can read it without root. Nobody else gets an answer.
-
-**The protocol** is minigatt's: one request line, lines in answer, then the daemon closes, except where noted. Plain text, so a script can use it with `socat` or the CLI:
-
-| Request | Answer | |
-|---|---|---|
-| `pair [SECONDS]` | `open`, then `paired ADDRESS` or `refused ADDRESS` (already paired), then `closed WHY` | opens the pairing window (default 120 s). The connection stays open for the events; closing it doesn't close the window, so a button script can ask and go |
-| `pair stop` | `closed` | closes it early |
-| `reload` | `reloaded`, then a line per change, and `restart needed: WHAT` for what it can't change while running | reads the configuration again (below) |
-| `remove ADDRESS` | `removed ADDRESS` or `unknown ADDRESS` | deletes the bond, ends the device's sessions |
-| `drop ADDRESS` | `dropped ADDRESS` | ends the device's sessions and links, keeps the bond |
-| `status` | the backend, the adapters, the transports, and a line per device with its links and sessions (the peer table) | |
-| `version` | `btconsole vX.Y.Z` | |
-
-An unknown request gets `error WHAT` and the connection closes. The protocol only grows: a new request is a new word, and old requests keep their answers, so a script written now keeps working.
-
-**The CLI** stays the front end: `btconsole pairing --now [SECONDS]`, `btconsole devices remove`, and new `btconsole reload`, `btconsole status`, `btconsole drop NAME`. They take names, as the client does, and turn them into addresses before asking. The OpenWrt button script (`init/openwrt/btconsole.button`) keeps calling `btconsole pairing --now`, which returns as soon as the window is open.
-
-**Reload** needs a configuration the daemon can read again; a command line can't be. So the daemon's options move into `/etc/btconsole/btconsole.conf`: one option a line, by its long name without the dashes (`kmsg warn`, `no-ble`, `idle-timeout 15m`), `#` for comments. Options given on the command line still win over the file. `SIGHUP` is the same as `reload` (systemd's `ExecReload=`, procd's `reload_service`, OpenRC's `reload`).
-
-What a reload changes, and what it can't:
-
-- **At once, for new sessions:** the kernel log, the timeouts, the window size, `--max-sessions`. Sessions already open keep what they started with; none are ended to fit a lower limit. The access list and the passkey are read at each connection already.
-- **At once, by reopening:** a transport turned on or off, `--channel`, `--psm`, `--name`, `--gap`, `--no-sdp`, `--no-connectable`. The listener, the SDP record or the advertisement is replaced; sessions on it go on.
-- **Not while running:** `--adapter`, `--storage`, and the backend. The answer says `restart needed`, and the daemon keeps the old value until it restarts.
-
-### The two backends
-
-Chosen at startup:
-
-- **bluetoothd:** `org.bluez` has an owner on the system bus. Everything that is bluetoothd's goes through it, as `btconsole serve`, `bleconsole serve` and `btconsole pairing` do now: the GATT application and advertisement (`GattManager1`, `LEAdvertisingManager1`), the agent, adapter properties, `Device1.Disconnect`, `Adapter1.RemoveDevice`. Connectable and the SDP record stay on the mgmt socket and `/run/sdp`, as now.
-- **Own:** no `org.bluez` (no bluetoothd, or no D-Bus at all). The daemon owns the controller through the kernel's management socket, as minigatt does: settings, advertising, pairing, keys in `/var/lib/bluetooth` in bluetoothd's format, the SDP server on PSM 1 and `/run/sdp`, and ATT on LE.
-
-What a backend provides, and nothing more:
-
-| | bluetoothd | own |
-|---|---|---|
-| adapters, and their coming and going | D-Bus `ObjectManager` | mgmt index events |
-| connectable, advertising | mgmt; `LEAdvertisingManager1` | mgmt |
-| the GATT service, writes, notifications | `GattManager1`, `AcquireNotify`, `WriteValue` | own ATT server |
-| pairing window, yes/no to a pairing | `Agent1`, `Pairable`/`Discoverable` | mgmt (`USER_CONFIRM_REPLY`, …) |
-| keys: bonded?, key type for the link report | bluetoothd's files | the same files, written by us |
-| link up/down per device and bearer | mgmt events (read-only) | mgmt events |
-| disconnect a device, remove a bond | `Device1.Disconnect`, `RemoveDevice` | mgmt |
-
-**If bluetoothd appears later** on a box where the daemon owns the controller, the two would fight over it. The daemon watches for `org.bluez` to get an owner, logs it, and exits; the init system restarts it, and it starts on the bluetoothd backend. When bluetoothd goes away, the same in reverse. It never shares the controller with bluetoothd.
-
-The keys stay in bluetoothd's format and place, so switching between the backends, by installing or removing BlueZ, loses no pairings, as with minigatt now.
-
-### Policies that need the peer table
-
-- **No ATT over classic** (own backend). Our clients use RFCOMM over classic and the L2CAP channel or the service over LE; nothing of ours needs GATT on PSM 31. Not listening there, and leaving it out of the SDP records, removes cause 2 on those boxes.
-- **Drop a classic link nobody uses** (both backends). When a `btconsole` session ends and the device has no other session, the daemon disconnects the classic link after a short grace period (a second or two, for `~.` followed by a quick reconnect). Under bluetoothd that removes cause 2 too.
-- **bluetoothd's bearer preference** (bluetoothd backend). Cause 1 needs `PreferredBearer` set to `bredr` or `le` for the device, which bluetoothd 5.85 offers over D-Bus only with `-E` (experimental). The daemon sets it when `-E` is on, and otherwise logs once what to do. A per-device edit of the stored `info` file with bluetoothd stopped also works (tested on the i1340P), but that isn't something the daemon should do to bluetoothd's files.
-- **The service's one-session rule** (BLE.md) stays, but becomes a check in one table rather than a negotiation between processes.
-
-### What goes, what stays
-
-**Goes:** the `minigatt` and `bleconsole serve` processes, `mgclient.c` and the `mg_*` branches in `devices.c`, `pairing.c` and `bleserve.c`, the separate pairing service, `minigatt.service` and the `MINIGATT_OPTS` and `BLECONSOLE_OPTS` variables.
-
-**Stays:** the clients, the wire protocol (ping, link report, size, kmsg markers), `session.c`, the keys' format and location, `/etc/btconsole`, the RFCOMM channel (22) and the L2CAP PSM (`0xc3`), the GATT handles a Mac remembers (`/var/lib/btconsole/ble-handle`).
-
-**Binaries:** `btconsole serve` is the daemon, with RFCOMM, and BLE where the controller does LE, both on by default. `--no-rfcomm` and `--no-ble` turn one off, the same flags as the client's; `--psm 0` still leaves BLE with the service only. `bleconsole serve` and `minigatt` stay for one release as names that say where the options went and start `btconsole serve`.
-
-**Units:** one `btconsole.service` (and its OpenRC, sysvinit, runit and procd equivalents) with `After=bluetooth.service` and no `Wants=`: the daemon picks its backend from what is running. The installer translates `BTCONSOLE_OPTS`, `BLECONSOLE_OPTS`, `MINIGATT_OPTS` and `BTCONSOLE_PAIRING_OPTS` into `/etc/btconsole/btconsole.conf` once, says what it did, and keeps the old file as `.old`. On OpenWrt the init script writes the file from `/etc/config/btconsole` at each start and reload.
-
-### Steps
-
-1. **The merge, over both backends.** One PR: the daemon, the backend interface, the control socket, the units and the installer. No change in behaviour, apart from one process instead of four. Tested on the i1340P (bluetoothd), bpi-r4 and r76s (own), with every client.
-2. **The policies above,** in a small PR on top: no ATT over classic, dropping unused classic links, `PreferredBearer` under `-E`.
-3. **The macOS client** says why it fell back to the service without `BLECONSOLE_DEBUG`, for whatever remains.
-4. **One client** ([below](#plan-one-client)).
-
-### Open questions
-
-- **One adapter or all.** `btconsole serve` follows every adapter, minigatt runs on one. The own backend could follow every adapter too; is that worth it on a box that is only a console?
-- **The bridge.** Under bluetoothd the service's notifications go through a bridge process (`blebridge.c`) that paces them. In one daemon it could be part of the main loop, or stay a process per session.
-
-## Plan: one client
-
-**Status:** proposed, not built; the second part of the plan above. `btconsole NAME` connects over RFCOMM or BLE, whichever the box offers and comes up first. On Linux, macOS and Windows alike, one binary replaces `btconsole` and `bleconsole`.
-
-### Why
-
-The user has to know which transport a box has and pick the binary for it, and the two clients keep separate hosts files (`~/.btconsole/hosts` with classic addresses, `~/.bleconsole/hosts` with LE addresses or, on macOS, CoreBluetooth IDs). On each platform the two share the terminal side already (`src/console.c`, `macos/src/Common.swift`, `windows/wincon.c`); what differs is only how the byte stream is opened.
-
-### Connecting: happy eyeballs
-
-The transports, fastest first: the L2CAP channel (LE, 150–500 ms from a paired Mac), RFCOMM, and the GATT service (LE, a few kB/s). The LE side decides between the channel and the service itself once it is connected, by reading the PSM characteristic, as now. So the race is between two attempts, classic and LE:
-
-1. **Start the expected winner.** The one that won last time for this box, from the hosts file. With no history: LE where the box is known over LE, otherwise RFCOMM.
-2. **Start the other after a head start,** 300 ms, or once the first has failed. Not both at once: paging and LE connecting share the radio, and each slows the other.
-3. **The first open byte stream wins:** a connected RFCOMM socket, an open L2CAP channel, or the service subscribed. The link must be encrypted, as now. If LE comes up on the service only, RFCOMM gets a further second to win, since the service is many times slower.
-4. **Close the loser completely before the session starts:** its socket, its pending connection (`cancelPeripheralConnection` on macOS), and its link where the client opened one. The wake-up CR, and with it the session, goes only to the winner. A loser that already reached the server gets no session: the server waits for input (`--first-input-timeout`), and the one daemon's peer table drops a link nobody uses.
-5. **Remember the winner** in the hosts file, so the next connection starts with it.
-
-What the race has to avoid is what made the ghosts above: a link left up by the attempt that lost. Two cases are known now:
-
-- **macOS with a classic link to the box already up** reaches the GATT service over classic, where the L2CAP channel can't exist. The client checks for that link first (`IOBluetoothDevice.isConnected()`) and, if it's there, takes RFCOMM.
-- **A box that reconnected to the client** (bluetoothd's auto-connect) shows up as an LE link with the client as peripheral. The client can't undo that; the server's `PreferredBearer` policy has to.
-
-`-v` (or `BTCONSOLE_DEBUG`) says which attempt started when, which won, and why the other lost.
-
-### Knowing the box
-
-One hosts file, `~/.btconsole/hosts`: a name and what is known of it per transport, the classic address, the LE address and type (Linux, Windows) or the CoreBluetooth ID (macOS), the serial adapter's profile, and the last winner. The first run reads `~/.bleconsole/hosts` into it.
-
-- **A name** is looked up in the hosts file, among the paired devices, and in an LE scan (Linux, macOS): a scan costs a few seconds, so it runs only if the hosts file has nothing for LE, in parallel with the classic attempt.
-- **The same box over both:** on Linux and Windows the box's LE address is its public classic address, so they match. macOS gives no LE address, so the client matches by name the first time, and after that by the box's address, which the server puts in the pong and the link report (`addr=`, new; older servers don't, and the client then goes by name).
-- **Serial adapters** (Airconsole, Nordic UART and the other profiles in [BLE.md](BLE.md#adapters-it-knows)) are LE only: a scan result with a known adapter profile starts no RFCOMM attempt. Classic serial adapters (SPP) are RFCOMM only.
-
-### Options
-
-- `--no-rfcomm`, `--no-ble`: race only the other; the same flags as the server's. `--no-channel` stays (LE through the service only).
-- The rest are the two clients' options together; they don't collide except `-c/--count`, which means the same in both. Options for LE only (`--profile`, `--write`, `--notify`, `--pace`, `--raw`, `--random`, `--encrypt`) imply `--no-rfcomm`.
-- `btconsole scan` lists what an LE scan and the paired classic devices find, one line per box, with the transports it has. `btconsole --list` stays.
-- `bleconsole` stays as a name for `btconsole --no-rfcomm`, for one release, then for good if it costs nothing.
-
-### Per platform
-
-- **Linux** (`src/btconsole.c`, `src/bleconsole.c`): kernel sockets for both; one `poll()` loop races them.
-- **macOS** (`macos/src/btconsole/main.swift`, `macos/src/bleconsole/main.swift`, `Common.swift`): IOBluetooth for RFCOMM, CoreBluetooth for LE, in one process on the main run loop. One binary also means one Bluetooth permission prompt per terminal app instead of two.
-- **Windows** (`windows/btconsole.c`, `windows/bleconsole.c`): Winsock for RFCOMM, the desktop GATT functions (`BluetoothGATT*`) for LE. Those reach only devices added in Settings, offer no scan and no L2CAP channel, so LE there is always the service, the box has to be added first, and RFCOMM gets the head start.
-
-### Open questions
-
-- **The head start.** 300 ms is a guess; measure it per platform against a box that has both, with and without history.
-- **Pinging both.** `-c/--count` pings over the winner; is a `--all` that pings each transport separately worth having for diagnosing a box?
-- **Pairing.** One pairing covers both transports (the box derives the other key), but which transport should a first connection to an unpaired box pair over?
 
 ## Hardware
 

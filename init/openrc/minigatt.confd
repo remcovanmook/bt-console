@@ -1,2 +1,0 @@
-# /etc/conf.d/minigatt: minigatt options, e.g. "--adapter hci1"
-MINIGATT_OPTS=""

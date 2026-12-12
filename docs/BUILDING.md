@@ -5,43 +5,39 @@
 ## What the box needs at runtime
 
 - **Kernel:** `CONFIG_BT`, `CONFIG_BT_BREDR`, `CONFIG_BT_RFCOMM`, and the driver for the controller (`CONFIG_BT_HCIBTUSB` for USB dongles, `CONFIG_BT_HCIUART_*` for on-board UART chips). Classic Bluetooth (BR/EDR) is required; BLE-only controllers can't do RFCOMM. `CONFIG_BT_RFCOMM_TTY` isn't needed.
-- **BlueZ, or minigatt:** `bluetoothd`, with the D-Bus system bus, or [minigatt](../README.md#without-bluez-minigatt) in its place (built here, no D-Bus). btconsole uses the kernel's Bluetooth sockets directly, and D-Bus only to talk to `bluetoothd` for pairing mode, `btconsole devices` and names; under minigatt it uses minigatt's control socket and bluetoothd's files instead.
-- **For `bleconsole serve`:** `CONFIG_BT_LE`, a controller that does Low Energy, and BlueZ 5.62 or later. It doesn't need Classic Bluetooth.
+- **BlueZ, optionally:** where `bluetoothd` runs, with the D-Bus system bus, btconsole works through it; where it doesn't, it owns the controller itself through the kernel's management socket ([the own backend](../README.md#without-bluez)). Either way the console's channels are the kernel's Bluetooth sockets.
+- **For the console over BLE:** `CONFIG_BT_LE`, a controller that does Low Energy, and with bluetoothd, BlueZ 5.62 or later.
 - **A getty or login** for sessions: the first of `agetty`, OpenWrt's `/usr/libexec/login.sh`, busybox `getty`, `/bin/login`.
 
 ## Building on the box
 
 ```bash
-apt install build-essential pkg-config libsystemd-dev bluez
+apt install build-essential git meson ninja-build gperf
 make
 sudo make install
 ```
 
-**Why `libsystemd-dev`:** pairing mode, `btconsole devices` and connecting by name talk to `bluetoothd` over D-Bus, through sd-bus. The header and library come from libsystemd (`libsystemd-dev`, `systemd-devel`). Without it:
-- **`make DBUS=basu`:** uses [basu](https://git.sr.ht/~emersion/basu), sd-bus without systemd, for OpenWrt, Alpine, Void and other systems without systemd.
-- **`make DBUS=0`:** builds without D-Bus, for a box that runs minigatt: pairing mode, `devices` and `bleconsole serve` work through minigatt, but not with bluetoothd.
+**Why meson, ninja and gperf:** the server's bluetoothd backend, `btconsole devices` and connecting by name talk to `bluetoothd` over D-Bus, through sd-bus. That comes from [basu](https://git.sr.ht/~emersion/basu), systemd's sd-bus on its own: the first `make` fetches it and builds it with meson (`tools/basu.sh`, into `build/native/`), and links it in statically. A box with no bluetoothd or no system bus runs the same binary: it finds that out at startup.
 
-A build like this links `libsystemd.so.0`, so it runs on boxes with the same distribution and architecture. The static builds below run anywhere.
+**Static:** `make` links everything statically, so the console keeps working on a box whose shared libraries or `ld.so` are broken, as long as the kernel runs and the filesystem can be read. Users and groups are read from `/etc/passwd` and `/etc/group` directly, not through NSS. With glibc the linker still warns about `getaddrinfo` and `getpwuid_r` in basu: those are on paths btconsole never takes (TCP buses, user names in basu's errors). The release binaries are built against musl, with zig (`tools/cross-build.sh`), which has no NSS at all.
 
-`make` builds `btconsole`, `bleconsole` and `minigatt`. `sh tests/ble.sh` tests bleconsole against a mock of bluetoothd (it needs `dbus-daemon` and python3 with `dbus-next`); `sh tests/minigatt.sh` tests minigatt without a radio.
+`make` builds `btconsole` and `bleconsole`. `make check` runs the unit tests.
 
-**`make install`** puts the binaries in `/usr/local/bin` (`/usr/bin` on OpenWrt) and the service files for the init system it finds: systemd, procd (OpenWrt), OpenRC, runit or sysvinit. `make install INIT=runit` picks one. The service files are in `init/`:
+**`make install`** puts the binaries in `/usr/local/bin` (`/usr/bin` on OpenWrt), `/etc/btconsole/btconsole.conf` if there is none yet, and one service, `btconsole serve`, for the init system it finds: systemd, procd (OpenWrt), OpenRC, runit or sysvinit. `make install INIT=runit` picks one. The service files are in `init/`:
 
 | Init system | Installs | Then |
 |---|---|---|
-| systemd | `btconsole.service`, `btconsole-pairing.service`, `bleconsole.service` | `systemctl enable --now btconsole` |
+| systemd | `btconsole.service` | `systemctl enable --now btconsole` |
 | OpenWrt (procd) | `/etc/init.d/btconsole`, `/etc/config/btconsole` | `/etc/init.d/btconsole enable && /etc/init.d/btconsole start` |
-| OpenRC | `/etc/init.d/btconsole`, `btconsole-pairing`, `/etc/conf.d/btconsole` | `rc-update add btconsole default && rc-service btconsole start` |
-| runit | `/etc/sv/btconsole`, `btconsole-pairing` (options in `conf`, logs to syslog) | `ln -s /etc/sv/btconsole /var/service/` |
-| sysvinit | `/etc/init.d/btconsole`, `btconsole-pairing` (`start-stop-daemon`, logs to syslog) | `update-rc.d btconsole defaults && service btconsole start` |
+| OpenRC | `/etc/init.d/btconsole` | `rc-update add btconsole default && rc-service btconsole start` |
+| runit | `/etc/sv/btconsole` (logs to syslog) | `ln -s /etc/sv/btconsole /var/service/` |
+| sysvinit | `/etc/init.d/btconsole` (`start-stop-daemon`, logs to syslog) | `update-rc.d btconsole defaults && service btconsole start` |
 
-Each also gets a `bleconsole` service (on OpenWrt: `option ble '1'` in `/etc/config/btconsole`), which is installed but not enabled.
-
-Each also gets a `minigatt` service, which starts only where there is no `bluetoothd`; enable it on such a box (`make install` says how; on OpenWrt the `btconsole` service starts it itself). The installer and the packages enable it for you.
+The options are in `/etc/btconsole/btconsole.conf` on all of them.
 
 **`make install-sdp`** (systemd) adds a `bluetooth.service` drop-in that runs `bluetoothd --compat`, so btconsole can publish its Serial Port record, which macOS clients need. It assumes `bluetoothd` is in `/usr/libexec/bluetooth/` (Arch: `/usr/lib/bluetooth/`). Restart `bluetooth` after it.
 
-**Check it:** the log should show `listening on RFCOMM channel 22` and `hci0: connectable`.
+**Check it:** `sudo btconsole status` names the backend; the log should show `listening on RFCOMM channel 22` and `hci0: connectable`.
 
 ## Static builds for every architecture
 
@@ -50,7 +46,7 @@ pip install ziglang
 ZIG="python3 -m ziglang" tools/cross-build.sh            # all of them, or name some: aarch64 mips
 ```
 
-`tools/cross-build.sh` cross-compiles with zig into `dist/`: static musl binaries of `btconsole`, `bleconsole` and `minigatt` for x86_64, i386, aarch64, armv7, armv6, riscv64, mips, mipsel and ppc64le (`btconsole` and `bleconsole` 330–540 KB each, `minigatt` 120–200 KB; mips is the largest), and the Windows clients for x86_64 and arm64. For each Linux target it builds basu and links it in; that needs meson, ninja and gperf. `DBUS=0` leaves basu out.
+`tools/cross-build.sh` cross-compiles with zig into `dist/`: static musl binaries of `btconsole` and `bleconsole` for x86_64, i386, aarch64, armv7, armv6, riscv64, mips, mipsel and ppc64le, and the Windows clients for x86_64 and arm64. For each Linux target it builds basu and links it in; that needs meson, ninja and gperf.
 
 ## The clients
 

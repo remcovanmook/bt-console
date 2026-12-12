@@ -70,5 +70,5 @@ $changed = Set-UserPath $true
 Say "installed btconsole and bleconsole $Version ($arch) in $dir"
 if ($changed) { Say 'added to your PATH: open a new terminal to use it' }
 Say 'next: pair this computer with the server (Settings > Bluetooth & devices), then: btconsole NAME'
-Say 'a BLE serial adapter, or a box running bleconsole serve: add it in the same place, then: bleconsole NAME'
+Say 'a BLE serial adapter, or a box running btconsole serve: add it in the same place, then: bleconsole NAME'
 exit 0

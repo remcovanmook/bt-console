@@ -2,8 +2,8 @@
 # architecture and format, with:
 #   ARCH       Go-style architecture (amd64, 386, arm64, arm7, arm6, riscv64, ppc64le)
 #   VERSION    e.g. 0.1.0, or 0.0.0+git88de489 for an untagged build
-# It runs in a staging directory: btconsole, bleconsole, minigatt, the service files with /usr/bin
-# paths, scripts/.
+# It runs in a staging directory: btconsole, bleconsole, the service files with /usr/bin paths,
+# conf/, scripts/.
 name: btconsole
 arch: ${ARCH}
 platform: linux
@@ -14,13 +14,13 @@ maintainer: bt-console <noreply@users.noreply.github.com>
 description: |-
   Login console over Bluetooth RFCOMM and Bluetooth Low Energy.
   A server that gives paired devices a login prompt over Bluetooth, for headless boxes
-  without a serial console, and the client for it (btconsole); the same over Bluetooth
-  Low Energy, with a client for BLE serial adapters (bleconsole). Statically linked.
+  without a serial console, over RFCOMM and BLE, with bluetoothd or without it; the client
+  for it (btconsole), and a client for BLE serial adapters (bleconsole). Statically linked.
 homepage: https://github.com/remcovanmook/bt-console
 license: GPL-2.0-or-later
 
-# No dependencies: with bluez installed bluetoothd is the daemon, without it minigatt stands in,
-# with no D-Bus (the minigatt service starts only where there is no bluetoothd).
+# No dependencies: with bluetoothd running the daemon works through it; without, it owns the
+# controller itself, with no D-Bus.
 suggests:
   - bluez
 
@@ -31,44 +31,18 @@ contents:
   - src: bleconsole
     dst: /usr/bin/bleconsole
     file_info: { mode: 0755 }
-  - src: minigatt
-    dst: /usr/bin/minigatt
-    file_info: { mode: 0755 }
+  - src: conf/btconsole.conf
+    dst: /etc/btconsole/btconsole.conf
+    type: config|noreplace
 
   # systemd (deb, rpm)
   - src: systemd/btconsole.service
     dst: /usr/lib/systemd/system/btconsole.service
     packager: deb
-  - src: systemd/btconsole-pairing.service
-    dst: /usr/lib/systemd/system/btconsole-pairing.service
-    packager: deb
   - src: systemd/btconsole.service
     dst: /usr/lib/systemd/system/btconsole.service
     packager: rpm
-  - src: systemd/btconsole-pairing.service
-    dst: /usr/lib/systemd/system/btconsole-pairing.service
-    packager: rpm
-  - src: systemd/bleconsole.service
-    dst: /usr/lib/systemd/system/bleconsole.service
-    packager: deb
-  - src: systemd/bleconsole.service
-    dst: /usr/lib/systemd/system/bleconsole.service
-    packager: rpm
-  - src: systemd/minigatt.service
-    dst: /usr/lib/systemd/system/minigatt.service
-    packager: deb
-  - src: systemd/minigatt.service
-    dst: /usr/lib/systemd/system/minigatt.service
-    packager: rpm
-  - src: default/btconsole
-    dst: /etc/default/btconsole
-    type: config|noreplace
-    packager: deb
-  - src: default/btconsole
-    dst: /etc/default/btconsole
-    type: config|noreplace
-    packager: rpm
-  # bluetoothd --compat, for the SDP record macOS clients need: opt-in, see the README
+  # bluetoothd --compat, for the SDP record macOS clients need under bluetoothd: opt-in, see the README
   - src: systemd/bluetooth-compat.conf
     dst: /usr/share/btconsole/bluetooth-compat.conf
     packager: deb
@@ -76,24 +50,9 @@ contents:
     dst: /usr/share/btconsole/bluetooth-compat.conf
     packager: rpm
 
-  # sysvinit (deb: Devuan, Debian without systemd; systemd ignores these next to the units)
+  # sysvinit (deb: Devuan, Debian without systemd; systemd ignores it next to the unit)
   - src: sysvinit/btconsole
     dst: /etc/init.d/btconsole
-    type: config
-    file_info: { mode: 0755 }
-    packager: deb
-  - src: sysvinit/btconsole-pairing
-    dst: /etc/init.d/btconsole-pairing
-    type: config
-    file_info: { mode: 0755 }
-    packager: deb
-  - src: sysvinit/bleconsole
-    dst: /etc/init.d/bleconsole
-    type: config
-    file_info: { mode: 0755 }
-    packager: deb
-  - src: sysvinit/minigatt
-    dst: /etc/init.d/minigatt
     type: config
     file_info: { mode: 0755 }
     packager: deb
@@ -102,30 +61,6 @@ contents:
   - src: openrc/btconsole
     dst: /etc/init.d/btconsole
     file_info: { mode: 0755 }
-    packager: apk
-  - src: openrc/btconsole-pairing
-    dst: /etc/init.d/btconsole-pairing
-    file_info: { mode: 0755 }
-    packager: apk
-  - src: openrc/btconsole.confd
-    dst: /etc/conf.d/btconsole
-    type: config|noreplace
-    packager: apk
-  - src: openrc/bleconsole
-    dst: /etc/init.d/bleconsole
-    file_info: { mode: 0755 }
-    packager: apk
-  - src: openrc/bleconsole.confd
-    dst: /etc/conf.d/bleconsole
-    type: config|noreplace
-    packager: apk
-  - src: openrc/minigatt
-    dst: /etc/init.d/minigatt
-    file_info: { mode: 0755 }
-    packager: apk
-  - src: openrc/minigatt.confd
-    dst: /etc/conf.d/minigatt
-    type: config|noreplace
     packager: apk
 
   - src: doc/

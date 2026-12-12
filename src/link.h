@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
  * How well a Bluetooth link is protected. The server knows best: the kernel's view of the link and
- * the keys bluetoothd (or minigatt) stored for the device, which say how it paired. It sends that to
+ * the keys bluetoothd (or btconsole serve's own backend) stored for the device, which say how it paired. It sends that to
  * the client in the pong and once at the start of a session, as an escape sequence the clients take
  * out of the output (and terminals ignore):
  *

@@ -3,14 +3,13 @@
  * bleconsole: btconsole's friend for Bluetooth Low Energy.
  *
  *   bleconsole NAME|ADDRESS            connect to a BLE serial adapter (an Airconsole, an HM-10,
- *                                      anything with a Nordic UART Service, ...) or to a
- *                                      bleconsole server; "~." quits
+ *                                      anything with a Nordic UART Service, ...) or to
+ *                                      btconsole serve over BLE; "~." quits
  *   bleconsole scan                    look for them
- *   bleconsole ping NAME|ADDRESS       is a bleconsole server there?
- *   bleconsole serve [-- command ...]  a login console as a Nordic UART Service (bleserve.c)
+ *   bleconsole ping NAME|ADDRESS       is a btconsole server there?
  *
  * The client talks ATT on an L2CAP socket itself (gatt.c); bluetoothd is only asked for scans and
- * names. The server registers its service with bluetoothd. docs/BLE.md has the rest.
+ * names. The server is btconsole serve's. docs/BLE.md has the rest.
  */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -18,7 +17,6 @@
 #include <getopt.h>
 #include <limits.h>
 #include <poll.h>
-#include <pwd.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,7 +29,6 @@
 #include "console.h"
 #include "kmsg.h"
 #include "link.h"
-#include "minigatt.h"
 #include "session.h"
 #include "util.h"
 
@@ -47,12 +44,10 @@ struct host {
 static void hosts_path(char *buf, size_t len, int dir_only)
 {
 	const char *home = getenv("HOME");
-	struct passwd *pw;
+	char dir[256];
 
-	if (!home || !*home) {
-		pw = getpwuid(getuid());
-		home = pw ? pw->pw_dir : "/";
-	}
+	if (!home || !*home)
+		home = etc_user(getuid(), NULL, 0, NULL, dir, sizeof(dir)) == 0 ? dir : "/";
 	snprintf(buf, len, "%s/.bleconsole%s", home, dir_only ? "" : "/hosts");
 }
 
@@ -155,16 +150,13 @@ static int resolve(struct target *t, const char *who)
 	snprintf(t->name, sizeof(t->name), "%s", who);
 	if (is_address(who)) {
 		clean_address(who, h->address);
-#ifdef HAVE_SDBUS
 		if (t->random < 0) {
 			struct ble_dev d;
 
 			if (ble_known(h->address, &d) == 0)
 				h->random = d.random;
 		}
-#endif
 	} else if (!hosts_find(who, h)) {
-#ifdef HAVE_SDBUS
 		struct ble_dev d;
 		int r;
 
@@ -179,14 +171,9 @@ static int resolve(struct target *t, const char *who)
 			snprintf(t->name, sizeof(t->name), "%s", d.name);
 			t->save = 1;
 		} else
-#endif
 		{
 			fprintf(stderr, "bleconsole: don't know \"%s\": not an address, not in ~/.bleconsole/hosts%s\n", who,
-#ifdef HAVE_SDBUS
 				", not seen in a scan\n  (bleconsole scan shows what is in range)"
-#else
-				"\n  (built without D-Bus: no scan. Give the address, with -r if it's a random one)"
-#endif
 				);
 			return -1;
 		}
@@ -287,11 +274,10 @@ static void usage(FILE *f)
 		"\n"
 		"usage: bleconsole [options] NAME|ADDRESS      connect (\"~.\" at the start of a line quits)\n"
 		"       bleconsole scan [-a] [-t SECONDS] [-i ADAPTER]   BLE serial adapters in range (-a: every LE device)\n"
-		"       bleconsole ping [-c N] NAME|ADDRESS    is a bleconsole server there?\n"
+		"       bleconsole ping [-c N] NAME|ADDRESS    is a btconsole server there?\n"
 		"       bleconsole -l, --list                  the hosts file\n"
 		"       bleconsole --profiles                  the adapters it knows\n"
 		"       bleconsole -V, --version\n"
-		"       bleconsole serve [options] [-- command ...]   run the server (bleconsole serve --help)\n"
 		"\n"
 		"NAME is a name from ~/.bleconsole/hosts (\"name address public|random [profile]\" lines)\n"
 		"or of a device a scan finds; one found that way is added to the hosts file.\n"
@@ -307,9 +293,9 @@ static void usage(FILE *f)
 		"      --encrypt          ask for an encrypted link first (pairs if needed)\n"
 		"      --pace MS          wait MS after each packet sent, for an adapter that drops pasted text\n"
 		"      --no-cr            don't send a CR on connecting\n"
-		"  -k, --dmesg            a bleconsole server run with --kmsg: start with the kernel log\n"
+		"  -k, --dmesg            a btconsole server run with --kmsg: start with the kernel log\n"
 		"                         it has buffered, not only new messages\n"
-		"      --no-channel       a bleconsole server: its GATT service, not its L2CAP channel\n");
+		"      --no-channel       a btconsole server: its GATT service, not its L2CAP channel\n");
 }
 
 static const struct option client_opts[] = {
@@ -470,7 +456,7 @@ static int ping_once(struct target *t, long *connect_ms)
 		}
 	}
 	close(g.fd);
-	printf("  no pong within %d s: not a bleconsole server (a serial adapter doesn't answer a ping)\n",
+	printf("  no pong within %d s: not a btconsole server (a serial adapter doesn't answer a ping)\n",
 	       PING_REPLY_MS / 1000);
 	return 0;
 }
@@ -515,7 +501,6 @@ static int ping_main(int argc, char **argv)
 
 static int scan_main(int argc, char **argv)
 {
-#ifdef HAVE_SDBUS
 	static struct ble_dev devs[128];
 	const char *adapter = NULL;
 	int seconds = SCAN_SECONDS, all = 0, c, n, i;
@@ -558,10 +543,6 @@ static int scan_main(int argc, char **argv)
 		printf("%-28s %s  %-6s %5d  %s\n", devs[i].name[0] ? devs[i].name : "-", devs[i].address,
 		       devs[i].random == 1 ? "random" : "public", devs[i].rssi, devs[i].profile ? devs[i].profile->name : "-");
 	return 0;
-#else
-	fprintf(stderr, "bleconsole: built without D-Bus support (DBUS=0): no scan. Find the address with bluetoothctl.\n");
-	return 2;
-#endif
 }
 
 int main(int argc, char **argv)
@@ -595,19 +576,5 @@ int main(int argc, char **argv)
 		return scan_main(argc - 1, argv + 1);
 	if (!strcmp(argv[1], "ping"))
 		return ping_main(argc - 1, argv + 1);
-	if (!strcmp(argv[1], "serve")) {
-#ifdef HAVE_SDBUS
-		return ble_serve(argc - 1, argv + 1);
-#else
-		if (argc > 2 && (!strcmp(argv[2], "-h") || !strcmp(argv[2], "--help"))) {
-			printf("usage: bleconsole serve [options] [-- command ...]\n\n"
-			       "Built without D-Bus: minigatt serves the console over BLE while this runs, with these\n"
-			       "options: --adapter, --name, --psm, --idle-timeout, --first-input-timeout, --no-winsize\n"
-			       "(as bleconsole serve's with bluetoothd).\n");
-			return 0;
-		}
-		return mg_serve(argv + 2);
-#endif
-	}
 	return client_main(argc, argv);
 }

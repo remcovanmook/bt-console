@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // bleconsole for macOS: connect to a BLE serial adapter (an Airconsole, an HM-10, anything with a Nordic
-// UART Service, ...) or to a "bleconsole serve" box, and use it as a terminal.
+// UART Service, ...) or to a "btconsole serve" box, and use it as a terminal.
 //
 //   bleconsole [options] NAME|ID          interactive; "~." at the start of a line quits
 //   bleconsole scan [-a] [-t SECONDS]     BLE serial adapters in range (-a: every device)
-//   bleconsole ping [-c N] NAME|ID        is a bleconsole server there? (no login; see src/session.c)
+//   bleconsole ping [-c N] NAME|ID        is a btconsole server there? (no login; see src/session.c)
 //   bleconsole --list | --profiles | --version
 //
 // macOS doesn't show a BLE device's address: CoreBluetooth gives each a UUID of its own, valid on this Mac
@@ -32,7 +32,7 @@ let profiles: [Profile] = [
     Profile(name: "nus", service: CBUUID(string: "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"),
             write: CBUUID(string: "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"),
             notify: CBUUID(string: "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"),
-            what: "Nordic UART Service: bleconsole serve, nRF5x, Adafruit Bluefruit, many others"),
+            what: "Nordic UART Service: btconsole serve, nRF5x, Adafruit Bluefruit, many others"),
     Profile(name: "airconsole", service: CBUUID(string: "0F1E4B13-16D2-4396-BF25-000000000000"),
             write: CBUUID(string: "0F1E4B13-16D2-4396-BF25-000000000001"),
             notify: CBUUID(string: "0F1E4B13-16D2-4396-BF25-000000000001"),
@@ -166,7 +166,7 @@ let bleVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersion
 let usage = """
     usage: bleconsole [options] NAME|ID       connect ("~." at the start of a line quits)
            bleconsole scan [-a] [-t SECONDS]  BLE serial adapters in range (-a: every device)
-           bleconsole ping [-c N] NAME|ID     is a bleconsole server there? (-c, --count: N rounds)
+           bleconsole ping [-c N] NAME|ID     is a btconsole server there? (-c, --count: N rounds)
            bleconsole -l, --list              the hosts file
            bleconsole --profiles              the adapters it knows
            bleconsole -V, --version
@@ -179,8 +179,8 @@ let usage = """
       -b, --baud N         Airconsole: set the serial line to N baud, 8N1
       --raw                Airconsole: plain bytes, no Telnet
       --no-cr              don't send a CR on connecting
-      --no-channel         a bleconsole server: its GATT service, not its L2CAP channel
-      -k, --dmesg          a bleconsole server run with --kmsg: start with the kernel log it
+      --no-channel         a btconsole server: its GATT service, not its L2CAP channel
+      -k, --dmesg          a btconsole server run with --kmsg: start with the kernel log it
                            has buffered, not only new messages
     """
 
@@ -188,7 +188,7 @@ enum Mode { case connect, scan, ping }
 var mode = Mode.connect
 var wantProfile: String?, wantService: CBUUID?, wantWrite: CBUUID?, wantNotify: CBUUID?
 var baud = 0, raw = false, sendCR = true, dmesg = false, scanAll = false, scanSeconds = 8.0, pingCount = 1
-var useChannel = true   // a bleconsole server that names an L2CAP channel: use that, not its service
+var useChannel = true   // a btconsole server that names an L2CAP channel: use that, not its service
 var who: String?
 
 func parseUUID(_ s: String) -> CBUUID {
@@ -492,7 +492,7 @@ final class Console: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, S
         if prof?.chunk20 ?? false { chunk = min(chunk, 20) }
         if (prof?.telnet ?? false) && !raw { telnet = Telnet() }
         dbg("profile \(profileName), write \(w!.uuid) (\(withResponse ? "with" : "without") response, \(chunk) bytes), notify \(n!.uuid)")
-        // A bleconsole server names the PSM of an L2CAP channel in its service: a stream with flow
+        // A btconsole server names the PSM of an L2CAP channel in its service: a stream with flow
         // control, and a session of its own. Reading it is what makes macOS pair, as subscribing does.
         if useChannel, prof?.name == "nus",
            let pc = (n!.service?.characteristics ?? []).first(where: { $0.uuid == psmUUID && $0.properties.contains(.read) }) {
@@ -551,7 +551,7 @@ final class Console: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, S
             fail("bleconsole: \(targetName!): turning notifications on failed: \(e.localizedDescription)\n  (macOS remembers this device's services wrongly: forget it in System Settings > Bluetooth,\n  or switch Bluetooth off and on, and pair again)", 1)
         }
         if let e = error {
-            fail("bleconsole: \(targetName!): turning notifications on failed: \(e.localizedDescription)\n  (a bleconsole server has to be in pairing mode the first time; its log says why)", 1)
+            fail("bleconsole: \(targetName!): turning notifications on failed: \(e.localizedDescription)\n  (a btconsole server has to be in pairing mode the first time; its log says why)", 1)
         }
         guard !ready else { return }
         ready = true
@@ -676,7 +676,7 @@ final class Console: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, S
         send(Array("\u{1b}]btconsole;ping\u{07}".utf8))
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
             guard round == self.pingRound, !self.roundOver else { return }
-            print("  no pong within 3 s: not a bleconsole server (a serial adapter doesn't answer a ping)")
+            print("  no pong within 3 s: not a btconsole server (a serial adapter doesn't answer a ping)")
             self.pingDone(ok: false)
         }
     }

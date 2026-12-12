@@ -14,9 +14,9 @@
  * Client side: dbus_find_paired() resolves a name to an address from this machine's paired devices,
  * and dbus_paired_adapters() says which local adapter(s) hold the pairing, to connect from.
  *
- * On a box that runs minigatt instead of bluetoothd, the devices are read from the files both of
- * them keep (/var/lib/bluetooth/<adapter>/<device>/info), and minigatt removes them. Built without
- * D-Bus (no HAVE_SDBUS), only that; so also without a system bus or bluetoothd to answer.
+ * On a box without bluetoothd, the devices are read from the files btconsole serve keeps there
+ * as bluetoothd does (/var/lib/bluetooth/<adapter>/<device>/info), and btconsole serve removes
+ * them, over its control socket: also without a system bus.
  */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -28,23 +28,11 @@
 #include <strings.h>
 #include <unistd.h>
 
-#ifdef HAVE_SDBUS
 #include "sdbus.h"
-#else
-/* what this file uses of sd-bus, for a build without it: no bus, so the files */
-typedef struct sd_bus sd_bus;
-typedef struct { const char *name, *message; } sd_bus_error;
-#define SD_BUS_ERROR_NULL			{ 0 }
-#define sd_bus_open_system(b)			(*(b) = NULL, -ENOSYS)
-#define sd_bus_unref(b)				((void)(b))
-#define sd_bus_error_free(e)			((void)(e))
-#define sd_bus_error_set_const(e, n, m)		((e)->name = (n), (e)->message = (m))
-#endif
 
 #include "access.h"
 #include "bt.h"
 #include "devices.h"
-#include "minigatt.h"
 #include "enrol.h"
 
 #define MAX_DEVICES 64
@@ -57,7 +45,6 @@ struct bt_device {
 	int paired, bonded, trusted, connected;	/* -1: unknown */
 };
 
-#ifdef HAVE_SDBUS
 static int read_props(sd_bus_message *m, struct bt_device *d)
 {
 	const char *key, *s;
@@ -89,7 +76,6 @@ static int read_props(sd_bus_message *m, struct bt_device *d)
 	}
 	return sd_bus_message_exit_container(m);
 }
-#endif
 
 static int by_name(const void *a, const void *b)
 {
@@ -103,7 +89,7 @@ static int by_name(const void *a, const void *b)
 #define BT_STORAGE	"/var/lib/bluetooth"
 #endif
 
-/* One value of a device's info file, as minigatt and bluetoothd keep it; 0 or -1. */
+/* One value of a device's info file, as btconsole serve and bluetoothd keep it; 0 or -1. */
 static int info_value(const char *path, const char *group, const char *key, char *out, size_t len)
 {
 	char line[1024], sect[64] = "";
@@ -127,7 +113,7 @@ static int info_value(const char *path, const char *group, const char *key, char
 }
 
 /*
- * Under minigatt: the devices in its files with a key, from every adapter's directory or the one
+ * Without bluetoothd: the devices in the files with a key, from every adapter's directory or the one
  * whose address is ADAPTER. Paired and bonded mean a stored key, as for bluetoothd; whether one
  * is connected isn't known.
  */
@@ -181,7 +167,31 @@ static int list_stored(const char *adapter, struct bt_device *devs, int max)
 	return n;
 }
 
-/* Under minigatt: ADAPTER, /org/bluez/hciN as bluetoothd names it, as an address into addr. */
+/*
+ * Is bluetoothd absent (org.bluez has no owner on the system bus, or there is no bus)? Then the
+ * devices are in the files, and btconsole serve owns the controller.
+ */
+static int no_bluetoothd(void)
+{
+	sd_bus *b = NULL;
+	sd_bus_message *m = NULL;
+	int owned = 0;
+
+	if (sd_bus_open_system(&b) >= 0 &&
+	    sd_bus_call_method(b, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+			       "NameHasOwner", NULL, &m, "s", "org.bluez") >= 0)
+		sd_bus_message_read(m, "b", &owned);
+	sd_bus_message_unref(m);
+	sd_bus_unref(b);
+	return !owned;
+}
+
+/* Only btconsole has the daemon's control socket (control.c); bleconsole lists, and no more. */
+int control_request(const char *given, const char *line, char *why, size_t len) __attribute__((weak));
+int control_read_line(int fd, char *buf, size_t len) __attribute__((weak));
+int control_daemon(void) __attribute__((weak));
+
+/* Without bluetoothd: ADAPTER, /org/bluez/hciN as bluetoothd names it, as an address into addr. */
 static const char *adapter_addr(const char *adapter, char addr[18])
 {
 	struct hci_dev_info di;
@@ -201,12 +211,12 @@ static const char *adapter_addr(const char *adapter, char addr[18])
 	return addr;
 }
 
-/* Paired devices known to bluetoothd (or minigatt), sorted by name, optionally on one adapter only. */
+/* Paired devices known to bluetoothd (or in its files), sorted by name, optionally on one adapter only. */
 static int list_paired(sd_bus *bus, const char *adapter, struct bt_device *devs, int max)
 {
 	int n = 0;
 
-	if (!bus || mg_running()) {
+	if (!bus || no_bluetoothd()) {
 		char addr[18];
 
 		n = list_stored(adapter_addr(adapter, addr), devs, max);
@@ -214,7 +224,6 @@ static int list_paired(sd_bus *bus, const char *adapter, struct bt_device *devs,
 			qsort(devs, n, sizeof(*devs), by_name);
 		return n;
 	}
-#ifdef HAVE_SDBUS
 	sd_bus_error e = SD_BUS_ERROR_NULL;
 	sd_bus_message *m = NULL;
 	const char *path, *iface;
@@ -254,7 +263,6 @@ static int list_paired(sd_bus *bus, const char *adapter, struct bt_device *devs,
 		return -1;
 	}
 	qsort(devs, n, sizeof(*devs), by_name);
-#endif
 	return n;
 }
 
@@ -453,10 +461,10 @@ static int access_main(const char *cmd, int argc, char **argv, const char *adapt
 			snprintf(name, sizeof(name), "%s", addr);
 		} else {
 			if (n < 0) {
-				r = mg_running() ? 0 : sd_bus_open_system(&bus);
+				r = no_bluetoothd() ? 0 : sd_bus_open_system(&bus);
 				n = r < 0 ? -1 : list_paired(bus, adapter, devs, MAX_DEVICES);
 				if (n < 0) {
-					fprintf(stderr, "btconsole: to find \"%s\" by name, bluetoothd or minigatt has to run; or give its address\n",
+					fprintf(stderr, "btconsole: to find \"%s\" by name, bluetoothd or btconsole serve has to run; or give its address\n",
 						who[i]);
 					rc = 1;
 					continue;
@@ -509,7 +517,7 @@ int devices_main(int argc, char **argv)
 	struct bt_device devs[MAX_DEVICES];
 	char adapter[64] = "";
 	sd_bus *bus = NULL;
-	int n, i, r, rc = 0, all = 0, yes = 0, argi = 1, minigatt;
+	int n, i, r, rc = 0, all = 0, yes = 0, argi = 1, own, via_daemon;
 	const char *cmd = "list";
 
 	if (argi + 1 < argc && (!strcmp(argv[argi], "--adapter") || !strcmp(argv[argi], "-i"))) {
@@ -539,12 +547,10 @@ int devices_main(int argc, char **argv)
 		return 2;
 	}
 
-	minigatt = mg_running();	/* then no D-Bus: its files, and its control socket */
-	r = minigatt ? 0 : sd_bus_open_system(&bus);
-	if (r == -ENOSYS) {
-		fprintf(stderr, "btconsole: minigatt isn't running (and this btconsole is built without D-Bus, for bluetoothd)\n");
-		return 1;
-	}
+	own = no_bluetoothd();	/* then no D-Bus: the files, and btconsole serve's control socket */
+	/* the daemon ends the device's sessions and links first, under either backend */
+	via_daemon = control_daemon && control_daemon();
+	r = own ? 0 : sd_bus_open_system(&bus);
 	if (r < 0) {
 		fprintf(stderr, "btconsole: system bus: %s\n", strerror(-r));
 		return 1;
@@ -566,7 +572,7 @@ int devices_main(int argc, char **argv)
 
 	for (i = all ? 0 : argi; all ? i < n : i < argc; i++) {
 		sd_bus_error e = SD_BUS_ERROR_NULL;
-		char answer[64] = "";	/* minigatt's, which e may point at */
+		char answer[160] = "";	/* btconsole serve's, which e may point at */
 		int k = all ? i : select_device(devs, n, argv[i], 0);
 
 		if (k == -1) {
@@ -587,9 +593,9 @@ int devices_main(int argc, char **argv)
 			}
 			continue;
 		}
-		if (!strcmp(cmd, "untrust") && minigatt) {
-			/* minigatt trusts nobody; bluetoothd's Trusted is left for bluetoothd */
-			printf("%s: %s\n", devs[k].name, devs[k].trusted ? "trusted by bluetoothd; minigatt trusts nobody: "
+		if (!strcmp(cmd, "untrust") && own) {
+			/* btconsole serve trusts nobody; bluetoothd's Trusted is left for bluetoothd */
+			printf("%s: %s\n", devs[k].name, devs[k].trusted ? "trusted by bluetoothd; btconsole serve trusts nobody: "
 			       "untrust it while bluetoothd runs" : "not trusted");
 			continue;
 		}
@@ -599,10 +605,8 @@ int devices_main(int argc, char **argv)
 					printf("%s: not trusted\n", devs[k].name);
 				continue;
 			}
-#ifdef HAVE_SDBUS
 			r = sd_bus_set_property(bus, "org.bluez", devs[k].path, "org.bluez.Device1",
 						"Trusted", &e, "b", 0);
-#endif
 		} else {
 			if (!yes && !isatty(STDIN_FILENO)) {
 				fprintf(stderr, "btconsole: not removing %s without --yes (no terminal to ask)\n",
@@ -619,24 +623,22 @@ int devices_main(int argc, char **argv)
 				if (!fgets(answer, sizeof(answer), stdin) || (answer[0] != 'y' && answer[0] != 'Y'))
 					continue;
 			}
-			if (minigatt) {
+			if (own || (!strcmp(cmd, "remove") && via_daemon)) {
 				char line[40];
 				int fd;
 
 				snprintf(line, sizeof(line), "remove %s\n", devs[k].address);
-				fd = mg_request(line);
-				r = fd >= 0 && mg_read_line(fd, answer, sizeof(answer)) > 0 && !strncmp(answer, "removed", 7) ? 0 : -EIO;
+				fd = control_request ? control_request(NULL, line, answer, sizeof(answer)) : -1;
+				r = fd >= 0 && control_read_line(fd, answer, sizeof(answer)) > 0 && !strncmp(answer, "removed", 7) ? 0 : -EIO;
 				if (fd >= 0)
 					close(fd);
 				if (r < 0)
-					sd_bus_error_set_const(&e, "minigatt", answer[0] ? answer : "no answer");
+					sd_bus_error_set_const(&e, "btconsole serve", answer[0] ? answer : "no answer");
 			}
-#ifdef HAVE_SDBUS
 			else {
 				r = sd_bus_call_method(bus, "org.bluez", devs[k].adapter, "org.bluez.Adapter1",
 						       "RemoveDevice", &e, NULL, "o", devs[k].path);
 			}
-#endif
 		}
 		if (r < 0) {
 			fprintf(stderr, "btconsole: %s %s: %s\n", cmd, devs[k].name,
@@ -718,10 +720,8 @@ int dbus_paired_adapters(const char *address, char adapters[][18], int max)
 	if (n > 0)
 		qsort(devs, n, sizeof(*devs), by_adapter);
 	for (i = 0; i < n && k < max; i++) {
-#ifdef HAVE_SDBUS
 		sd_bus_error e = SD_BUS_ERROR_NULL;
 		char *a = NULL;
-#endif
 
 		if (strcasecmp(devs[i].address, address) || devs[i].bonded == 0)
 			continue;
@@ -729,14 +729,12 @@ int dbus_paired_adapters(const char *address, char adapters[][18], int max)
 			snprintf(adapters[k++], 18, "%s", devs[i].adapter);
 			continue;
 		}
-#ifdef HAVE_SDBUS
 		if (sd_bus_get_property_string(bus, "org.bluez", devs[i].adapter, "org.bluez.Adapter1",
 					       "Address", &e, &a) >= 0 && a) {
 			snprintf(adapters[k++], 18, "%s", a);
 			free(a);
 		}
 		sd_bus_error_free(&e);
-#endif
 	}
 	sd_bus_unref(bus);
 	return k;
