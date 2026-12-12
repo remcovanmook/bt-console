@@ -5,28 +5,31 @@
 PREFIX ?= /usr/local
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo 0.1)
 MACOS_MIN ?= 12.0
+# Each is its main.swift and what the two share; the binaries land here, in macos/.
+BT_SRC = src/btconsole/main.swift src/Common.swift
+BLE_SRC = src/bleconsole/main.swift src/Common.swift
 
 all: btconsole bleconsole
 
-bleconsole: bleconsole.swift bleconsole.plist
+bleconsole: $(BLE_SRC) bleconsole.plist
 	sed 's/@VERSION@/$(VERSION)/' bleconsole.plist > .bleconsole.plist
-	swiftc -O -o $@ bleconsole.swift -framework CoreBluetooth \
+	swiftc -O -o $@ $(BLE_SRC) -framework CoreBluetooth \
 		-Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker .bleconsole.plist
 	codesign -s - -f $@
 
-btconsole: btconsole.swift Info.plist
+btconsole: $(BT_SRC) Info.plist
 	sed 's/@VERSION@/$(VERSION)/' Info.plist > .Info.plist
-	swiftc -O -o $@ btconsole.swift -framework IOBluetooth \
+	swiftc -O -o $@ $(BT_SRC) -framework IOBluetooth \
 		-Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker .Info.plist
 	codesign -s - -f $@
 
-universal: btconsole.swift Info.plist bleconsole.swift bleconsole.plist
+universal: $(BT_SRC) Info.plist $(BLE_SRC) bleconsole.plist
 	sed 's/@VERSION@/$(VERSION)/' Info.plist > .Info.plist
 	sed 's/@VERSION@/$(VERSION)/' bleconsole.plist > .bleconsole.plist
 	for a in arm64 x86_64; do \
-		swiftc -O -target $$a-apple-macos$(MACOS_MIN) -o .btconsole-$$a btconsole.swift -framework IOBluetooth \
+		swiftc -O -target $$a-apple-macos$(MACOS_MIN) -o .btconsole-$$a $(BT_SRC) -framework IOBluetooth \
 			-Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker .Info.plist || exit 1; \
-		swiftc -O -target $$a-apple-macos$(MACOS_MIN) -o .bleconsole-$$a bleconsole.swift -framework CoreBluetooth \
+		swiftc -O -target $$a-apple-macos$(MACOS_MIN) -o .bleconsole-$$a $(BLE_SRC) -framework CoreBluetooth \
 			-Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker .bleconsole.plist || exit 1; \
 	done
 	for b in btconsole bleconsole; do \
