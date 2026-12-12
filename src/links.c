@@ -31,6 +31,7 @@
 #define MGMT_EV_AUTH_FAILED		0x0011
 #define MGMT_EV_DEVICE_DISCONNECTED	0x000c
 #define MGMT_DEV_INITIATED		(1 << 3)	/* Device Connected flags: we connected */
+#define MGMT_STATUS_NOT_CONNECTED	0x02
 
 struct mgmt_hdr {
 	uint16_t opcode, index, len;
@@ -155,9 +156,20 @@ static void on_mgmt(int sock, short revents, void *ud)
 				bluez_link_down(addr, b);
 			break;
 		case MGMT_EV_CMD_COMPLETE:
-			if (plen < 3 || p[2])
+			if (plen < 3)
 				break;
 			op = p[0] | p[1] << 8;
+			if (op == MGMT_OP_DISCONNECT && plen >= 3 + 7 && (p[2] == 0 || p[2] == MGMT_STATUS_NOT_CONNECTED)) {
+				/* the link we dropped: the kernel sends Device Disconnected to every
+				 * mgmt socket but the one that asked, which gets only this */
+				addr_of(p + 3, addr, &b);
+				peers_link_down(addr, b);
+				if (backend == BACKEND_BLUETOOTHD)
+					bluez_link_down(addr, b);
+				break;
+			}
+			if (p[2])
+				break;
 			p += 3;
 			plen -= 3;
 			if (op == MGMT_OP_READ_INDEX_LIST && plen >= 2) {
