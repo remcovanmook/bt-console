@@ -6,7 +6,7 @@
  *   0x00000001  the public browse group (register_public_browse_group)
  *   0x00010000  Device ID: PnP 1.03, 1d6b:0246 version 5.85, source USB (register_device_id, main.c)
  *   then what the daemon adds (sdp_add): RFCOMM's Serial Port record.
- * No GATT records: GATT is on LE only (docs/DESIGN.md, "No ATT over classic"). No local socket
+ * No GATT records: the Mac finds ATT over classic without them (tested). No local socket
  * (/run/sdp): with no bluetoothd there is nothing else to register.
  * A search matches a record that holds every UUID of the pattern anywhere in it (sdp_match_uuid);
  * attributes go out in id order, cut to what the request and the channel's MTU allow, with
