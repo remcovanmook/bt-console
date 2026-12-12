@@ -540,6 +540,12 @@ static int backend_changed;
 #ifdef HAVE_SDBUS
 static sd_bus *watch_bus;
 
+/* The daemon's one connection to the system bus, for the bluetoothd backend too (bluez.c). */
+sd_bus *serve_bus(void)
+{
+	return watch_bus;
+}
+
 static int on_name_owner(sd_bus_message *m, void *ud, sd_bus_error *e)
 {
 	const char *name, *old, *new;
@@ -581,8 +587,12 @@ static void bus_io(int fd, short revents, void *ud)
 	while ((r = sd_bus_process(watch_bus, NULL)) > 0)
 		;
 	if (r < 0) {
-		logmsg("system bus: %s: no longer watching for bluetoothd", strerror(-r));
+		logmsg("system bus: %s: stopping", strerror(-r));
 		ev_del(fd);
+		if (backend == BACKEND_BLUETOOTHD) {
+			backend_changed = 1;	/* nothing works without it: the init system starts us again */
+			ev_stop();
+		}
 	}
 }
 #endif
@@ -674,6 +684,8 @@ int serve_main(int argc, char **argv)
 		return 1;
 	links_start();
 	watch_backend();
+	if (backend == BACKEND_BLUETOOTHD && bluez_start() < 0)
+		return 1;
 	if (!opt.rfcomm && !opt.ble)
 		logmsg("no transport to offer the console on (--no-rfcomm, --no-ble)");
 	if (rfcomm_start() < 0)
@@ -681,7 +693,7 @@ int serve_main(int argc, char **argv)
 	ble_start();
 	control_start();
 	logmsg("btconsole " VERSION ": the console%s%s, at most %d sessions, sessions run %s",
-	       opt.rfcomm ? " over RFCOMM" : "", opt.ble && backend == BACKEND_OWN ? (opt.rfcomm ? " and BLE" : " over BLE") : "",
+	       opt.rfcomm ? " over RFCOMM" : "", opt.ble ? (opt.rfcomm ? " and BLE" : " over BLE") : "",
 	       opt.max_sessions, opt.command[0]);
 
 	ev_run();
@@ -695,6 +707,8 @@ int serve_main(int argc, char **argv)
 	rfcomm_stop();
 	if (backend == BACKEND_OWN)
 		own_stop();
+	else
+		bluez_stop();
 	links_stop();
 	control_stop();
 	return backend_changed ? 1 : 0;	/* a failure, for Restart=on-failure */

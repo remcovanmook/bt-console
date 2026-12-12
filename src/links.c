@@ -28,6 +28,7 @@
 #define MGMT_EV_INDEX_ADDED		0x0004
 #define MGMT_EV_INDEX_REMOVED		0x0005
 #define MGMT_EV_DEVICE_CONNECTED	0x000b
+#define MGMT_EV_AUTH_FAILED		0x0011
 #define MGMT_EV_DEVICE_DISCONNECTED	0x000c
 #define MGMT_DEV_INITIATED		(1 << 3)	/* Device Connected flags: we connected */
 
@@ -135,12 +136,23 @@ static void on_mgmt(int sock, short revents, void *ud)
 			else
 				remember(addr, idx, 0);
 			peers_link_up(idx, addr, b, b == BEARER_LE ? !!(p[7] & MGMT_DEV_INITIATED) : -1);
+			if (backend == BACKEND_BLUETOOTHD)
+				bluez_link_up(idx, addr, b, b == BEARER_LE ? !!(p[7] & MGMT_DEV_INITIATED) : -1);
+			break;
+		case MGMT_EV_AUTH_FAILED:
+			/* under bluetoothd, pairing mode says why (own.c sees it on its own socket) */
+			if (plen < 8 || !adapter_selected(&opt.sel, idx) || backend != BACKEND_BLUETOOTHD)
+				break;
+			addr_of(p, addr, &b);
+			bluez_auth_failed(idx, addr, p[7]);
 			break;
 		case MGMT_EV_DEVICE_DISCONNECTED:
 			if (plen < 7 || !adapter_selected(&opt.sel, idx))
 				break;
 			addr_of(p, addr, &b);
 			peers_link_down(addr, b);
+			if (backend == BACKEND_BLUETOOTHD)
+				bluez_link_down(addr, b);
 			break;
 		case MGMT_EV_CMD_COMPLETE:
 			if (plen < 3 || p[2])

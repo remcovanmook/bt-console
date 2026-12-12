@@ -15,7 +15,7 @@ DBUS      ?= 1
 # What btconsole and bleconsole share: sessions, the terminal loop, the enrolment passkey.
 COMMON    := src/access.c src/console.c src/enrol.c src/kmsg.c src/link.c src/linkreport.c src/mgclient.c src/session.c src/sha512crypt.c src/term.c src/util.c
 # pairing and devices: over D-Bus with bluetoothd, or without it through minigatt (DBUS=0: only that)
-SRCS      := src/btconsole.c src/serve.c src/rfcomm.c src/control.c src/ev.c src/adapter.c src/peers.c src/links.c src/own.c src/gattd.c src/sdp.c src/ble.c src/pairing.c src/devices.c $(COMMON)
+SRCS      := src/btconsole.c src/serve.c src/rfcomm.c src/control.c src/ev.c src/adapter.c src/peers.c src/links.c src/own.c src/gattd.c src/sdp.c src/ble.c src/bluez.c src/pairing.c src/devices.c $(COMMON)
 BLE_SRCS  := src/bleconsole.c src/gatt.c src/telnet.c src/devices.c $(COMMON)
 ifeq ($(DBUS),1)
 BLE_SRCS  += src/blescan.c src/bleserve.c src/blebridge.c

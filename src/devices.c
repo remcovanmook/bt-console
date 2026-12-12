@@ -207,6 +207,7 @@ static int no_bluetoothd(void)
 /* Only btconsole has the daemon's control socket (control.c); bleconsole lists, and no more. */
 int control_request(const char *given, const char *line, char *why, size_t len) __attribute__((weak));
 int control_read_line(int fd, char *buf, size_t len) __attribute__((weak));
+int control_daemon(void) __attribute__((weak));
 
 /* Without bluetoothd: ADAPTER, /org/bluez/hciN as bluetoothd names it, as an address into addr. */
 static const char *adapter_addr(const char *adapter, char addr[18])
@@ -536,7 +537,7 @@ int devices_main(int argc, char **argv)
 	struct bt_device devs[MAX_DEVICES];
 	char adapter[64] = "";
 	sd_bus *bus = NULL;
-	int n, i, r, rc = 0, all = 0, yes = 0, argi = 1, own;
+	int n, i, r, rc = 0, all = 0, yes = 0, argi = 1, own, via_daemon;
 	const char *cmd = "list";
 
 	if (argi + 1 < argc && (!strcmp(argv[argi], "--adapter") || !strcmp(argv[argi], "-i"))) {
@@ -567,6 +568,8 @@ int devices_main(int argc, char **argv)
 	}
 
 	own = no_bluetoothd();	/* then no D-Bus: the files, and btconsole serve's control socket */
+	/* the daemon ends the device's sessions and links first, under either backend */
+	via_daemon = control_daemon && control_daemon();
 	r = own ? 0 : sd_bus_open_system(&bus);
 	if (r < 0) {
 		fprintf(stderr, "btconsole: system bus: %s\n", strerror(-r));
@@ -642,7 +645,7 @@ int devices_main(int argc, char **argv)
 				if (!fgets(answer, sizeof(answer), stdin) || (answer[0] != 'y' && answer[0] != 'Y'))
 					continue;
 			}
-			if (own) {
+			if (own || (!strcmp(cmd, "remove") && via_daemon)) {
 				char line[40];
 				int fd;
 

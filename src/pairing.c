@@ -400,7 +400,7 @@ static void open_window(struct pairing *p)
 
 	if (p->open)
 		return;
-	if (control_own_backend()) {
+	if (control_daemon()) {
 		char line[32], answer[160] = "";
 
 		snprintf(line, sizeof(line), "pair %u\n", p->window);
@@ -946,7 +946,7 @@ int pairing_main(int argc, char **argv)
 
 	/* without a system bus there is no bluetoothd either: btconsole serve, then, or nothing */
 	r = BUS(sd_bus_open_system(&p.bus), -ENOSYS);
-	if (r < 0 && !control_own_backend()) {
+	if (r < 0 && !control_daemon()) {
 		plog(HAVE_BLUETOOTHD ? "system bus: %s" : "btconsole serve isn't running%.0s", strerror(-r));
 		return 1;
 	}

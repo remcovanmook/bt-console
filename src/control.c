@@ -115,6 +115,7 @@ static void hold(void *ud, const char *fmt, ...)
 static void request(struct client *c, char *line)
 {
 	char *arg = strchr(line, ' ');
+	int own = backend == BACKEND_OWN;
 	bdaddr_t ba;
 
 	if (arg)
@@ -126,7 +127,7 @@ static void request(struct client *c, char *line)
 		if (backend == BACKEND_OWN)
 			own_status(say, c);
 		else
-			say(c, "backend bluetoothd");
+			bluez_status(say, c);
 		rfcomm_status(say, c);
 		ble_status(say, c);
 		peers_status(say, c);
@@ -148,14 +149,14 @@ static void request(struct client *c, char *line)
 		say(c, "dropped %s sessions=%d", arg, peers_drop(arg));
 	} else if (!strcmp(line, "drop")) {
 		say(c, "error drop: give a device's address");
-	} else if ((!strcmp(line, "pair") || !strcmp(line, "remove")) && backend != BACKEND_OWN) {
-		say(c, "error %s: under bluetoothd, btconsole %s does it for now", line,
-		    line[0] == 'p' ? "pairing" : "devices remove");
 	} else if (!strcmp(line, "pair") && arg && !strcmp(arg, "stop")) {
-		if (!own_pair_left())
+		if (!(own ? own_pair_left() : bluez_pair_left()))
 			say(c, "closed not open");
 		else {
-			own_pair_stop();
+			if (own)
+				own_pair_stop();
+			else
+				bluez_pair_stop();
 			say(c, "closed");
 		}
 	} else if (!strcmp(line, "pair")) {
@@ -164,14 +165,14 @@ static void request(struct client *c, char *line)
 
 		if (secs < 10 || secs > 3600)
 			say(c, "error pair: 10 to 3600 seconds");
-		else if (own_pair_open(secs, why, sizeof(why)) < 0)
+		else if ((own ? own_pair_open(secs, why, sizeof(why)) : bluez_pair_open(secs, why, sizeof(why))) < 0)
 			say(c, "error pair: %s", why);
 		else {
 			say(c, "open");
 			c->pair = 1;	/* it hears how it ends */
 		}
 	} else if (!strcmp(line, "remove") && arg && str2ba(arg, &ba) == 0) {
-		say(c, "%s %s", own_remove(arg) ? "removed" : "unknown", arg);
+		say(c, "%s %s", (own ? own_remove(arg) : bluez_remove(arg)) ? "removed" : "unknown", arg);
 	} else if (!strcmp(line, "remove")) {
 		say(c, "error remove: give a device's address");
 	} else {
@@ -520,15 +521,15 @@ int control_read_line(int fd, char *buf, size_t len)
 	return r == 0 && !n ? 0 : (int)n + (n == 0);	/* an empty line counts as one */
 }
 
-int control_own_backend(void)
+int control_daemon(void)
 {
 	char why[160], line[256];
-	int fd = control_request(NULL, "status\n", why, sizeof(why)), own = 0;
+	int fd = control_request(NULL, "status\n", why, sizeof(why)), found = 0;
 
 	if (fd < 0)
 		return 0;
-	while (!own && control_read_line(fd, line, sizeof(line)) > 0)
-		own = !strncmp(line, "backend own", 11);
+	while (!found && control_read_line(fd, line, sizeof(line)) > 0)
+		found = !strncmp(line, "backend ", 8);
 	close(fd);
-	return own;
+	return found;
 }

@@ -81,6 +81,27 @@ void ble_stop(const char *why);
 void ble_reload(const struct options *old, say_fn say, void *ud);
 void ble_status(say_fn say, void *ud);
 
+/* Did a pairing over LE leave keys for peer with this adapter? An encrypted link alone doesn't say so. */
+int ble_bonded(const bdaddr_t *local, const char *peer);
+
+/* ---- the bluetoothd backend (bluez.c) ---- */
+
+int bluez_start(void);
+void bluez_stop(void);
+/* The console's service and advertisement: on, with the L2CAP channel's PSM in it (0: none); or off. */
+void bluez_ble(int on, unsigned psm);
+void bluez_readvertise(void);
+int bluez_service_on(void);
+void bluez_status(say_fn say, void *ud);
+int bluez_pair_open(unsigned secs, char *why, size_t len);
+void bluez_pair_stop(void);
+long bluez_pair_left(void);
+int bluez_remove(const char *peer);
+/* From links.c: a link came up (other centrals go during a session on the service); a pairing failed. */
+void bluez_link_up(int index, const char *addr, enum bearer b, int central);
+void bluez_link_down(const char *addr, enum bearer b);
+void bluez_auth_failed(int index, const char *addr, int status);
+
 /* ---- the own backend (own.c; the rest is in own.h) ---- */
 
 int own_start(void);
@@ -114,7 +135,7 @@ void control_pair_event(int final, const char *fmt, const char *arg);
 int control_request(const char *given, const char *line, char *why, size_t len);
 /* One line of an answer, without its newline: its length, 0 at the end, -1 on error. */
 int control_read_line(int fd, char *buf, size_t len);
-/* Is a daemon running that owns the controller (the own backend)? Then it pairs and removes. */
-int control_own_backend(void);
+/* Is a daemon running (either backend)? Then it pairs and removes. */
+int control_daemon(void);
 
 #endif

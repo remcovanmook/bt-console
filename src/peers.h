@@ -54,6 +54,9 @@ int peers_session_ended(pid_t pid);
 
 int peers_sessions(void);			/* on every transport */
 int peers_sessions_on(enum transport t);
+int peers_sessions_of(const char *addr);
+/* Each link that is up on bearer b: its adapter (-1: not known), device, and central (-1: not known). */
+void peers_each_link(enum bearer b, void (*fn)(int index, const char *addr, int central, void *ud), void *ud);
 /* End a device's sessions and drop its links; how many sessions there were. */
 int peers_drop(const char *addr);
 /* Signal every session (stopping). */

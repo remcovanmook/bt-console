@@ -157,7 +157,7 @@ The console over Bluetooth Low Energy is a second binary, `bleconsole`, that sha
 
 ## Plan: one daemon
 
-**Status:** being built (branch `one-daemon`); stage 1, the event loop, the configuration file and the control socket, is done. It has two parts. The server: one daemon, `btconsole serve`, does what `btconsole serve`, `bleconsole serve`, `btconsole pairing` and `minigatt` do today. The client: one `btconsole` connects over RFCOMM or BLE ([below](#plan-one-client)). There is no installed base to carry along: no old names, no option variables to translate, no shims. What goes over the air stays as it is because it works, not for compatibility.
+**Status:** being built (branch `one-daemon`); stages 1 to 4 are done: the daemon runs on either backend, with RFCOMM, the L2CAP channel, the GATT service, pairing and removal. It has two parts. The server: one daemon, `btconsole serve`, does what `btconsole serve`, `bleconsole serve`, `btconsole pairing` and `minigatt` do today. The client: one `btconsole` connects over RFCOMM or BLE ([below](#plan-one-client)). There is no installed base to carry along: no old names, no option variables to translate, no shims. What goes over the air stays as it is because it works, not for compatibility.
 
 ### Why
 

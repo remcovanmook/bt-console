@@ -209,6 +209,25 @@ int peers_sessions_on(enum transport t)
 	return n;
 }
 
+int peers_sessions_of(const char *addr)
+{
+	struct peer *p = find(addr);
+
+	return p ? p->n : 0;
+}
+
+void peers_each_link(enum bearer b, void (*fn)(int index, const char *addr, int central, void *ud), void *ud)
+{
+	char addr[18];
+	int i;
+
+	for (i = 0; i < PEERS_MAX; i++)
+		if (peers[i].used && peers[i].link[b].up) {
+			snprintf(addr, sizeof(addr), "%s", peers[i].addr);	/* fn may change the table */
+			fn(peers[i].link[b].index, addr, peers[i].link[b].central, ud);
+		}
+}
+
 int peers_may_start(const char *addr, enum transport t, char *why, size_t len)
 {
 	struct peer *p = find(addr);
