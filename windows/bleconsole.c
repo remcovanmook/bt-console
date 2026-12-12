@@ -42,6 +42,7 @@
 #define VERSION "0.1"
 #endif
 #define PING_MARKER	"\033]btconsole;ping\007"
+#define KMSG_REPLAY_MARKER	"\033]btconsole;kmsg-replay\007"	/* src/kmsg.h */
 #define PING_REPLY_MS	3000
 #define CHUNK		20	/* ATT's default MTU less 3: the size the API doesn't tell us */
 #define CHECK_MS	2000	/* how often to look whether the device is still connected */
@@ -793,7 +794,9 @@ static void usage(FILE *f)
 		   "                       an adapter it doesn't know: its service and characteristics\n"
 		   "  -b, --baud N         Airconsole: set the serial line to N baud, 8N1\n"
 		   "  --raw                Airconsole: plain bytes, no Telnet\n"
-		   "  --no-cr              don't send a CR on connecting\n");
+		   "  --no-cr              don't send a CR on connecting\n"
+		   "  -k, --dmesg          a bleconsole server run with --kmsg: start with the kernel\n"
+		   "                       log it has buffered, not only new messages\n");
 }
 
 int main(int argc, char **argv)
@@ -801,7 +804,7 @@ int main(int argc, char **argv)
 	struct want want;
 	struct ledev dev;
 	const char *who = NULL, *s = NULL, *w = NULL, *n = NULL;
-	int i = 1, do_ping = 0, cr = 1, received = 0, was_connected = 0;
+	int i = 1, do_ping = 0, cr = 1, dmesg = 0, received = 0, was_connected = 0;
 	ULONGLONG checked;
 	uint8_t buf[4096];
 	size_t k;
@@ -844,6 +847,8 @@ int main(int argc, char **argv)
 			want.raw = 1;
 		else if (!strcmp(a, "--no-cr"))
 			cr = 0;
+		else if (!strcmp(a, "-k") || !strcmp(a, "--dmesg"))
+			dmesg = 1;
 		else if (a[0] == '-' || who) {
 			usage(stderr);
 			return 2;
@@ -889,6 +894,8 @@ int main(int argc, char **argv)
 		return 1;
 	fprintf(stderr, "[bleconsole] connected to %s (%s, %s); ~. to quit\r\n", dev.name, dev.address, profile_name);
 	wincon_setup("bleconsole", ble_send, hangup);
+	if (dmesg)
+		ble_send(KMSG_REPLAY_MARKER, sizeof(KMSG_REPLAY_MARKER) - 1);
 	if (cr)
 		ble_send("\r", 1);
 	if (wincon_start_input() < 0) {

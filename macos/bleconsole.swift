@@ -365,12 +365,14 @@ let usage = """
       --raw                Airconsole: plain bytes, no Telnet
       --no-cr              don't send a CR on connecting
       --no-channel         a bleconsole server: its GATT service, not its L2CAP channel
+      -k, --dmesg          a bleconsole server run with --kmsg: start with the kernel log it
+                           has buffered, not only new messages
     """
 
 enum Mode { case connect, scan, ping }
 var mode = Mode.connect
 var wantProfile: String?, wantService: CBUUID?, wantWrite: CBUUID?, wantNotify: CBUUID?
-var baud = 0, raw = false, sendCR = true, scanAll = false, scanSeconds = 8.0, pingCount = 1
+var baud = 0, raw = false, sendCR = true, dmesg = false, scanAll = false, scanSeconds = 8.0, pingCount = 1
 var useChannel = true   // a bleconsole server that names an L2CAP channel: use that, not its service
 var who: String?
 
@@ -419,6 +421,7 @@ while i < args.count {
     case "-b", "--baud": baud = Int(value()) ?? 0
     case "--raw": raw = true
     case "--no-cr": sendCR = false
+    case "-k", "--dmesg": dmesg = true
     case "--no-channel": useChannel = false
     case "-a" where mode == .scan, "--all" where mode == .scan: scanAll = true
     case "-t" where mode == .scan, "--time" where mode == .scan: scanSeconds = Double(value()) ?? 8
@@ -925,6 +928,7 @@ final class Console: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, S
             cfmakeraw(&rawMode)
             tcsetattr(STDIN_FILENO, TCSANOW, &rawMode)
         }
+        if dmesg { send(Array("\u{1b}]btconsole;kmsg-replay\u{07}".utf8)) }
         if sendCR { send([13]) }
         signal(SIGWINCH, SIG_IGN)
         winchSource = DispatchSource.makeSignalSource(signal: SIGWINCH, queue: .main)

@@ -323,16 +323,19 @@ static int resolve(const char *who, char address[18], int *channel)
 
 static void usage(FILE *f)
 {
-	fprintf(f, "usage: btconsole NAME|ADDRESS [channel]    connect (\"~.\" at the start of a line quits)\n"
+	fprintf(f, "usage: btconsole [-k] NAME|ADDRESS [channel]   connect (\"~.\" at the start of a line quits)\n"
 		   "       btconsole ping [-c N] NAME|ADDRESS [channel]   is the console there? (no login)\n"
 		   "       btconsole --list                    known hosts and paired devices\n"
 		   "       btconsole --version\n"
-		   "The default channel is %d. Pair this computer with the server first.\n", DEFAULT_CHANNEL);
+		   "The default channel is %d. Pair this computer with the server first.\n"
+		   "-k, --dmesg: start with the kernel log the server has buffered (a server run with\n"
+		   "--kmsg; others show only new messages, or none).\n", DEFAULT_CHANNEL);
 }
 
 /* ---- btconsole ping (see ping_check in src/btconsole.c) ---- */
 
 #define PING_MARKER	"\033]btconsole;ping\007"
+#define KMSG_REPLAY_MARKER	"\033]btconsole;kmsg-replay\007"	/* src/kmsg.h */
 #define PING_REPLY_MS	3000
 
 /* Is the box there at all? An SDP query for Serial Port records; 0 and the count, or -WSA error. */
@@ -497,7 +500,7 @@ int main(int argc, char **argv)
 	SOCKADDR_BTH addr;
 	WSADATA wsa;
 	char address[18], buf[4096];
-	int channel = DEFAULT_CHANNEL, channel_arg = 0, received = 0, e;
+	int channel = DEFAULT_CHANNEL, channel_arg = 0, received = 0, dmesg = 0, e;
 	ULONG on = TRUE;
 
 	if (argc < 2 || !strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")) {
@@ -512,7 +515,12 @@ int main(int argc, char **argv)
 		return list_hosts();
 	if (!strcmp(argv[1], "ping"))
 		return ping_main(argc - 1, argv + 1);
-	if (argv[1][0] == '-' || argc > 3) {
+	if (!strcmp(argv[1], "-k") || !strcmp(argv[1], "--dmesg")) {
+		dmesg = 1;
+		argc--;
+		argv++;
+	}
+	if (argc < 2 || argv[1][0] == '-' || argc > 3) {
 		usage(stderr);
 		return 2;
 	}
@@ -563,6 +571,8 @@ int main(int argc, char **argv)
 	fprintf(stderr, "[btconsole] connected to %s channel %d; ~. to quit\r\n", address, channel);
 
 	wincon_setup("btconsole", send_all, hangup);
+	if (dmesg)
+		send_all(KMSG_REPLAY_MARKER, sizeof(KMSG_REPLAY_MARKER) - 1);
 	send_all("\r", 1);
 	if (wincon_start_input() < 0) {
 		fprintf(stderr, "btconsole: no input thread\n");

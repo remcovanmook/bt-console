@@ -78,7 +78,7 @@ connected to nanopi (AA:BB:CC:DD:EE:FF) channel 22 in 125 ms
 
 If the console doesn't answer, an SDP query says whether the box itself is there ("the box answers, but channel 22 doesn't"). Exit status 0 means a pong came back.
 
-**`btconsole --dmesg nanopi`** (or `-k`) starts with the kernel log the box has buffered, then carries on with the login prompt and new messages, when the box runs `btconsole serve --kmsg` (see [Settings](#settings)). It is meant for a box whose userspace is in trouble: login fails, the disk is full, the OOM killer is busy. Once you're logged in, `dmesg -w` does the same. A box without `--kmsg` ignores it; one older than the option takes it as typing at the login prompt.
+**`btconsole --dmesg nanopi`** (or `-k`; `bleconsole` too, on Linux, macOS and Windows) starts with the kernel log the box has buffered, then carries on with the login prompt and new messages, when the box runs `btconsole serve --kmsg` (see [Settings](#settings)). It is meant for a box whose userspace is in trouble: login fails, the disk is full, the OOM killer is busy. Once you're logged in, `dmesg -w` does the same. A box without `--kmsg` ignores it; one older than the option takes it as typing at the login prompt.
 
 **Nothing appears before the connection closes:** the box refused you, usually because this computer isn't paired with it. The box's log says why: `journalctl -u btconsole`, or `logread` on OpenWrt.
 
