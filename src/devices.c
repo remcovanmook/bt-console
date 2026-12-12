@@ -16,8 +16,7 @@
  *
  * On a box without bluetoothd, the devices are read from the files btconsole serve keeps there
  * as bluetoothd does (/var/lib/bluetooth/<adapter>/<device>/info), and btconsole serve removes
- * them, over its control socket. Built without
- * D-Bus (no HAVE_SDBUS), only that; so also without a system bus or bluetoothd to answer.
+ * them, over its control socket: also without a system bus.
  */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -29,18 +28,7 @@
 #include <strings.h>
 #include <unistd.h>
 
-#ifdef HAVE_SDBUS
 #include "sdbus.h"
-#else
-/* what this file uses of sd-bus, for a build without it: no bus, so the files */
-typedef struct sd_bus sd_bus;
-typedef struct { const char *name, *message; } sd_bus_error;
-#define SD_BUS_ERROR_NULL			{ 0 }
-#define sd_bus_open_system(b)			(*(b) = NULL, -ENOSYS)
-#define sd_bus_unref(b)				((void)(b))
-#define sd_bus_error_free(e)			((void)(e))
-#define sd_bus_error_set_const(e, n, m)		((e)->name = (n), (e)->message = (m))
-#endif
 
 #include "access.h"
 #include "bt.h"
@@ -57,7 +45,6 @@ struct bt_device {
 	int paired, bonded, trusted, connected;	/* -1: unknown */
 };
 
-#ifdef HAVE_SDBUS
 static int read_props(sd_bus_message *m, struct bt_device *d)
 {
 	const char *key, *s;
@@ -89,7 +76,6 @@ static int read_props(sd_bus_message *m, struct bt_device *d)
 	}
 	return sd_bus_message_exit_container(m);
 }
-#endif
 
 static int by_name(const void *a, const void *b)
 {
@@ -187,7 +173,6 @@ static int list_stored(const char *adapter, struct bt_device *devs, int max)
  */
 static int no_bluetoothd(void)
 {
-#ifdef HAVE_SDBUS
 	sd_bus *b = NULL;
 	sd_bus_message *m = NULL;
 	int owned = 0;
@@ -199,9 +184,6 @@ static int no_bluetoothd(void)
 	sd_bus_message_unref(m);
 	sd_bus_unref(b);
 	return !owned;
-#else
-	return 1;
-#endif
 }
 
 /* Only btconsole has the daemon's control socket (control.c); bleconsole lists, and no more. */
@@ -242,7 +224,6 @@ static int list_paired(sd_bus *bus, const char *adapter, struct bt_device *devs,
 			qsort(devs, n, sizeof(*devs), by_name);
 		return n;
 	}
-#ifdef HAVE_SDBUS
 	sd_bus_error e = SD_BUS_ERROR_NULL;
 	sd_bus_message *m = NULL;
 	const char *path, *iface;
@@ -282,7 +263,6 @@ static int list_paired(sd_bus *bus, const char *adapter, struct bt_device *devs,
 		return -1;
 	}
 	qsort(devs, n, sizeof(*devs), by_name);
-#endif
 	return n;
 }
 
@@ -625,10 +605,8 @@ int devices_main(int argc, char **argv)
 					printf("%s: not trusted\n", devs[k].name);
 				continue;
 			}
-#ifdef HAVE_SDBUS
 			r = sd_bus_set_property(bus, "org.bluez", devs[k].path, "org.bluez.Device1",
 						"Trusted", &e, "b", 0);
-#endif
 		} else {
 			if (!yes && !isatty(STDIN_FILENO)) {
 				fprintf(stderr, "btconsole: not removing %s without --yes (no terminal to ask)\n",
@@ -657,12 +635,10 @@ int devices_main(int argc, char **argv)
 				if (r < 0)
 					sd_bus_error_set_const(&e, "btconsole serve", answer[0] ? answer : "no answer");
 			}
-#ifdef HAVE_SDBUS
 			else {
 				r = sd_bus_call_method(bus, "org.bluez", devs[k].adapter, "org.bluez.Adapter1",
 						       "RemoveDevice", &e, NULL, "o", devs[k].path);
 			}
-#endif
 		}
 		if (r < 0) {
 			fprintf(stderr, "btconsole: %s %s: %s\n", cmd, devs[k].name,
@@ -744,10 +720,8 @@ int dbus_paired_adapters(const char *address, char adapters[][18], int max)
 	if (n > 0)
 		qsort(devs, n, sizeof(*devs), by_adapter);
 	for (i = 0; i < n && k < max; i++) {
-#ifdef HAVE_SDBUS
 		sd_bus_error e = SD_BUS_ERROR_NULL;
 		char *a = NULL;
-#endif
 
 		if (strcasecmp(devs[i].address, address) || devs[i].bonded == 0)
 			continue;
@@ -755,14 +729,12 @@ int dbus_paired_adapters(const char *address, char adapters[][18], int max)
 			snprintf(adapters[k++], 18, "%s", devs[i].adapter);
 			continue;
 		}
-#ifdef HAVE_SDBUS
 		if (sd_bus_get_property_string(bus, "org.bluez", devs[i].adapter, "org.bluez.Adapter1",
 					       "Address", &e, &a) >= 0 && a) {
 			snprintf(adapters[k++], 18, "%s", a);
 			free(a);
 		}
 		sd_bus_error_free(&e);
-#endif
 	}
 	sd_bus_unref(bus);
 	return k;

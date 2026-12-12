@@ -40,7 +40,6 @@
 #include "peers.h"
 #include "util.h"
 
-#ifdef HAVE_SDBUS
 #include "sdbus.h"
 
 #define APP_PATH	"/org/btconsole/ble"
@@ -1152,20 +1151,3 @@ void bluez_status(say_fn say, void *ud)
 		say(ud, "pairing open left=%lds", bluez_pair_left());
 }
 
-#else /* no D-Bus: no bluetoothd backend */
-
-int bluez_start(void) { return -1; }
-void bluez_link_down(const char *addr, enum bearer b) { }
-void bluez_stop(void) { }
-void bluez_ble(int on, unsigned with_psm) { }
-void bluez_readvertise(void) { }
-int bluez_service_on(void) { return 0; }
-void bluez_status(say_fn say, void *ud) { say(ud, "backend bluetoothd (no D-Bus in this build)"); }
-int bluez_pair_open(unsigned secs, char *why, size_t len) { return snprintf(why, len, "no D-Bus"), -1; }
-void bluez_pair_stop(void) { }
-long bluez_pair_left(void) { return 0; }
-int bluez_remove(const char *peer) { return 0; }
-void bluez_link_up(int index, const char *addr, enum bearer b, int central) { }
-void bluez_auth_failed(int index, const char *addr, int status) { }
-
-#endif

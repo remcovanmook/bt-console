@@ -1,4 +1,4 @@
-# btconsole: build on the target (needs only a C compiler; libsystemd for the D-Bus features).
+# btconsole: build on the target (needs a C compiler, and sd-bus from libsystemd or basu).
 PREFIX    ?= /usr/local
 SYSCONFDIR ?= /etc
 UNITDIR   ?= $(SYSCONFDIR)/systemd/system
@@ -7,24 +7,20 @@ CFLAGS    ?= -O2 -g
 # "override": these stay when CFLAGS is given on the command line (make CFLAGS=-Os).
 override CFLAGS += -Wall -Wextra -Wno-unused-parameter -DVERSION='"$(VERSION)"'
 # bluetoothd's D-Bus (the daemon's bluetoothd backend, btconsole devices, connecting by name,
-# bleconsole scan) uses sd-bus; without it the daemon has only its own backend:
-#   DBUS=1     from libsystemd (libsystemd-dev / systemd-devel), the default
-#   DBUS=basu  from basu, sd-bus without systemd (OpenWrt, Alpine, static builds; found by pkg-config)
-#   DBUS=0     without them
-DBUS      ?= 1
+# bleconsole scan) goes through sd-bus. Where there is no bluetoothd or no system bus, the binaries
+# find that out when they run. sd-bus comes from libsystemd (libsystemd-dev / systemd-devel), or
+# with DBUS=basu from basu, sd-bus without systemd (OpenWrt, Alpine, static builds; via pkg-config).
+DBUS      ?= libsystemd
 # What btconsole and bleconsole share: sessions, the terminal loop, the enrolment passkey.
 COMMON    := src/access.c src/console.c src/enrol.c src/kmsg.c src/link.c src/linkreport.c src/session.c src/sha512crypt.c src/term.c src/util.c
 SRCS      := src/btconsole.c src/serve.c src/rfcomm.c src/control.c src/ev.c src/adapter.c src/peers.c src/links.c src/own.c src/gattd.c src/sdp.c src/ble.c src/bluez.c src/pairing.c src/devices.c $(COMMON)
-BLE_SRCS  := src/bleconsole.c src/gatt.c src/telnet.c src/devices.c $(COMMON)
-ifeq ($(DBUS),1)
-BLE_SRCS  += src/blescan.c
-override CFLAGS += -DHAVE_SDBUS $(shell pkg-config --cflags libsystemd 2>/dev/null)
-override LDLIBS += $(shell pkg-config --libs libsystemd 2>/dev/null || echo -lsystemd)
-endif
+BLE_SRCS  := src/bleconsole.c src/gatt.c src/telnet.c src/devices.c src/blescan.c $(COMMON)
 ifeq ($(DBUS),basu)
-BLE_SRCS  += src/blescan.c
-override CFLAGS += -DHAVE_SDBUS -DHAVE_BASU $(shell pkg-config --cflags basu 2>/dev/null)
+override CFLAGS += -DHAVE_BASU $(shell pkg-config --cflags basu 2>/dev/null)
 override LDLIBS += $(shell pkg-config --libs --static basu 2>/dev/null || echo -lbasu)
+else
+override CFLAGS += $(shell pkg-config --cflags libsystemd 2>/dev/null)
+override LDLIBS += $(shell pkg-config --libs libsystemd 2>/dev/null || echo -lsystemd)
 endif
 
 all: btconsole bleconsole

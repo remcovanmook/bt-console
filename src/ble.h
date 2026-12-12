@@ -93,7 +93,7 @@ int gatt_send(struct gatt *g, const void *buf, size_t len);
 ssize_t gatt_recv(struct gatt *g, void *buf, size_t len);
 struct console_io gatt_console(struct gatt *g);
 
-/* ---- devices, from bluetoothd over D-Bus (blescan.c; only with HAVE_SDBUS) ---- */
+/* ---- devices, from bluetoothd over D-Bus (blescan.c) ---- */
 
 struct ble_dev {
 	char address[18];

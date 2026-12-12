@@ -17,9 +17,7 @@ make
 sudo make install
 ```
 
-**Why `libsystemd-dev`:** the server's bluetoothd backend, `btconsole devices` and connecting by name talk to `bluetoothd` over D-Bus, through sd-bus. The header and library come from libsystemd (`libsystemd-dev`, `systemd-devel`). Without it:
-- **`make DBUS=basu`:** uses [basu](https://git.sr.ht/~emersion/basu), sd-bus without systemd, for OpenWrt, Alpine, Void and other systems without systemd.
-- **`make DBUS=0`:** builds without D-Bus, for a box without bluetoothd: the server runs on the own backend only.
+**Why `libsystemd-dev`:** the server's bluetoothd backend, `btconsole devices` and connecting by name talk to `bluetoothd` over D-Bus, through sd-bus. The header and library come from libsystemd (`libsystemd-dev`, `systemd-devel`). On systems without systemd (OpenWrt, Alpine, Void), `make DBUS=basu` uses [basu](https://git.sr.ht/~emersion/basu), sd-bus without systemd, instead. Either way, a box with no bluetoothd or no system bus at all runs the same binary: it finds that out at startup.
 
 A build like this links `libsystemd.so.0`, so it runs on boxes with the same distribution and architecture. The static builds below run anywhere.
 
@@ -48,7 +46,7 @@ pip install ziglang
 ZIG="python3 -m ziglang" tools/cross-build.sh            # all of them, or name some: aarch64 mips
 ```
 
-`tools/cross-build.sh` cross-compiles with zig into `dist/`: static musl binaries of `btconsole` and `bleconsole` for x86_64, i386, aarch64, armv7, armv6, riscv64, mips, mipsel and ppc64le, and the Windows clients for x86_64 and arm64. For each Linux target it builds basu and links it in; that needs meson, ninja and gperf. `DBUS=0` leaves basu out.
+`tools/cross-build.sh` cross-compiles with zig into `dist/`: static musl binaries of `btconsole` and `bleconsole` for x86_64, i386, aarch64, armv7, armv6, riscv64, mips, mipsel and ppc64le, and the Windows clients for x86_64 and arm64. For each Linux target it builds basu and links it in; that needs meson, ninja and gperf.
 
 ## The clients
 

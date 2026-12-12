@@ -153,16 +153,13 @@ static int resolve(struct target *t, const char *who)
 	snprintf(t->name, sizeof(t->name), "%s", who);
 	if (is_address(who)) {
 		clean_address(who, h->address);
-#ifdef HAVE_SDBUS
 		if (t->random < 0) {
 			struct ble_dev d;
 
 			if (ble_known(h->address, &d) == 0)
 				h->random = d.random;
 		}
-#endif
 	} else if (!hosts_find(who, h)) {
-#ifdef HAVE_SDBUS
 		struct ble_dev d;
 		int r;
 
@@ -177,14 +174,9 @@ static int resolve(struct target *t, const char *who)
 			snprintf(t->name, sizeof(t->name), "%s", d.name);
 			t->save = 1;
 		} else
-#endif
 		{
 			fprintf(stderr, "bleconsole: don't know \"%s\": not an address, not in ~/.bleconsole/hosts%s\n", who,
-#ifdef HAVE_SDBUS
 				", not seen in a scan\n  (bleconsole scan shows what is in range)"
-#else
-				"\n  (built without D-Bus: no scan. Give the address, with -r if it's a random one)"
-#endif
 				);
 			return -1;
 		}
@@ -512,7 +504,6 @@ static int ping_main(int argc, char **argv)
 
 static int scan_main(int argc, char **argv)
 {
-#ifdef HAVE_SDBUS
 	static struct ble_dev devs[128];
 	const char *adapter = NULL;
 	int seconds = SCAN_SECONDS, all = 0, c, n, i;
@@ -555,10 +546,6 @@ static int scan_main(int argc, char **argv)
 		printf("%-28s %s  %-6s %5d  %s\n", devs[i].name[0] ? devs[i].name : "-", devs[i].address,
 		       devs[i].random == 1 ? "random" : "public", devs[i].rssi, devs[i].profile ? devs[i].profile->name : "-");
 	return 0;
-#else
-	fprintf(stderr, "bleconsole: built without D-Bus support (DBUS=0): no scan. Find the address with bluetoothctl.\n");
-	return 2;
-#endif
 }
 
 int main(int argc, char **argv)

@@ -10,14 +10,11 @@
 # dist/bleconsole-windows-ARCH.exe: the names win-x86_64 and win-aarch64.
 #
 #   ZIG     the zig command (default: zig); "pip install ziglang" provides "python3 -m ziglang"
-#   DBUS    basu (default): every feature, with basu (sd-bus without systemd) linked in statically,
-#           built here from BASU_SRC (fetched at BASU_TAG if missing). Needs meson, ninja and gperf.
-#           0: no D-Bus features (no bluetoothd backend, btconsole devices or name lookup under
-#           bluetoothd), half the size.
+# basu (sd-bus without systemd) is linked in statically, built here from BASU_SRC (fetched at
+# BASU_TAG if missing). That needs meson, ninja and gperf.
 set -eu
 
 ZIG=${ZIG:-zig}
-DBUS=${DBUS:-basu}
 VERSION=${VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo 0.1)}
 BASU_URL=${BASU_URL:-https://git.sr.ht/~emersion/basu}
 BASU_TAG=${BASU_TAG:-v0.2.1}
@@ -136,10 +133,10 @@ echo "$TARGETS" | while read -r name target meson flags; do
 	esac
 	# shellcheck disable=SC2086
 	make_cc "$name" "$target" $flags
-	if { [ "$DBUS" != basu ] || build_basu "$name" "$meson"; } &&
+	if build_basu "$name" "$meson" &&
 	   make -s clean &&
 	   PKG_CONFIG_LIBDIR=$TOP/build/$name/prefix/lib/pkgconfig \
-	   make -s DBUS="$DBUS" VERSION="$VERSION" CC="$TOP/build/$name/cc" \
+	   make -s DBUS=basu VERSION="$VERSION" CC="$TOP/build/$name/cc" \
 		CFLAGS="-Os ${WERROR:+-Werror}" LDFLAGS="-static -s" >/dev/null; then
 		mv btconsole "$out"
 		mv bleconsole "dist/bleconsole-linux-$name"

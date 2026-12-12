@@ -30,9 +30,7 @@
 #include "peers.h"
 #include "session.h"
 #include "util.h"
-#ifdef HAVE_SDBUS
 #include "sdbus.h"
-#endif
 
 struct options opt;
 
@@ -533,7 +531,6 @@ enum backend backend;
 /* bluetoothd if org.bluez has an owner on the system bus; else our own. */
 static int choose_backend(void)
 {
-#ifdef HAVE_SDBUS
 	sd_bus *bus = NULL;
 	sd_bus_message *m = NULL;
 	int owned = 0;
@@ -549,7 +546,6 @@ static int choose_backend(void)
 		logmsg("backend: bluetoothd (org.bluez is on the system bus)");
 		return 0;
 	}
-#endif
 	backend = BACKEND_OWN;
 	logmsg("backend: own (no bluetoothd)");
 	return 0;
@@ -562,7 +558,6 @@ static int choose_backend(void)
  * never shares the controller with bluetoothd.
  */
 static int backend_changed;
-#ifdef HAVE_SDBUS
 static sd_bus *watch_bus;
 
 /* The daemon's one connection to the system bus, for the bluetoothd backend too (bluez.c). */
@@ -620,11 +615,9 @@ static void bus_io(int fd, short revents, void *ud)
 		}
 	}
 }
-#endif
 
 static void watch_backend(void)
 {
-#ifdef HAVE_SDBUS
 	if (sd_bus_open_system(&watch_bus) < 0) {
 		watch_bus = NULL;	/* no bus: no bluetoothd can come either */
 		return;
@@ -636,7 +629,6 @@ static void watch_backend(void)
 		return;
 	}
 	ev_add_prepared(sd_bus_get_fd(watch_bus), bus_prepare, bus_io, NULL);
-#endif
 }
 
 /* ---- the daemon ---- */

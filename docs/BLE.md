@@ -58,7 +58,7 @@ bleconsole --dmesg nanopi       # a server run with --kmsg: the buffered kernel 
 | A `btconsole serve` box | its L2CAP channel | its L2CAP channel | its service |
 | Hosts file | `name address public\|random [profile]` | `name ID [profile]` | `name address [profile]` |
 
-**Linux.** The connection doesn't go through bluetoothd: `bleconsole` opens the ATT channel itself, as `gatttool` did. That needs no D-Bus for a session (a `DBUS=0` build still connects by address), always uses the LE side of a dual-mode box, and gives writes real backpressure. bluetoothd is only asked for scans and names. A device that wants an encrypted link gets one when it says so; `--encrypt` asks first. A random address that isn't in bluetoothd's cache needs `-r`. `--pace MS` slows pasted text down for adapters that drop it. A connection attempt gives up after 20 s.
+**Linux.** The connection doesn't go through bluetoothd: `bleconsole` opens the ATT channel itself, as `gatttool` did. That needs no D-Bus for a session (without a system bus it still connects by address), always uses the LE side of a dual-mode box, and gives writes real backpressure. bluetoothd is only asked for scans and names. A device that wants an encrypted link gets one when it says so; `--encrypt` asks first. A random address that isn't in bluetoothd's cache needs `-r`. `--pace MS` slows pasted text down for adapters that drop it. A connection attempt gives up after 20 s.
 
 **macOS.** macOS asks once per terminal app for Bluetooth access, and shows its own pairing dialog where a device wants one. Connecting takes 2 to 5 s through a service, well under a second over the channel.
 
