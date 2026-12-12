@@ -72,22 +72,30 @@ One pairing gives keys for both transports: the side that pairs derives the othe
 
 - **One L2CAP channel per forwarded connection,** all on one PSM of its own (dynamic, 0x1001 or above), published in an SDP record next to the console's Serial Port record. A classic link carries many channels, and the kernel does flow control per channel, so a slow copy doesn't stall an interactive session, and there is no multiplexer to write. Opening a channel on a link that is up takes milliseconds; paging a new link took 0.8–1.7 s.
 - **The first line names the target:** `tcp 22` or `udp 51820`, a port and nothing else. The box answers `ok` or a refusal, then the channel is a byte stream. TCP goes as it is. UDP goes in our own wrapper: a 2-byte length, then the datagram, so it doesn't depend on the transport keeping message boundaries and runs the same over L2CAP, RFCOMM or an LE channel.
-- **The box:** `btconsole serve` accepts on that PSM, checks the target against its list, and connects to it on localhost: a TCP connection, or a UDP socket whose replies come back wrapped. No pty, no session process: a relay in the main loop.
+- **The box:** `btconsole serve` accepts on that PSM, checks the target against the device's line in the access list, and connects to it on localhost: a TCP connection, or a UDP socket whose replies come back wrapped. No pty, no session process: a relay in the main loop.
 - **The client:** `btconsole -L LOCAL:REMOTE[/udp] NAME`, several at once, with or without a console session on the same link. It finds the PSM by SDP, listens on `127.0.0.1:LOCAL`, and opens a channel for each TCP connection it accepts, or for each UDP source address it sees.
 - **The relay never blocks on the channel.** It keeps reading its socket and queues toward L2CAP: for TCP the queue is bounded and reading stops while it is full (TCP's own flow control does the rest); for UDP the oldest datagram is dropped. Both ends need this.
 - **Low Energy as a fallback:** the same over LE credit-based channels, the PSM named in the GATT service as the console's is, for a box with an LE-only controller. A few tens of kB/s.
 
 ### What may be forwarded
 
-- **Localhost only.** The box connects to 127.0.0.1 and ::1, never anywhere else: neither the request nor the configuration has a field for a host. Forwarding to other hosts would make the box a way into whatever network it sits on; for the same reason there is no `-D` (SOCKS) and no `-R`.
-- **The box lists the ports it offers:** `forward 22/tcp`, `forward 80/tcp`, `forward 51820/udp` in btconsole.conf. Nothing is reachable unless a line says so.
-- **The bond gates the channel:** only bonded devices may open it, checked as for the console.
-- **A separate grant:** a shell login and a port are different things to give a device. The access list gets an option for it (`forward`), off unless a device's line says so.
-- **Confidentiality is the protocol's own.** ssh and https encrypt end to end; plain HTTP to a web UI is protected only by the Bluetooth link's encryption, as strong as how the devices paired (legacy pairing and E0 are weak). Where that matters, forward WireGuard and run anything over it.
+- **Localhost only.** The box connects to 127.0.0.1 and ::1, never anywhere else: neither the request nor the access list has a field for a host. Forwarding to other hosts would make the box a way into whatever network it sits on; for the same reason there is no `-D` (SOCKS) and no `-R`.
+- **The access list says which device may forward which ports,** by the paired device's address, as it says who may log in:
+
+  ```
+  $ sudo btconsole devices allow "Kim's MacBook" --users kim --forward 22/tcp,443/tcp
+  $ sudo btconsole devices allow 11:22:33:44:55:66 --users remco --sc --forward 22/tcp,51820/udp
+  ```
+
+  The ports go on the device's line as `forward=22/tcp,51820/udp`, next to `sc` and `mitm`, which apply to forwards as to sessions. A `*` line may carry them too, for every paired device without a line of its own.
+- **Nothing is forwarded unless a line says so.** Unlike the console, no access list means no forwarding, and a device's line without `forward=` grants none: a login and a port are different things to give a device.
+- **The same reading as for sessions:** the file is read at each request, before connecting; a line that doesn't parse refuses everyone; a refused request is logged with the device and the port.
+- **The bond gates the channel,** as for the console: only bonded devices may open it, over an encrypted link, so a device's address is a sound thing to go by.
+- **Confidentiality is the protocol's own.** ssh and https encrypt end to end; plain HTTP to a web UI is protected only by the Bluetooth link's encryption, as strong as how the devices paired (legacy pairing and E0 are weak). Where that matters, forward WireGuard and run anything over it; `sc` on the device's line keeps out links paired without Secure Connections.
 
 ### WireGuard
 
-`forward 51820/udp` on the box and `btconsole -L 51820:51820/udp NAME` on the laptop; the WireGuard peer's `Endpoint` is `127.0.0.1:51820`. That gives a full IP path to the box with WireGuard's own cryptography, whatever the pairing. WireGuard's MTU about 1420 (its overhead is 60 bytes per packet over IPv4, 80 over IPv6).
+`forward=51820/udp` on the device's line and `btconsole -L 51820:51820/udp NAME` on the laptop; the WireGuard peer's `Endpoint` is `127.0.0.1:51820`. That gives a full IP path to the box with WireGuard's own cryptography, whatever the pairing. WireGuard's MTU about 1420 (its overhead is 60 bytes per packet over IPv4, 80 over IPv6).
 
 ### Limits
 
