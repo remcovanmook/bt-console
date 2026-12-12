@@ -97,6 +97,18 @@ func parseLink(_ s: String) -> LinkInfo {
     return li
 }
 
+// What we saw ourselves, completed by the server's report, as link_merge in src/linkreport.c: what we know
+// stands, and "not encrypted" from either side is the answer.
+func linkMerge(_ ours: LinkInfo, _ theirs: LinkInfo) -> LinkInfo {
+    var li = ours
+    if li.le < 0 { li.le = theirs.le }
+    if li.encrypted < 0 || theirs.encrypted == 0 { li.encrypted = li.encrypted == 0 ? 0 : theirs.encrypted }
+    if li.sc < 0 { li.sc = theirs.sc }
+    if li.mitm < 0 { li.mitm = theirs.mitm }
+    if theirs.keysize > 0 && (li.keysize == 0 || theirs.keysize < li.keysize) { li.keysize = theirs.keysize }
+    return li
+}
+
 func linkVerdict(_ li: LinkInfo) -> (LinkVerdict, String, String) {
     let key = li.keysize > 0 ? ", \(li.keysize)-byte key" : ""
     if li.encrypted == 0 {
@@ -170,11 +182,11 @@ final class LinkScanner {
 }
 
 // Say how the link is protected once the report comes, or the first output without one. LOCAL is what this
-// client saw itself, used when there's no report. At most one warning of a kind.
+// client saw itself, completed by the report (linkMerge). At most one warning of a kind.
 final class LinkWatch {
     var local = LinkInfo(), shown = -1, done = false
     func news(_ report: String?) {
-        let (v, what, why) = linkVerdict(report.map(parseLink) ?? local)
+        let (v, what, why) = linkVerdict(report.map { linkMerge(local, parseLink($0)) } ?? local)
         if v == .good {
             if report != nil { FileHandle.standardError.write("[\(progName)] link \(what)\r\n".data(using: .utf8)!) }
         } else if v.rawValue != shown {
@@ -195,7 +207,7 @@ final class LinkWatch {
 func linkPingLines(_ pong: String, _ local: LinkInfo) -> String {
     let report = pong.contains("encryption=") ? parseLink(pong) : nil
     if report == nil && local.encrypted != 0 { return "" }
-    let (v, what, why) = linkVerdict(report ?? local)
+    let (v, what, why) = linkVerdict(report.map { linkMerge(local, $0) } ?? local)
     return "\n  link: \(what)" + (v == .good ? "" : "\n  WARNING: \(why)")
 }
 
@@ -288,6 +300,17 @@ var winchSource: DispatchSourceSignal?   // window size changes, for mode 2048
 var savedTermios = termios()
 var termiosSaved = false
 func restoreTerminal() { if termiosSaved { tcsetattr(STDIN_FILENO, TCSANOW, &savedTermios) } }
+// Killed (kill, the terminal closing): the terminal back as it was first, then the signal's own end.
+// Raw mode makes ^C a key for the far end, so these come from outside. tcsetattr is safe in a handler.
+func restoreTerminalOnSignals() {
+    for sig in [SIGTERM, SIGHUP, SIGINT, SIGQUIT] {
+        signal(sig) { s in
+            if termiosSaved { tcsetattr(STDIN_FILENO, TCSANOW, &savedTermios) }
+            signal(s, SIG_DFL)
+            raise(s)
+        }
+    }
+}
 
 func fail(_ msg: String, _ code: Int32 = 2) -> Never {
     FileHandle.standardError.write((msg + "\n").data(using: .utf8)!)
@@ -647,13 +670,14 @@ func start(_ opened: IOBluetoothRFCOMMChannel) {
     }
     FileHandle.standardError.write("[btconsole] connected to \(address) channel \(channelID); ~. to quit\r\n".data(using: .utf8)!)
     console.link.local.le = 0
-    console.link.local.encrypted = device.getEncryptionMode() == 0 ? 0 : 1   // kEncryptionDisabled; a report wins
+    console.link.local.encrypted = device.getEncryptionMode() == 0 ? 0 : 1   // kEncryptionDisabled; a report adds to it
     dbg("encryption mode \(device.getEncryptionMode())")
     if isatty(STDIN_FILENO) != 0 {
         tcgetattr(STDIN_FILENO, &savedTermios); termiosSaved = true
         var raw = savedTermios
         cfmakeraw(&raw)
         tcsetattr(STDIN_FILENO, TCSANOW, &raw)
+        restoreTerminalOnSignals()
     }
     if dmesg { console.send(Array("\u{1b}]btconsole;kmsg-replay\u{07}".utf8)) }
     console.send([13])
@@ -678,20 +702,29 @@ func start(_ opened: IOBluetoothRFCOMMChannel) {
             default: esc = 0; return true
             }
         }
-        var b: UInt8 = 0
-        while read(STDIN_FILENO, &b, 1) == 1 {
-            if sawTilde {
-                sawTilde = false
-                atLineStart = false
-                if b == UInt8(ascii: ".") { DispatchQueue.main.async { opened.close(); restoreTerminal(); exit(0) }; return }
-                if b != UInt8(ascii: "~") { DispatchQueue.main.async { console.send([UInt8(ascii: "~")]) } }
-            } else if atLineStart && b == UInt8(ascii: "~") && esc == 0 {
-                sawTilde = true
-                continue
+        // What one read gives (a paste: many bytes) goes out together, in writes of up to the MTU.
+        var buf = [UInt8](repeating: 0, count: 1024)
+        while true {
+            let n = read(STDIN_FILENO, &buf, buf.count)
+            if n <= 0 { break }
+            var out: [UInt8] = []
+            var quit = false
+            for b in buf[0..<n] {
+                if sawTilde {
+                    sawTilde = false
+                    atLineStart = false
+                    if b == UInt8(ascii: ".") { quit = true; break }
+                    if b != UInt8(ascii: "~") { out.append(UInt8(ascii: "~")) }
+                } else if atLineStart && b == UInt8(ascii: "~") && esc == 0 {
+                    sawTilde = true
+                    continue
+                }
+                if !inEscape(b) { atLineStart = (b == 13 || b == 10) }
+                out.append(b)
             }
-            let c = b
-            if !inEscape(c) { atLineStart = (c == 13 || c == 10) }
-            DispatchQueue.main.async { console.send([c]) }
+            let send = out
+            if !send.isEmpty { DispatchQueue.main.async { console.send(send) } }
+            if quit { DispatchQueue.main.async { opened.close(); restoreTerminal(); exit(0) }; return }
         }
         DispatchQueue.main.async { opened.close(); restoreTerminal(); exit(0) }
     }.start()

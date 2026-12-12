@@ -30,6 +30,14 @@ void restore_tty(void)
 		tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved_tio);
 }
 
+/* Killed (kill, the terminal closing): the terminal back as it was first, then the signal's own end. */
+static void restore_and_die(int sig)
+{
+	restore_tty();
+	signal(sig, SIG_DFL);
+	raise(sig);
+}
+
 static ssize_t stream_recv(void *ud, void *buf, size_t len)
 {
 	ssize_t n = read(*(int *)ud, buf, len);
@@ -112,6 +120,11 @@ int console_loop(const struct console_io *io, const char *no_output_hint)
 		cfmakeraw(&raw);
 		tio_saved = 1;
 		atexit(restore_tty);
+		/* raw mode turns ^C into a key for the far end; these come from outside */
+		signal(SIGTERM, restore_and_die);
+		signal(SIGHUP, restore_and_die);
+		signal(SIGINT, restore_and_die);
+		signal(SIGQUIT, restore_and_die);
 		tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
 	}
 	signal(SIGPIPE, SIG_IGN);

@@ -20,7 +20,7 @@ void wincon_setup(const char *prog, int (*send)(const void *buf, size_t n), void
 void wincon_restore(void);
 /* 0, or -1 if the keyboard thread didn't start. */
 int wincon_start_input(void);
-/* What the far end sent: to the console, less the sequences we answer ourselves. At most 4096 bytes. */
+/* What the far end sent: to the console, less the sequences we answer ourselves. */
 void wincon_receive(const void *buf, size_t n);
 /* An escape sequence is held back unfinished: call wincon_flush if nothing follows in WINCON_FLUSH_MS. */
 int wincon_held(void);

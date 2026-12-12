@@ -222,6 +222,17 @@ func saveHost(_ name: String, _ id: UUID, _ profile: String, comment: String) {
 var savedTermios = termios()
 var termiosSaved = false
 func restoreTerminal() { if termiosSaved { tcsetattr(STDIN_FILENO, TCSANOW, &savedTermios); termiosSaved = false } }
+// Killed (kill, the terminal closing): the terminal back as it was first, then the signal's own end.
+// Raw mode makes ^C a key for the far end, so these come from outside. tcsetattr is safe in a handler.
+func restoreTerminalOnSignals() {
+    for sig in [SIGTERM, SIGHUP, SIGINT, SIGQUIT] {
+        signal(sig) { s in
+            if termiosSaved { tcsetattr(STDIN_FILENO, TCSANOW, &savedTermios) }
+            signal(s, SIG_DFL)
+            raise(s)
+        }
+    }
+}
 var winchSource: DispatchSourceSignal?
 
 let progName = "bleconsole"
@@ -240,6 +251,18 @@ func parseLink(_ s: String) -> LinkInfo {
     if let v = kv["encryption"] { li.encrypted = v == "none" ? 0 : v == "?" ? -1 : 1; li.sc = v == "sc" ? 1 : v == "legacy" ? 0 : -1 }
     if let v = kv["keysize"] { li.keysize = Int(v) ?? 0 }
     if let v = kv["mitm"] { li.mitm = v == "yes" ? 1 : v == "no" ? 0 : -1 }
+    return li
+}
+
+// What we saw ourselves, completed by the server's report, as link_merge in src/linkreport.c: what we know
+// stands, and "not encrypted" from either side is the answer.
+func linkMerge(_ ours: LinkInfo, _ theirs: LinkInfo) -> LinkInfo {
+    var li = ours
+    if li.le < 0 { li.le = theirs.le }
+    if li.encrypted < 0 || theirs.encrypted == 0 { li.encrypted = li.encrypted == 0 ? 0 : theirs.encrypted }
+    if li.sc < 0 { li.sc = theirs.sc }
+    if li.mitm < 0 { li.mitm = theirs.mitm }
+    if theirs.keysize > 0 && (li.keysize == 0 || theirs.keysize < li.keysize) { li.keysize = theirs.keysize }
     return li
 }
 
@@ -316,11 +339,11 @@ final class LinkScanner {
 }
 
 // Say how the link is protected once the report comes, or the first output without one. LOCAL is what this
-// client saw itself, used when there's no report. At most one warning of a kind.
+// client saw itself, completed by the report (linkMerge). At most one warning of a kind.
 final class LinkWatch {
     var local = LinkInfo(), shown = -1, done = false
     func news(_ report: String?) {
-        let (v, what, why) = linkVerdict(report.map(parseLink) ?? local)
+        let (v, what, why) = linkVerdict(report.map { linkMerge(local, parseLink($0)) } ?? local)
         if v == .good {
             if report != nil { FileHandle.standardError.write("[\(progName)] link \(what)\r\n".data(using: .utf8)!) }
         } else if v.rawValue != shown {
@@ -341,7 +364,7 @@ final class LinkWatch {
 func linkPingLines(_ pong: String, _ local: LinkInfo) -> String {
     let report = pong.contains("encryption=") ? parseLink(pong) : nil
     if report == nil && local.encrypted != 0 { return "" }
-    let (v, what, why) = linkVerdict(report ?? local)
+    let (v, what, why) = linkVerdict(report.map { linkMerge(local, $0) } ?? local)
     return "\n  link: \(what)" + (v == .good ? "" : "\n  WARNING: \(why)")
 }
 
@@ -927,6 +950,7 @@ final class Console: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, S
             var rawMode = savedTermios
             cfmakeraw(&rawMode)
             tcsetattr(STDIN_FILENO, TCSANOW, &rawMode)
+            restoreTerminalOnSignals()
         }
         if dmesg { send(Array("\u{1b}]btconsole;kmsg-replay\u{07}".utf8)) }
         if sendCR { send([13]) }

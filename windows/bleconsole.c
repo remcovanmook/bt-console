@@ -4,7 +4,7 @@
  * a Nordic UART Service, ...) or to a "bleconsole serve" box, and use it as a terminal.
  *
  *   bleconsole [options] NAME|ADDRESS    "~." at the start of a line quits
- *   bleconsole ping NAME|ADDRESS         is a bleconsole server there? (no login)
+ *   bleconsole ping [-c N] NAME|ADDRESS  is a bleconsole server there? (no login)
  *   bleconsole --list                    %USERPROFILE%\.bleconsole\hosts and the devices Windows knows
  *
  * Add the device in Settings > Bluetooth & devices first: this uses Windows' GATT functions for
@@ -58,6 +58,7 @@ DEFINE_DEVPROPKEY(KEY_IS_CONNECTED, 0x83da6326, 0x97a6, 0x4088, 0x94, 0x53, 0xa1
 static const GUID base_uuid = { 0, 0x0000, 0x1000, { 0x80, 0x00, 0x00, 0x80, 0x5f, 0x9b, 0x34, 0xfb } };
 
 static HANDLE service = INVALID_HANDLE_VALUE;
+static BLUETOOTH_GATT_EVENT_HANDLE notify_ev;	/* subscribe's registration, for close_console */
 static BTH_LE_GATT_CHARACTERISTIC write_char, notify_char;
 static ULONG write_flags;
 static CRITICAL_SECTION send_lock, q_lock;
@@ -635,6 +636,23 @@ static void hangup(void)
 		CloseHandle(service);
 }
 
+/* Done with this connection, to open it again (ping -c): notifications off, the service closed, the queue empty. */
+static void close_console(void)
+{
+	if (notify_ev) {
+		BluetoothGATTUnregisterEvent(notify_ev, BLUETOOTH_GATT_FLAG_NONE);
+		notify_ev = NULL;
+	}
+	if (service != INVALID_HANDLE_VALUE) {
+		CloseHandle(service);
+		service = INVALID_HANDLE_VALUE;
+	}
+	EnterCriticalSection(&q_lock);
+	q_len = 0;
+	ResetEvent(q_event);
+	LeaveCriticalSection(&q_lock);
+}
+
 /* Called by Windows on a thread of its own for each notification. */
 static VOID CALLBACK on_value(BTH_LE_GATT_EVENT_TYPE type, PVOID param, PVOID ctx)
 {
@@ -694,6 +712,7 @@ static int subscribe(const struct ledev *dev)
 		fprintf(stderr, "bleconsole: %s: no notifications: %s\n", dev->name, hr_text(hr));
 		return -1;
 	}
+	notify_ev = ev;
 	hr = BluetoothGATTGetDescriptors(service, &notify_char, 16, desc, &n, BLUETOOTH_GATT_FLAG_NONE);
 	for (i = 0; SUCCEEDED(hr) && i < n; i++)
 		if (desc[i].DescriptorType == ClientCharacteristicConfiguration)
@@ -747,7 +766,8 @@ static int open_console(const char *who, const struct want *want, struct ledev *
 	return 0;
 }
 
-static int ping(const char *who, const struct want *want)
+/* One round: connect, ask, wait for the pong. 1 and the time to connect in MS if it answered, else 0. */
+static int ping_once(const char *who, const struct want *want, long *ms)
 {
 	struct ledev dev;
 	char line[512], desc[512], *pong;
@@ -756,8 +776,9 @@ static int ping(const char *who, const struct want *want)
 	ULONGLONG t0 = GetTickCount64(), t1;
 
 	if (open_console(who, want, &dev) < 0)
-		return 1;
+		return 0;
 	t1 = GetTickCount64();
+	*ms = (long)(t1 - t0);
 	printf("connected to %s (%s, %s) in %llu ms\n", dev.name, dev.address, profile_name, t1 - t0);
 	ble_send(PING_MARKER, sizeof(PING_MARKER) - 1);
 	line[0] = 0;
@@ -772,18 +793,46 @@ static int ping(const char *who, const struct want *want)
 			describe_pong(pong, desc, sizeof(desc));
 			printf("  pong in %llu ms: %s\n", GetTickCount64() - t1, desc);
 			link_ping_line(pong, &none);
-			return 0;
+			return 1;
 		}
 	}
 	printf("  no pong within %d s: not a bleconsole server (a serial adapter doesn't answer a ping)\n",
 	       PING_REPLY_MS / 1000);
-	return 1;
+	return 0;
+}
+
+/* COUNT rounds a second apart, each its own connection, as bleconsole ping on Linux and macOS. */
+static int ping(const char *who, const struct want *want, int count)
+{
+	long ms, min = -1, max = 0, sum = 0;
+	int k, pongs = 0;
+
+	for (k = 0; k < count; k++) {
+		if (k)
+			Sleep(1000);
+		if (ping_once(who, want, &ms)) {
+			pongs++;
+			sum += ms;
+			if (min < 0 || ms < min)
+				min = ms;
+			if (ms > max)
+				max = ms;
+		}
+		close_console();
+	}
+	if (count > 1) {
+		printf("%d pings, %d pongs", count, pongs);
+		if (pongs)
+			printf(", connect min/avg/max %ld/%ld/%ld ms", min, sum / pongs, max);
+		printf("\n");
+	}
+	return pongs ? 0 : 1;
 }
 
 static void usage(FILE *f)
 {
 	fprintf(f, "usage: bleconsole [options] NAME|ADDRESS   connect (\"~.\" at the start of a line quits)\n"
-		   "       bleconsole ping NAME|ADDRESS        is a bleconsole server there? (no login)\n"
+		   "       bleconsole ping [-c N] NAME|ADDRESS is a bleconsole server there? (no login)\n"
 		   "       bleconsole --list                   the hosts file and the devices Windows knows\n"
 		   "       bleconsole --profiles               the adapters it knows\n"
 		   "       bleconsole --version\n"
@@ -804,7 +853,7 @@ int main(int argc, char **argv)
 	struct want want;
 	struct ledev dev;
 	const char *who = NULL, *s = NULL, *w = NULL, *n = NULL;
-	int i = 1, do_ping = 0, cr = 1, dmesg = 0, received = 0, was_connected = 0;
+	int i = 1, do_ping = 0, count = 1, cr = 1, dmesg = 0, received = 0, was_connected = 0;
 	ULONGLONG checked;
 	uint8_t buf[4096];
 	size_t k;
@@ -849,6 +898,12 @@ int main(int argc, char **argv)
 			cr = 0;
 		else if (!strcmp(a, "-k") || !strcmp(a, "--dmesg"))
 			dmesg = 1;
+		else if (do_ping && (!strcmp(a, "-c") || !strcmp(a, "--count"))) {
+			if (++i >= argc || (count = atoi(argv[i])) < 1) {
+				fprintf(stderr, "bleconsole: --count takes a number, 1 or more\n");
+				return 2;
+			}
+		}
 		else if (a[0] == '-' || who) {
 			usage(stderr);
 			return 2;
@@ -888,7 +943,7 @@ int main(int argc, char **argv)
 	q_event = CreateEventA(NULL, TRUE, FALSE, NULL);
 	setvbuf(stdout, NULL, _IONBF, 0);
 	if (do_ping)
-		return ping(who, &want);
+		return ping(who, &want, count);
 
 	if (open_console(who, &want, &dev) < 0)
 		return 1;
