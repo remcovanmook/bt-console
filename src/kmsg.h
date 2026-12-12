@@ -50,6 +50,8 @@ struct kmsg {
 
 /* Open /dev/kmsg, nonblocking: from the end, or with REPLAY from the oldest record kept. */
 int kmsg_open(struct kmsg *k, int level, int replay);
+/* Start again from the oldest record kept (a replay asked for late). */
+void kmsg_rewind(struct kmsg *k);
 /* Read what's there into the queue. 0, or -1 if the fd is no use (closed then). */
 int kmsg_read(struct kmsg *k);
 /* One read(2) result: N bytes of REC, or N < 0 with ERR as errno. Used by kmsg_read; for tests. */
