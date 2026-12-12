@@ -11,9 +11,9 @@
  * Two transports. RFCOMM through Winsock's Bluetooth sockets (AF_BTH), straight to a channel (22,
  * as for "btconsole serve"), no COM port involved; and the GATT service (gatt.c) through Windows'
  * GATT functions, which reach only devices added in Settings and offer no scan and no LE L2CAP
- * channel. So nothing races: RFCOMM first, and the GATT service when the RFCOMM connection fails,
- * when no classic address is known, or with --no-rfcomm. A serial adapter (profile= in the hosts
- * file, or an option for LE only) is LE only.
+ * channel. So nothing races: RFCOMM, or the GATT service when no classic address is known or with
+ * --no-rfcomm; no fallback from one to the other (candidates() says why). A serial adapter
+ * (profile= in the hosts file, or an option for LE only) is LE only.
  *
  * %USERPROFILE%\.btconsole\hosts has a line per box, "name key=value ...": classic=ADDRESS,
  * channel=N, le=ADDRESS[/public|/random], profile=NAME, last=rfcomm|gatt, rfcomm_ms=N (the time
@@ -601,14 +601,19 @@ done:
 	return 0;
 }
 
-/* Which transports to try: T_RFCOMM and T_GATT bits. 0 having said why there are none. */
-static int candidates(const char *who, const struct opts *o, const struct target *t)
+/*
+ * Which transports to try: T_RFCOMM and T_GATT bits; 0 having said why there are none. The GATT
+ * service only where RFCOMM isn't one, unless EACH (ping --all): an LE link Windows opens to a box
+ * it paired over classic only is unencrypted and refused, and when it drops, bluetoothd on the box
+ * forgets the device, classic key and all.
+ */
+static int candidates(const char *who, const struct opts *o, const struct target *t, int each)
 {
 	int m = 0;
 
 	if (t->classic[0] && !o->no_rfcomm)
 		m |= 1 << T_RFCOMM;
-	if (t->le >= 0 && !o->no_ble)
+	if (t->le >= 0 && !o->no_ble && (each || !m))
 		m |= 1 << T_GATT;
 	if (m)
 		return m;
@@ -720,7 +725,7 @@ static int sdp_ping(const char *address, int *records)
 }
 
 /*
- * Open a link over the transports in MASK: RFCOMM first, the GATT service if that fails. The
+ * Open a link over the transport in MASK: RFCOMM, or the GATT service (both: ping --all). The
  * transport, and the time to connect in *MS; or -1 having said why. PING: say it on stdout.
  */
 static int open_link(const char *who, const struct opts *o, struct target *t, int mask, long *ms, int ping)
@@ -936,8 +941,8 @@ static void usage(FILE *f)
 		   "       btconsole --list                   the hosts file, and the devices Windows knows\n"
 		   "       btconsole --profiles               the BLE serial adapters it knows\n"
 		   "       btconsole --version\n"
-		   "Pair the device in Settings > Bluetooth & devices first. RFCOMM is tried first (channel %d unless\n"
-		   "given), the GATT service when that fails or the box has no classic address.\n"
+		   "Pair the device in Settings > Bluetooth & devices first. It connects over RFCOMM (channel %d unless\n"
+		   "given), or the GATT service when no classic address is known or with --no-rfcomm.\n"
 		   "options:\n"
 		   "  -k, --dmesg          a server run with --kmsg: start with the kernel log it has buffered\n"
 		   "  --no-cr              don't send a CR on connecting\n"
@@ -1131,7 +1136,7 @@ int main(int argc, char **argv)
 		}
 		return fwd_main(parse_address(t.classic), who, fchannel, fl, nfl);
 	}
-	mask = candidates(who, &o, &t);
+	mask = candidates(who, &o, &t, do_ping && all);
 	if (!mask)
 		return 2;
 	if (do_ping) {

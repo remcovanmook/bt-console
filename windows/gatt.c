@@ -270,7 +270,14 @@ static HANDLE open_service(const struct ledev *dev, const GUID *uuid)
 	return h;
 }
 
-static int device_services(const struct ledev *dev, BTH_LE_GATT_SERVICE *out, USHORT max, HRESULT *hr)
+#ifndef BLUETOOTH_GATT_FLAG_FORCE_READ_FROM_CACHE
+#define BLUETOOTH_GATT_FLAG_FORCE_READ_FROM_CACHE 0x00000008
+#endif
+
+/* FLAGS: BLUETOOTH_GATT_FLAG_NONE asks the device when Windows has nothing cached, which opens a
+ * link to it; BLUETOOTH_GATT_FLAG_FORCE_READ_FROM_CACHE never does. */
+static int device_services(const struct ledev *dev, BTH_LE_GATT_SERVICE *out, USHORT max, ULONG flags,
+			   HRESULT *hr)
 {
 	HANDLE h = open_path(dev->path);
 	USHORT n = 0;
@@ -279,16 +286,20 @@ static int device_services(const struct ledev *dev, BTH_LE_GATT_SERVICE *out, US
 		*hr = HRESULT_FROM_WIN32(GetLastError());
 		return -1;
 	}
-	*hr = BluetoothGATTGetServices(h, max, out, &n, BLUETOOTH_GATT_FLAG_NONE);
+	*hr = BluetoothGATTGetServices(h, max, out, &n, flags);
 	CloseHandle(h);
 	return FAILED(*hr) ? -1 : n;
 }
 
+/*
+ * What Windows has cached only: a link to the device just to label it would be opened and dropped,
+ * and bluetoothd forgets a device paired over classic only when its LE link drops.
+ */
 const char *gatt_device_profile(const struct ledev *dev)
 {
 	static BTH_LE_GATT_SERVICE svc[64];
 	HRESULT hr;
-	int m = device_services(dev, svc, 64, &hr), k;
+	int m = device_services(dev, svc, 64, BLUETOOTH_GATT_FLAG_FORCE_READ_FROM_CACHE, &hr), k;
 	size_t p;
 
 	for (p = 0; p < N_PROFILES; p++) {
@@ -354,7 +365,7 @@ static int find_service(const struct ledev *dev, const struct gatt_want *want, u
 {
 	static BTH_LE_GATT_SERVICE svc[64];
 	HRESULT hr;
-	int n = device_services(dev, svc, 64, &hr), i;
+	int n = device_services(dev, svc, 64, BLUETOOTH_GATT_FLAG_NONE, &hr), i;
 	size_t p;
 
 	*flags = 0;
