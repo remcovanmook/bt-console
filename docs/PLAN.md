@@ -62,14 +62,13 @@ One pairing gives keys for both transports: the side that pairs derives the othe
 
 ## Port forwarding: the rest
 
-**Status:** the Linux client and the box are built ([FORWARDING.md](FORWARDING.md)). Still to come:
+**Status:** the box and the Linux, macOS and Windows clients are built ([FORWARDING.md](FORWARDING.md)). Still to come:
 
-- **The macOS client:** IOBluetooth opens classic L2CAP channels (`openL2CAPChannelSync` on the PSM). macOS may not offer ERTM; the box then gets basic mode, where its relay reads on regardless (FORWARDING.md, "How it works"), and the Mac's side has to keep reading the channel as fast as it comes.
-- **The Windows client, over RFCOMM:** Winsock's Bluetooth sockets do RFCOMM only. The forward would run there as one RFCOMM connection per forwarded connection, on a channel of the box's own, with the same request line and the same UDP wrapper; the box needs a second RFCOMM listener for it.
-- **An SDP record** for the forward channel, so that a client finds a PSM other than 0x1001 without being told.
+- **An SDP record** for the forward channels, so that a client finds a PSM other than 0x1001, or an RFCOMM channel other than 23, without being told.
 - **Low Energy as a fallback,** for a box whose controller has no BR/EDR: the same over LE credit-based channels, the PSM named in the GATT service as the console's is. A few tens of kB/s.
 - **A console and forwards in one client process,** as `ssh -L` gives a shell with its forwards; today that is two `btconsole` commands on one link.
-- **Measure** between better controllers and from a Mac, to see how close a forward gets to the channel's rate.
+- **Measure** between better controllers, to see how close a forward gets to the channel's rate; and from a Mac, whether L2CAP in basic mode beats RFCOMM's 0.5 Mbit/s enough to be worth its missing flow control.
+- **UDP behind a copy over RFCOMM:** a device's RFCOMM channels share one link, and a datagram waits seconds behind a running download. A smaller window for bulk channels, or UDP on an L2CAP channel of its own where the client has one.
 
 The alternatives considered, and why a forward over L2CAP won:
 

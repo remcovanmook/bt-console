@@ -6,7 +6,7 @@ PREFIX ?= /usr/local
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo 0.1)
 MACOS_MIN ?= 12.0
 # Each is its main.swift and what the two share; the binaries land here, in macos/.
-BT_SRC = src/btconsole/main.swift src/Common.swift
+BT_SRC = src/btconsole/main.swift src/btconsole/forward.swift src/Common.swift
 BLE_SRC = src/bleconsole/main.swift src/Common.swift
 
 all: btconsole bleconsole

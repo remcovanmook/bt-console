@@ -1,0 +1,757 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * btconsole -L for Windows: port forwarding to a box's localhost (docs/FORWARDING.md).
+ *
+ * Winsock's Bluetooth sockets do RFCOMM only, so this speaks to the box's RFCOMM side; the protocol
+ * is the one Linux and macOS speak (src/forward.c). One control channel, on the box's forward channel
+ * (btconsole serve --forward-channel, 23), asks for each connection: "open ID tcp 22", or "open ID tcp
+ * 22 CH" on the idle data channel CH. The box answers "ok ID CH", or "no ID why". Data channels are
+ * reused, never closed while this runs: each end says "end CH BYTES" on the control channel when it
+ * has sent its last byte (the receiver reads up to that byte), and "reset CH" when its local side
+ * failed. The control channel lasts as long as this does: when it closes, btconsole ends. On a data channel TCP's bytes go as they are, and UDP's datagrams each behind its length
+ * (2 bytes, big endian).
+ *
+ * Threads and blocking sockets: RFCOMM has flow control, so a blocking send() is the back-pressure.
+ * Each data channel has a reader thread, for as long as it lives; each connection a thread that
+ * sends toward the box (from the TCP connection, or from a UDP sender's bounded queue: the oldest
+ * datagram goes when it's full). The control channel has a reader thread.
+ */
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <ws2bth.h>
+#include <windows.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "forward.h"
+
+#define Q_MAX		(256 * 1024)
+#define UDP_IDLE_MS	(5 * 60 * 1000)
+#define ANSWER_MS	10000
+#define MAX_CHANS	64
+
+/* A data channel, and the connection it carries, if any. Its fields are under its lock. */
+enum chan_state { C_FREE, C_OPENING, C_IDLE, C_BUSY, C_DEAD };
+
+struct chan {
+	enum chan_state st;
+	int num;
+	SOCKET bt;
+	int refs;			/* its reader thread's, and its connection's */
+	CRITICAL_SECTION lock;
+	CONDITION_VARIABLE cv;
+	/* the connection */
+	const struct fwd_spec *spec;
+	SOCKET net;			/* TCP: the local connection */
+	SOCKET udp;			/* UDP: the listener's socket */
+	struct sockaddr_in src;		/* UDP: the local program */
+	unsigned long long sent, rcvd, peer_total;
+	int end_sent, peer_end, in_done, discard, local_end;
+	unsigned char *q;		/* UDP, toward the box: framed datagrams */
+	size_t qlen;
+	DWORD last;
+	unsigned long dropped;
+	unsigned char *ubuf;		/* UDP, from the box: a frame in the making */
+	size_t uhave;
+};
+
+static BTH_ADDR box;
+static const char *box_name;
+static int box_channel;
+static struct chan chans[MAX_CHANS];
+static CRITICAL_SECTION pool_lock;	/* each chan's st (C_FREE, C_IDLE: who takes it) and refs */
+
+static void say(const char *fmt, ...)
+{
+	va_list ap;
+
+	va_start(ap, fmt);
+	fputs("[btconsole] ", stderr);
+	vfprintf(stderr, fmt, ap);
+	fputc('\n', stderr);
+	va_end(ap);
+}
+
+int fwd_parse(const char *s, struct fwd_spec *f)
+{
+	char buf[32], *slash, *colon, *end;
+	long a, b;
+
+	if (strlen(s) >= sizeof(buf))
+		return -1;
+	strcpy(buf, s);
+	f->udp = 0;
+	if ((slash = strchr(buf, '/'))) {
+		if (!strcmp(slash, "/udp"))
+			f->udp = 1;
+		else if (strcmp(slash, "/tcp"))
+			return -1;
+		*slash = 0;
+	}
+	colon = strchr(buf, ':');
+	if (colon)
+		*colon = 0;
+	a = strtol(buf, &end, 10);
+	if (!*buf || *end)
+		return -1;
+	b = a;
+	if (colon) {
+		b = strtol(colon + 1, &end, 10);
+		if (!colon[1] || *end)
+			return -1;
+	}
+	if (a < 1 || a > 65535 || b < 1 || b > 65535)
+		return -1;
+	f->local = (int)a;
+	f->remote = (int)b;
+	return 0;
+}
+
+static const char *proto(const struct fwd_spec *s) { return s->udp ? "udp" : "tcp"; }
+
+static int send_all(SOCKET s, const void *buf, int n)
+{
+	const char *p = buf;
+
+	while (n > 0) {
+		int w = send(s, p, n, 0);
+
+		if (w <= 0)
+			return -1;
+		p += w;
+		n -= w;
+	}
+	return 0;
+}
+
+/* An RFCOMM connection to the box on channel ch, encrypted: the socket, or INVALID_SOCKET (e). */
+static SOCKET bt_connect(int ch, int *e)
+{
+	SOCKADDR_BTH a;
+	ULONG on = TRUE;
+	SOCKET s = socket(AF_BTH, SOCK_STREAM, BTHPROTO_RFCOMM);
+
+	if (s == INVALID_SOCKET) {
+		*e = WSAGetLastError();
+		return s;
+	}
+	setsockopt(s, SOL_RFCOMM, SO_BTH_ENCRYPT, (const char *)&on, sizeof(on));
+	memset(&a, 0, sizeof(a));
+	a.addressFamily = AF_BTH;
+	a.btAddr = box;
+	a.port = ch;
+	if (connect(s, (struct sockaddr *)&a, sizeof(a)) == SOCKET_ERROR) {
+		*e = WSAGetLastError();
+		closesocket(s);
+		return INVALID_SOCKET;
+	}
+	return s;
+}
+
+/* ---- the control channel ---- */
+
+#define MAX_ASKS 64
+
+struct asking {
+	unsigned id;
+	HANDLE done;
+	char answer[200];		/* empty: the control channel went */
+};
+
+static SOCKET ctl = INVALID_SOCKET;
+static CRITICAL_SECTION ctl_lock;	/* ctl, and asks[]; taken before a channel's lock, never after */
+static struct asking *asks[MAX_ASKS];
+static volatile LONG next_id;
+
+/* The control channel went: btconsole ends (the box closes our data channels). */
+static void ctl_gone(void)
+{
+	say("control channel to %s: closed", box_name);
+	exit(1);
+}
+
+/* A line to the box (no channel's lock held). */
+static void ctl_send(const char *fmt, ...)
+{
+	char line[120];
+	va_list ap;
+	int n;
+
+	va_start(ap, fmt);
+	n = vsnprintf(line, sizeof(line) - 1, fmt, ap);
+	va_end(ap);
+	line[n++] = '\n';
+	EnterCriticalSection(&ctl_lock);
+	if (send_all(ctl, line, n) < 0)
+		ctl_gone();
+	LeaveCriticalSection(&ctl_lock);
+}
+
+static struct chan *chan_by_num(int num)
+{
+	int i;
+
+	for (i = 0; i < MAX_CHANS; i++)
+		if ((chans[i].st == C_IDLE || chans[i].st == C_BUSY) && chans[i].num == num)
+			return &chans[i];
+	return NULL;
+}
+
+/* "end CH BYTES" or "reset CH", from the box. */
+static void peer_says(const char *line)
+{
+	unsigned long long n;
+	int num;
+	struct chan *c;
+	int end = sscanf(line, "end %d %llu", &num, &n) == 2;
+
+	if (!end && sscanf(line, "reset %d", &num) != 1)
+		return;
+	EnterCriticalSection(&pool_lock);
+	c = chan_by_num(num);
+	LeaveCriticalSection(&pool_lock);
+	if (!c)
+		return;
+	EnterCriticalSection(&c->lock);
+	if (c->st == C_BUSY && c->spec) {
+		if (end && !c->peer_end) {
+			c->peer_end = 1;
+			c->peer_total = n;
+			if (c->rcvd >= n) {
+				c->in_done = 1;
+				if (!c->spec->udp && c->net != INVALID_SOCKET)
+					shutdown(c->net, SD_SEND);
+			}
+		} else if (!end && !c->discard) {
+			c->discard = 1;	/* the box's side went: ours stops, and our end follows */
+			if (c->net != INVALID_SOCKET)
+				shutdown(c->net, SD_BOTH);
+		}
+		WakeAllConditionVariable(&c->cv);
+	}
+	LeaveCriticalSection(&c->lock);
+}
+
+static DWORD WINAPI ctl_reader(void *ud)
+{
+	SOCKET s = (SOCKET)ud;
+	char line[200], ch;
+	int n = 0, i;
+
+	while (recv(s, &ch, 1, 0) == 1) {
+		unsigned id;
+
+		if (ch != '\n') {
+			if (n < (int)sizeof(line) - 1)
+				line[n++] = ch;
+			continue;
+		}
+		line[n] = 0;
+		if (n && line[n - 1] == '\r')
+			line[n - 1] = 0;
+		n = 0;
+		if (!strcmp(line, "ping")) {	/* the box checks we're here */
+			ctl_send("pong");
+			continue;
+		}
+		if (!strncmp(line, "end ", 4) || !strncmp(line, "reset ", 6)) {
+			peer_says(line);
+			continue;
+		}
+		if (sscanf(line, "%*s %u", &id) != 1)
+			continue;
+		EnterCriticalSection(&ctl_lock);
+		for (i = 0; i < MAX_ASKS; i++)
+			if (asks[i] && asks[i]->id == id) {
+				snprintf(asks[i]->answer, sizeof(asks[i]->answer), "%s", line);
+				SetEvent(asks[i]->done);
+			}
+		LeaveCriticalSection(&ctl_lock);
+	}
+	ctl_gone();
+	return 0;
+}
+
+/* ---- data channels ---- */
+
+static void put(struct chan *c)
+{
+	EnterCriticalSection(&pool_lock);
+	if (!--c->refs && c->st == C_DEAD) {
+		closesocket(c->bt);
+		c->bt = INVALID_SOCKET;
+		c->st = C_FREE;
+	}
+	LeaveCriticalSection(&pool_lock);
+}
+
+/* The channel failed: its connection ends, and it leaves the pool. */
+static void chan_dead(struct chan *c)
+{
+	EnterCriticalSection(&c->lock);
+	EnterCriticalSection(&pool_lock);
+	if (c->st == C_BUSY && c->spec)
+		say("%d/%s: the data channel closed", c->spec->remote, proto(c->spec));
+	c->st = C_DEAD;
+	LeaveCriticalSection(&pool_lock);
+	if (c->net != INVALID_SOCKET)
+		shutdown(c->net, SD_BOTH);
+	WakeAllConditionVariable(&c->cv);
+	LeaveCriticalSection(&c->lock);
+}
+
+/* What the box sends on a channel, to its connection's local side. */
+static DWORD WINAPI chan_reader(void *ud)
+{
+	struct chan *c = ud;
+	char buf[16384];
+	int n;
+
+	while ((n = recv(c->bt, buf, sizeof(buf), 0)) > 0) {
+		int ok = 1, udp;
+		SOCKET net;
+
+		EnterCriticalSection(&c->lock);
+		if (c->st != C_BUSY || !c->spec || (c->peer_end && c->rcvd + n > c->peer_total)) {
+			LeaveCriticalSection(&c->lock);
+			say("channel %d: %d bytes out of turn: closed", c->num, n);
+			break;
+		}
+		udp = c->spec->udp;
+		net = c->discard ? INVALID_SOCKET : c->net;
+		LeaveCriticalSection(&c->lock);
+		if (udp && !c->discard) {	/* only this thread touches ubuf */
+			size_t len;
+
+			memcpy(c->ubuf + c->uhave, buf, n);	/* ubuf holds a whole frame and a read more */
+			c->uhave += n;
+			while (c->uhave >= 2 && c->uhave >= 2 + (len = (size_t)c->ubuf[0] << 8 | c->ubuf[1])) {
+				sendto(c->udp, (char *)c->ubuf + 2, (int)len, 0, (struct sockaddr *)&c->src, sizeof(c->src));
+				memmove(c->ubuf, c->ubuf + 2 + len, c->uhave - 2 - len);
+				c->uhave -= 2 + len;
+			}
+			c->last = GetTickCount();
+		} else if (net != INVALID_SOCKET) {
+			ok = send_all(net, buf, n) == 0;
+		}
+		EnterCriticalSection(&c->lock);
+		c->rcvd += n;
+		if (!ok && !c->discard) {	/* the local program went: the box stops */
+			c->discard = 1;
+			LeaveCriticalSection(&c->lock);
+			ctl_send("reset %d", c->num);
+			EnterCriticalSection(&c->lock);
+			shutdown(c->net, SD_BOTH);
+		}
+		if (c->peer_end && c->rcvd >= c->peer_total && !c->in_done) {
+			c->in_done = 1;
+			if (!udp && !c->discard)
+				shutdown(c->net, SD_SEND);
+		}
+		WakeAllConditionVariable(&c->cv);
+		LeaveCriticalSection(&c->lock);
+	}
+	chan_dead(c);
+	put(c);
+	return 0;
+}
+
+/* A channel for a new connection, its connection's fields set: an idle one, asked for again, or a
+ * new one. 0, or -1. */
+static int get_chan(struct chan **out, const struct fwd_spec *spec, SOCKET net, SOCKET udp, const struct sockaddr_in *src)
+{
+	struct asking a = { 0 };
+	struct chan *c = NULL;
+	int i, n, e = 0, slot = -1, num, reuse = 0;
+	unsigned id;
+	char req[64];
+
+	EnterCriticalSection(&pool_lock);
+	for (i = 0; i < MAX_CHANS && !c; i++)
+		if (chans[i].st == C_IDLE)
+			c = &chans[i], reuse = 1;
+	for (i = 0; i < MAX_CHANS && !c; i++)
+		if (chans[i].st == C_FREE)
+			c = &chans[i];
+	if (c) {
+		c->st = reuse ? C_BUSY : C_OPENING;
+		c->refs++;
+	}
+	LeaveCriticalSection(&pool_lock);
+	if (!c) {
+		say("%d/%s: %d channels open already: refused", spec->remote, proto(spec), MAX_CHANS);
+		return -1;
+	}
+	EnterCriticalSection(&c->lock);
+	c->spec = spec;
+	c->net = net;
+	c->udp = udp;
+	if (src)
+		c->src = *src;
+	c->sent = c->rcvd = c->peer_total = 0;
+	c->end_sent = c->peer_end = c->in_done = c->discard = c->local_end = 0;
+	c->qlen = 0;
+	c->uhave = 0;
+	c->dropped = 0;
+	c->last = GetTickCount();
+	LeaveCriticalSection(&c->lock);
+
+	EnterCriticalSection(&ctl_lock);
+	for (i = 0; i < MAX_ASKS && slot < 0; i++)
+		if (!asks[i])
+			slot = i;
+	if (slot < 0) {
+		LeaveCriticalSection(&ctl_lock);
+		say("%d/%s: too many connections opening at once", spec->remote, proto(spec));
+		goto fail;
+	}
+	a.id = (unsigned)InterlockedIncrement(&next_id);
+	a.done = CreateEvent(NULL, TRUE, FALSE, NULL);
+	asks[slot] = &a;
+	if (reuse)
+		n = snprintf(req, sizeof(req), "open %u %s %d %d\n", a.id, proto(spec), spec->remote, c->num);
+	else
+		n = snprintf(req, sizeof(req), "open %u %s %d\n", a.id, proto(spec), spec->remote);
+	send_all(ctl, req, n);
+	LeaveCriticalSection(&ctl_lock);
+	WaitForSingleObject(a.done, ANSWER_MS);
+	EnterCriticalSection(&ctl_lock);
+	asks[slot] = NULL;
+	LeaveCriticalSection(&ctl_lock);
+	CloseHandle(a.done);
+	if (sscanf(a.answer, "ok %u %d", &id, &num) == 2) {
+		if (reuse) {
+			*out = c;
+			return 0;
+		}
+		c->bt = bt_connect(num, &e);
+		if (c->bt == INVALID_SOCKET) {
+			say("%d/%s: the data channel didn't open: %s", spec->remote, proto(spec), win_error(e));
+			goto fail;
+		}
+		c->num = num;
+		if (!c->ubuf)
+			c->ubuf = malloc(2 * 65536 + 2);
+		EnterCriticalSection(&pool_lock);
+		c->st = C_BUSY;
+		c->refs++;	/* its reader's */
+		LeaveCriticalSection(&pool_lock);
+		CloseHandle(CreateThread(NULL, 0, chan_reader, c, 0, NULL));
+		*out = c;
+		return 0;
+	}
+	if (!strncmp(a.answer, "no ", 3) && (n = 0, sscanf(a.answer, "no %u %n", &id, &n) == 1) && n)
+		say("%d/%s: %s refused it: %s", spec->remote, proto(spec), box_name, a.answer + n);
+	else if (!*a.answer)
+		say("%d/%s: no answer from %s within %d s", spec->remote, proto(spec), box_name, ANSWER_MS / 1000);
+fail:
+	EnterCriticalSection(&pool_lock);
+	if (c->st == C_BUSY)
+		c->st = C_IDLE;		/* refused, on a channel we had: it waits for the next */
+	else if (c->st == C_OPENING)
+		c->st = C_DEAD;
+	LeaveCriticalSection(&pool_lock);
+	EnterCriticalSection(&c->lock);
+	c->spec = NULL;
+	c->net = INVALID_SOCKET;
+	LeaveCriticalSection(&c->lock);
+	put(c);
+	return -1;
+}
+
+/* Our side is done (all of it sent): say so, wait for the box's, and the channel is idle again. */
+static void finish(struct chan *c)
+{
+	int dead;
+
+	EnterCriticalSection(&c->lock);
+	dead = c->st != C_BUSY;
+	if (!dead && !c->end_sent) {
+		unsigned long long sent = c->sent;
+
+		c->end_sent = 1;
+		LeaveCriticalSection(&c->lock);
+		ctl_send("end %d %llu", c->num, sent);
+		EnterCriticalSection(&c->lock);
+	}
+	while (c->st == C_BUSY && !c->in_done)
+		SleepConditionVariableCS(&c->cv, &c->lock, INFINITE);
+	if (c->net != INVALID_SOCKET)
+		closesocket(c->net);
+	if (c->dropped)
+		say("%d/udp: %lu datagram%s dropped (the channel was slower than they came)", c->spec->remote,
+		    c->dropped, c->dropped == 1 ? "" : "s");
+	c->net = INVALID_SOCKET;
+	c->spec = NULL;
+	free(c->q);
+	c->q = NULL;
+	c->qlen = 0;
+	EnterCriticalSection(&pool_lock);
+	if (c->st == C_BUSY)
+		c->st = C_IDLE;
+	LeaveCriticalSection(&pool_lock);
+	LeaveCriticalSection(&c->lock);
+	put(c);
+}
+
+/* ---- TCP ---- */
+
+static DWORD WINAPI tcp_conn(void *ud)	/* a channel, then the local program to the box */
+{
+	struct fwd_listener *l = ((void **)ud)[0];
+	SOCKET net = (SOCKET)((void **)ud)[1];
+	struct chan *c;
+	char buf[16384];
+	int n;
+
+	free(ud);
+	if (get_chan(&c, &l->spec, net, INVALID_SOCKET, NULL) < 0) {
+		closesocket(net);
+		return 0;
+	}
+	while ((n = recv(net, buf, sizeof(buf), 0)) > 0) {
+		if (send_all(c->bt, buf, n) < 0)
+			break;		/* the channel failed: its reader ends the connection */
+		EnterCriticalSection(&c->lock);
+		c->sent += n;
+		LeaveCriticalSection(&c->lock);
+	}
+	EnterCriticalSection(&c->lock);
+	if (n < 0 && !c->discard && c->st == C_BUSY) {	/* the local connection failed: the box stops */
+		c->discard = 1;
+		LeaveCriticalSection(&c->lock);
+		ctl_send("reset %d", c->num);
+		EnterCriticalSection(&c->lock);
+	}
+	LeaveCriticalSection(&c->lock);
+	finish(c);
+	return 0;
+}
+
+static DWORD WINAPI tcp_listen(void *ud)
+{
+	struct fwd_listener *l = ud;
+
+	for (;;) {
+		SOCKET s = accept(l->sock, NULL, NULL);
+		void **arg;
+
+		if (s == INVALID_SOCKET)
+			continue;
+		arg = malloc(2 * sizeof(void *));
+		if (!arg) {
+			closesocket(s);
+			continue;
+		}
+		arg[0] = l;
+		arg[1] = (void *)s;
+		CloseHandle(CreateThread(NULL, 0, tcp_conn, arg, 0, NULL));
+	}
+	return 0;
+}
+
+/* ---- UDP ---- */
+
+/* A UDP sender's connection: what its datagrams go into until the channel is there. */
+struct pending {
+	const struct fwd_spec *spec;
+	SOCKET udp;
+	struct sockaddr_in src;
+	struct chan *c;			/* once there */
+	unsigned char *q;
+	size_t qlen;
+	unsigned long dropped;
+	int gone;
+	CRITICAL_SECTION lock;
+};
+
+#define MAX_UDP 64
+static struct pending *udp_conns[MAX_UDP];
+static CRITICAL_SECTION table_lock;
+
+static void q_add(unsigned char **qp, size_t *qlen, unsigned long *dropped, const unsigned char *d, size_t n)
+{
+	unsigned char *q = *qp;
+
+	while (*qlen && *qlen + 2 + n > Q_MAX) {	/* full: the oldest whole datagrams go */
+		size_t first = 2 + ((size_t)q[0] << 8 | q[1]);
+
+		memmove(q, q + first, *qlen - first);
+		*qlen -= first;
+		++*dropped;
+	}
+	if (*qlen + 2 + n > Q_MAX || !(q = realloc(q, *qlen + 2 + n))) {
+		++*dropped;
+		return;
+	}
+	q[*qlen] = (unsigned char)(n >> 8);
+	q[*qlen + 1] = (unsigned char)n;
+	memcpy(q + *qlen + 2, d, n);
+	*qlen += 2 + n;
+	*qp = q;
+}
+
+static DWORD WINAPI udp_conn(void *ud)	/* a channel, then what is queued, to the box */
+{
+	struct pending *p = ud;
+	struct chan *c;
+	int i;
+
+	if (get_chan(&c, p->spec, INVALID_SOCKET, p->udp, &p->src) < 0) {
+		c = NULL;
+		goto out;
+	}
+	EnterCriticalSection(&p->lock);	/* what came while we waited */
+	EnterCriticalSection(&c->lock);
+	c->q = p->q;
+	c->qlen = p->qlen;
+	c->dropped = p->dropped;
+	p->q = NULL;
+	p->c = c;
+	LeaveCriticalSection(&c->lock);
+	LeaveCriticalSection(&p->lock);
+	EnterCriticalSection(&c->lock);
+	while (c->st == C_BUSY && !c->discard && !c->in_done) {
+		if (!c->qlen) {
+			if (!SleepConditionVariableCS(&c->cv, &c->lock, 30000) && GetTickCount() - c->last >= UDP_IDLE_MS)
+				break;
+			continue;
+		}
+		{
+			unsigned char *q = c->q;
+			size_t n = c->qlen;
+			int failed;
+
+			c->q = NULL;
+			c->qlen = 0;
+			LeaveCriticalSection(&c->lock);
+			failed = send_all(c->bt, q, (int)n) < 0;
+			free(q);
+			EnterCriticalSection(&c->lock);
+			c->sent += n;
+			if (failed)
+				break;
+		}
+	}
+	LeaveCriticalSection(&c->lock);
+out:
+	EnterCriticalSection(&table_lock);	/* new datagrams from this sender: a new connection */
+	for (i = 0; i < MAX_UDP; i++)
+		if (udp_conns[i] == p)
+			udp_conns[i] = NULL;
+	LeaveCriticalSection(&table_lock);
+	EnterCriticalSection(&p->lock);
+	p->gone = 1;
+	LeaveCriticalSection(&p->lock);
+	if (c)
+		finish(c);
+	DeleteCriticalSection(&p->lock);
+	free(p->q);
+	free(p);
+	return 0;
+}
+
+static DWORD WINAPI udp_listen(void *ud)
+{
+	struct fwd_listener *l = ud;
+	static unsigned char buf[65536];
+
+	for (;;) {
+		struct sockaddr_in from;
+		int flen = sizeof(from), n, i, slot = -1;
+		struct pending *p = NULL;
+
+		n = recvfrom(l->sock, (char *)buf, sizeof(buf), 0, (struct sockaddr *)&from, &flen);
+		if (n < 0 || n > 65535)
+			continue;
+		EnterCriticalSection(&table_lock);
+		for (i = 0; i < MAX_UDP; i++) {
+			struct pending *u = udp_conns[i];
+
+			if (!u) {
+				if (slot < 0)
+					slot = i;
+			} else if (u->spec == &l->spec && u->src.sin_port == from.sin_port &&
+				   u->src.sin_addr.s_addr == from.sin_addr.s_addr) {
+				p = u;
+			}
+		}
+		if (!p && slot >= 0 && (p = calloc(1, sizeof(*p)))) {
+			p->spec = &l->spec;
+			p->udp = l->sock;
+			p->src = from;
+			InitializeCriticalSection(&p->lock);
+			udp_conns[slot] = p;
+			CloseHandle(CreateThread(NULL, 0, udp_conn, p, 0, NULL));
+		}
+		if (p) {	/* p lives while it's in the table, and we hold table_lock */
+			EnterCriticalSection(&p->lock);
+			if (p->c) {
+				struct chan *c = p->c;
+
+				EnterCriticalSection(&c->lock);
+				q_add(&c->q, &c->qlen, &c->dropped, buf, n);
+				c->last = GetTickCount();
+				WakeAllConditionVariable(&c->cv);
+				LeaveCriticalSection(&c->lock);
+			} else if (!p->gone) {
+				q_add(&p->q, &p->qlen, &p->dropped, buf, n);
+			}
+			LeaveCriticalSection(&p->lock);
+		}
+		LeaveCriticalSection(&table_lock);
+	}
+	return 0;
+}
+
+int fwd_main(BTH_ADDR address, const char *name, int channel, struct fwd_listener *ls, int n)
+{
+	int i;
+
+	box = address;
+	box_name = name;
+	box_channel = channel;
+	InitializeCriticalSection(&table_lock);
+	InitializeCriticalSection(&ctl_lock);
+	InitializeCriticalSection(&pool_lock);
+	for (i = 0; i < MAX_CHANS; i++) {
+		chans[i].bt = chans[i].net = INVALID_SOCKET;
+		InitializeCriticalSection(&chans[i].lock);
+		InitializeConditionVariable(&chans[i].cv);
+	}
+	for (i = 0; i < n; i++) {
+		struct sockaddr_in a;
+		BOOL one = TRUE;
+
+		ls[i].sock = socket(AF_INET, ls[i].spec.udp ? SOCK_DGRAM : SOCK_STREAM, 0);
+		memset(&a, 0, sizeof(a));
+		a.sin_family = AF_INET;
+		a.sin_port = htons((u_short)ls[i].spec.local);
+		a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		/* exclusive: on Windows SO_REUSEADDR would let another program take the port too */
+		setsockopt(ls[i].sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&one, sizeof(one));
+		if (ls[i].sock == INVALID_SOCKET || bind(ls[i].sock, (struct sockaddr *)&a, sizeof(a)) == SOCKET_ERROR ||
+		    (!ls[i].spec.udp && listen(ls[i].sock, 16) == SOCKET_ERROR)) {
+			fprintf(stderr, "btconsole: -L %d: 127.0.0.1 port %d: %s\n", ls[i].spec.local, ls[i].spec.local,
+				win_error(WSAGetLastError()));
+			return 1;
+		}
+		say("127.0.0.1:%d -> %s port %d/%s", ls[i].spec.local, name, ls[i].spec.remote, proto(&ls[i].spec));
+	}
+	ctl = bt_connect(box_channel, &i);
+	if (ctl == INVALID_SOCKET) {
+		say("can't reach %s on channel %d: %s%s", box_name, box_channel, win_error(i),
+		    i == WSAECONNREFUSED ? " (does it forward? btconsole serve --forward-channel)" : "");
+		return 1;
+	}
+	say("connected to %s", box_name);
+	CloseHandle(CreateThread(NULL, 0, ctl_reader, (void *)ctl, 0, NULL));
+	say("forwarding until interrupted (Ctrl-C); the box's access list says which ports it allows");
+	for (i = 0; i < n; i++)
+		CloseHandle(CreateThread(NULL, 0, ls[i].spec.udp ? udp_listen : tcp_listen, &ls[i], 0, NULL));
+	Sleep(INFINITE);
+	return 0;
+}

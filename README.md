@@ -134,11 +134,11 @@ A phone connects with any BLE terminal app that knows the Nordic UART Service, o
 
 ```bash
 sudo btconsole devices allow "Kim's MacBook" --forward 22/tcp      # on the box
-laptop$ btconsole -L 2222:22 nanopi                               # Linux; ^C stops it
+laptop$ btconsole -L 2222:22 nanopi                               # Linux, macOS, Windows; ^C stops it
 laptop$ ssh -p 2222 kim@localhost                                 # in another terminal
 ```
 
-About 1.2 Mbit/s over Classic Bluetooth. [docs/FORWARDING.md](docs/FORWARDING.md) has the rules, WireGuard, and how it works.
+About 1.2 Mbit/s over Classic Bluetooth from Linux, 0.5 from a Mac. [docs/FORWARDING.md](docs/FORWARDING.md) has the rules, WireGuard, and how it works.
 
 ## Settings
 
@@ -153,7 +153,7 @@ Options for the server go in `/etc/btconsole/btconsole.conf`, on every init syst
 | `--channel N` | 22 | RFCOMM channel. |
 | `--max-sessions N` | 8 | Sessions open at once, on every transport together. |
 | `--no-ble`, `--psm`, `--name` | on, `0xc3`, the adapter's | The console over BLE: off, the L2CAP channel's PSM, the advertised name. |
-| `--forward-psm PSM` | `0x1001` | The classic L2CAP PSM for [port forwarding](#port-forwarding); `0` turns it off. Which device may reach which port is the access list's. |
+| `--forward-psm PSM`, `--forward-channel N` | `0x1001`, `23` | The classic L2CAP PSM (Linux clients) and the RFCOMM channel (macOS and Windows clients) for [port forwarding](#port-forwarding); `0` turns either off. Which device may reach which port is the access list's. |
 
 **Changing them while it runs:** `sudo btconsole reload` (or `systemctl reload btconsole`, or `SIGHUP`) reads the file again and says what changed. New sessions get the new settings; open ones keep theirs. `--adapter`, `--storage` and the control socket need a restart, and the answer says so. A line the server doesn't know rejects the whole reload, and nothing changes.
 

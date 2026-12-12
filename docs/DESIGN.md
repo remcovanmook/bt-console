@@ -35,7 +35,7 @@ On a NanoPi R76S with a session open and idle, over 10 s:
  RFCOMM ───▶│ transports: RFCOMM listener, L2CAP channel,      │──fork──▶ session (session.c)
  LE ───────▶│ the GATT service                                 │          pty, getty, kmsg,
             │ peers: every link and session, per device        │          access list, passkey
-            │ forward: L2CAP channels to localhost ports       │
+            │ forward: channels to localhost ports             │
             │ pairing: window, button, LED                     │
             │ control socket: pair, reload, remove, status     │
             ├──────────────────────────────────────────────────┤
@@ -49,7 +49,7 @@ On a NanoPi R76S with a session open and idle, over 10 s:
 
 **One process, sessions forked.** The main process does everything that concerns the controller and the links, in one `poll()` loop (`src/ev.c`). Each session is a process of its own (`src/session.c`): a crash or a hang in one session takes nothing else down, and the getty gets a clean process to start from. For the GATT service the main process paces the session's output into notifications, without blocking: a session whose notifications can't go out yet waits on a timer.
 
-**Port forwarding is in the main loop.** Each forwarded connection (`src/forward.c`, [FORWARDING.md](FORWARDING.md)) is an L2CAP channel relayed to a socket on localhost through bounded queues, without a process of its own: it has no pty and runs no command, only bytes. The peer table counts forwards as it counts sessions, for keeping a classic link up.
+**Port forwarding is in the main loop.** A client's control channel asks for each forwarded connection (`src/forward.c`, [FORWARDING.md](FORWARDING.md)), which runs on a data channel of its own, L2CAP or RFCOMM, relayed to a socket on localhost through bounded queues, without a process of its own: it has no pty and runs no command, only bytes. Data channels are reused for the client's next connections, and closed with its control channel. The peer table counts forwards as it counts sessions, for keeping a classic link up.
 
 **The transports don't depend on the backend.** The RFCOMM listener, the L2CAP channel and the forward channel are kernel sockets under either backend. Only the GATT service differs: our own ATT server, or bluetoothd's GATT server.
 

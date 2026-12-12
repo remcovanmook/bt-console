@@ -4,6 +4,7 @@
 //   btconsole NAME|ADDRESS [channel]          interactive; "~." at the start of a line quits
 //   btconsole --probe NAME|ADDRESS [channel]  send one CR, print what comes back for 8 s, exit
 //   btconsole ping [-c N] NAME|ADDRESS [channel]  is the console there? (no login; see src/btconsole.c)
+//   btconsole -L LOCAL:REMOTE[/udp] NAME|ADDRESS  forward ports to the box's localhost (forward.swift)
 //   btconsole --list                          ~/.btconsole/hosts and the Mac's paired devices
 //   btconsole --version
 //
@@ -163,6 +164,7 @@ let usage = """
 
     usage: btconsole [-k] NAME|ADDRESS [channel]      connect ("~." at the start of a line quits)
            btconsole ping [-c N] NAME|ADDRESS [channel]  is the console there? (-c, --count: N rounds)
+           btconsole -L LOCAL:REMOTE[/udp] [-L ...] NAME|ADDRESS   forward ports to the box's localhost
            btconsole --probe NAME|ADDRESS [channel]   send one CR, print what comes back for 8 s
            btconsole -l, --list                       ~/.btconsole/hosts and the Mac's paired devices
            btconsole -V, --version
@@ -170,6 +172,11 @@ let usage = """
     this Mac; one found that way is added to the hosts file. The default channel is 22.
     -k, --dmesg: start with the kernel log the server has buffered (a server run with --kmsg;
     others show only new messages, or none).
+    -L LOCAL:REMOTE: listen on 127.0.0.1 port LOCAL and carry each connection (or each UDP sender)
+    to port REMOTE on the box's localhost, as ssh -L does; /udp for UDP; PORT alone for the same port
+    at both ends. The box's access list must give the port to this Mac (btconsole devices allow
+    --forward). --forward-channel N: the box's RFCOMM channel for it, if it isn't 23. A console session can run next to
+    it: btconsole NAME in another terminal.
     """
 var args = Array(CommandLine.arguments.dropFirst())
 if args.isEmpty { fail(usage) }
@@ -199,6 +206,23 @@ if probe { args.removeFirst() }
 // --dmesg: the server's buffered kernel log first (serve --kmsg); a marker before the wake-up CR
 let dmesg = !probe && args.first != "ping" && (args.contains("-k") || args.contains("--dmesg"))
 if dmesg { args.removeAll { $0 == "-k" || $0 == "--dmesg" } }
+// -L LOCAL:REMOTE[/udp] (several), --forward-channel N: forward ports instead of a console (forward.swift)
+var forwardSpecs: [ForwardSpec] = []
+var forwardChannel = 23
+while let i = args.firstIndex(where: { $0 == "-L" || $0 == "--forward" || $0 == "--forward-channel" }) {
+    guard i + 1 < args.count else { fail(usage) }
+    if args[i] == "--forward-channel" {
+        guard let c = Int(args[i + 1]), (1...30).contains(c) else { fail("btconsole: --forward-channel \(args[i + 1]): 1-30") }
+        forwardChannel = c
+    } else {
+        guard let f = parseForward(args[i + 1]), forwardSpecs.count < 16 else {
+            fail("btconsole: -L \(args[i + 1]): LOCAL:REMOTE, LOCAL:REMOTE/udp or PORT (16 at most)")
+        }
+        forwardSpecs.append(f)
+    }
+    args.removeSubrange(i...(i + 1))
+}
+if !forwardSpecs.isEmpty && (probe || dmesg || args.first == "ping" || args.count != 1) { fail(usage) }
 let pingMode = args.first == "ping"
 var pingCount = 1
 if pingMode {
@@ -350,6 +374,23 @@ final class Opener: NSObject {
     }
 }
 dbg("device \(device.addressString ?? "?") name=\(device.name ?? "?") paired=\(device.isPaired()) connected=\(device.isConnected())")
+
+// btconsole -L: listen now; open channels once the SDP query is done (macOS wants one first, as for RFCOMM)
+if !forwardSpecs.isEmpty {
+    let forwarder = Forwarder(device: device, name: who, channel: forwardChannel)
+    signal(SIGPIPE, SIG_IGN)
+    forwarder.listen(forwardSpecs)
+    console.onSDP = { status in
+        console.onSDP = nil
+        dbg(String(format: "SDP query complete: 0x%08x", status))
+        if status != kIOReturnSuccess {
+            FileHandle.standardError.write(String(format: "[btconsole] no SDP answer from %@ (0x%08x): trying anyway\n", who, status).data(using: .utf8)!)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { forwarder.start() }   // not inside the callback
+    }
+    DispatchQueue.main.async { startSDP() }
+    RunLoop.main.run()
+}
 
 // "btconsole ping": SDP query (is the box there?), open the channel, send the ping marker, wait for the
 // pong line. The server answers it without starting a login (see ping_check in src/btconsole.c).

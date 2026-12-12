@@ -4,6 +4,7 @@
  * as a terminal, in Windows Terminal or the console host (Windows 10 1809 or later).
  *
  *   btconsole NAME|ADDRESS [channel]     "~." at the start of a line quits
+ *   btconsole -L LOCAL:REMOTE[/udp] NAME forward ports to the box's localhost (forward.c)
  *   btconsole --list                     %USERPROFILE%\.btconsole\hosts and the paired devices
  *
  * The default channel is 22, as for "btconsole serve". Pair the two first (Settings >
@@ -15,7 +16,7 @@
  * src/term.h: we answer CSI 18 t and send the CSI 48 reports for mode 2048 ourselves.
  *
  * Build (on any host, with zig): see tools/cross-build.sh, or
- *   zig cc -target x86_64-windows-gnu -Os -s -o btconsole.exe windows/btconsole.c windows/wincon.c src/term.c -lws2_32
+ *   zig cc -target x86_64-windows-gnu -Os -s -o btconsole.exe windows/btconsole.c windows/forward.c windows/wincon.c src/term.c -lws2_32
  */
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -27,6 +28,7 @@
 #include <string.h>
 
 #include "../src/link.h"
+#include "forward.h"
 #include "wincon.h"
 
 #ifndef VERSION
@@ -325,11 +327,17 @@ static void usage(FILE *f)
 {
 	fprintf(f, "usage: btconsole [-k] NAME|ADDRESS [channel]   connect (\"~.\" at the start of a line quits)\n"
 		   "       btconsole ping [-c N] NAME|ADDRESS [channel]   is the console there? (no login)\n"
+		   "       btconsole -L LOCAL:REMOTE[/udp] [-L ...] NAME|ADDRESS   forward ports to the box's localhost\n"
 		   "       btconsole --list                    known hosts and paired devices\n"
 		   "       btconsole --version\n"
 		   "The default channel is %d. Pair this computer with the server first.\n"
 		   "-k, --dmesg: start with the kernel log the server has buffered (a server run with\n"
-		   "--kmsg; others show only new messages, or none).\n", DEFAULT_CHANNEL);
+		   "--kmsg; others show only new messages, or none).\n"
+		   "-L LOCAL:REMOTE: listen on 127.0.0.1 port LOCAL and carry each connection (or each UDP\n"
+		   "sender) to port REMOTE on the box's localhost, as ssh -L does; /udp for UDP; PORT alone\n"
+		   "for the same port at both ends. The box's access list must give the port to this computer\n"
+		   "(btconsole devices allow --forward). --forward-channel N: the box's RFCOMM channel for\n"
+		   "it, if it isn't %d.\n", DEFAULT_CHANNEL, DEFAULT_FORWARD_CHANNEL);
 }
 
 /* ---- btconsole ping (see ping_check in src/btconsole.c) ---- */
@@ -501,6 +509,8 @@ int main(int argc, char **argv)
 	WSADATA wsa;
 	char address[18], buf[4096];
 	int channel = DEFAULT_CHANNEL, channel_arg = 0, received = 0, dmesg = 0, e;
+	struct fwd_listener fl[FWD_MAX_SPECS];
+	int nfl = 0, fchannel = DEFAULT_FORWARD_CHANNEL;
 	ULONG on = TRUE;
 
 	if (argc < 2 || !strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")) {
@@ -520,7 +530,24 @@ int main(int argc, char **argv)
 		argc--;
 		argv++;
 	}
-	if (argc < 2 || argv[1][0] == '-' || argc > 3) {
+	/* -L LOCAL:REMOTE[/udp] (several), --forward-channel N: forward ports instead of a console */
+	while (argc > 2 && (!strcmp(argv[1], "-L") || !strcmp(argv[1], "--forward") ||
+			    !strcmp(argv[1], "--forward-channel"))) {
+		if (!strcmp(argv[1], "--forward-channel")) {
+			fchannel = atoi(argv[2]);
+			if (fchannel < 1 || fchannel > 30) {
+				fprintf(stderr, "btconsole: --forward-channel: 1-30\n");
+				return 2;
+			}
+		} else if (nfl == FWD_MAX_SPECS || fwd_parse(argv[2], &fl[nfl++].spec) < 0) {
+			fprintf(stderr, "btconsole: -L %s: LOCAL:REMOTE, LOCAL:REMOTE/udp or PORT (%d at most)\n", argv[2],
+				FWD_MAX_SPECS);
+			return 2;
+		}
+		argc -= 2;
+		argv += 2;
+	}
+	if (argc < 2 || argv[1][0] == '-' || argc > 3 || (nfl && (argc != 2 || dmesg))) {
 		usage(stderr);
 		return 2;
 	}
@@ -542,6 +569,8 @@ int main(int argc, char **argv)
 		fprintf(stderr, "btconsole: Winsock didn't start\n");
 		return 1;
 	}
+	if (nfl)
+		return fwd_main(parse_address(address), argv[1], fchannel, fl, nfl);
 	InitializeCriticalSection(&send_lock);
 	sk = socket(AF_BTH, SOCK_STREAM, BTHPROTO_RFCOMM);
 	if (sk == INVALID_SOCKET) {

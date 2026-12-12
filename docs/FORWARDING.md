@@ -28,14 +28,17 @@ ssh -p 2222 kim@localhost        # in another terminal
 ## How it works
 
 ```
- laptop: ssh ── TCP 127.0.0.1:2222 ── btconsole -L ══ L2CAP over BR/EDR ══ btconsole serve ── TCP 127.0.0.1:22 ── sshd
+ laptop: ssh ── TCP 127.0.0.1:2222 ── btconsole -L ══ Bluetooth (BR/EDR) ══ btconsole serve ── TCP 127.0.0.1:22 ── sshd
 ```
 
-- **One L2CAP channel per forwarded connection,** all on one PSM, 0x1001 (`forward-psm` in the [settings](../README.md#settings); 0 turns forwarding off; `btconsole --forward-psm` on the client to match). A classic link carries many channels, and the kernel does flow control per channel in ERTM, so a slow copy doesn't stall an interactive session. Opening a channel on a link that is up takes milliseconds; paging a new link takes a second or two.
-- **The first line names the target:** `tcp 22` or `udp 51820`. The box answers `ok`, or `no: ` and why, and hangs up; the client prints why. After `ok` the channel carries the bytes: TCP's as they are, and each UDP datagram behind its length (2 bytes, big endian), so that datagram boundaries don't depend on the transport.
-- **On the box** it is part of `btconsole serve`'s main loop, on either backend: no session process, no pty. `btconsole status` lists each open forward (device, port, state, ERTM or basic mode, queued bytes, datagrams dropped), and the device's line counts them as `forwards=N`. An open forward keeps the device's classic link up as a session does; once the last one closes, the link is dropped after 2 seconds like any other unused one.
-- **The relays never block.** Each end reads its socket and queues toward the channel. For TCP the queue is bounded (256 KiB) and reading stops while it is full; TCP's own flow control does the rest. For UDP the oldest datagram that hasn't started going out is dropped, and the box logs how many when the forward closes. From the channel: in ERTM a full queue stops reading it and L2CAP's flow control holds the sender back; in basic mode (what a peer without ERTM gets) the kernel drops what a reader leaves, so the relay reads on and gives up the connection past 4 MiB.
-- **UDP channels** close after 5 minutes without traffic.
+- **A control channel,** for as long as `btconsole -L` runs: L2CAP on PSM 0x1001 from Linux, RFCOMM on channel 23 from macOS and Windows (`forward-psm` and `forward-channel` in the [settings](../README.md#settings); 0 turns either off; `btconsole --forward-psm` or `--forward-channel` on the client to match). When it closes, the client ends, and the box closes the client's data channels. The box sends `ping` on it every 15 seconds and the client answers `pong`; a control channel silent for 40 seconds is closed, as one whose client has gone without closing it.
+- **Each forwarded connection on a data channel of its own.** The client asks `open ID tcp 22`; the box checks the access list, connects to the port, and answers `ok ID CH`, an L2CAP PSM or RFCOMM channel it listens on for that one channel, or `no ID` and why, which the client prints. A classic link carries many channels, each with its own flow control (ERTM for L2CAP, credits for RFCOMM), so a slow copy doesn't hold up an interactive session.
+- **Data channels are reused, not closed,** until the client ends: macOS takes the other channels to a device down when one of them closes. When a connection has finished, its channel waits for the next one: `open ID tcp 22 CH` asks for it by number, and the box answers `ok ID CH` at once. The pool grows to the most connections open at the same time.
+- **The end of a connection is said on the control channel:** `end CH BYTES` from each side when it has sent its last byte, with how many it sent on that channel; the receiver passes on exactly that many, then the end (a TCP half-close). `reset CH` says that side's local connection failed: the other stops sending. A channel is free again once both ends have said `end`.
+- **A data channel carries the bytes:** TCP's as they are, and each UDP datagram behind its length (2 bytes, big endian), so that datagram boundaries don't depend on the transport.
+- **On the box** it is part of `btconsole serve`'s main loop, on either backend: no session process, no pty. `btconsole status` lists the control channels and each data channel (device, channel, state, and for an open forward its port, the mode, queued bytes, datagrams dropped), and the device's line counts them as `forwards=N`. A client's channels keep the device's classic link up as a session does; once the last one closes, the link is dropped after 2 seconds like any other unused one.
+- **The relays never block.** Each end reads its socket and queues toward the channel. For TCP the queue is bounded (256 KiB) and reading stops while it is full; TCP's own flow control does the rest. For UDP the oldest datagram that hasn't started going out is dropped, and the box logs how many when the forward closes. From the channel: with flow control (ERTM, RFCOMM) a full queue stops reading it and the sender is held back; in L2CAP basic mode (what a peer without ERTM gets) the kernel drops what a reader leaves, so the relay reads on and gives up the connection past 4 MiB.
+- **A UDP forward ends** after 5 minutes without traffic.
 
 ## Throughput
 
@@ -47,8 +50,10 @@ Measured between two Linux adapters on one host, a CSR-clone USB dongle and an I
 | `iperf3` through a TCP forward, each way | 1.25 / 1.26 Mbit/s |
 | UDP, 1200-byte datagrams offered at 2.4 Mbit/s | 78% echoed back, none corrupt |
 
+From a MacBook (macOS 26) over RFCOMM to the Intel controller, 5 MB through TCP, checked with SHA-256, took 75 to 82 seconds: about 0.5 Mbit/s. All of a device's RFCOMM channels share one link, so a datagram waits behind a running copy: 2 to 5 seconds during a download, against well under a second over L2CAP.
+
 The radio sets the ceiling, about 1.2 Mbit/s with this dongle; the forward adds nothing measurable. Throughput is shared with whatever else uses the radio: other forwards, a console session on the same link, and on combo chips (Wi-Fi and Bluetooth in one) the Wi-Fi side's coexistence scheduling.
 
 ## Clients
 
-`btconsole -L` is in the Linux client. The box's side runs wherever `btconsole serve` does.
+`btconsole -L` is in all three clients: Linux over L2CAP; macOS and Windows over RFCOMM, the only Bluetooth sockets Winsock has, and on macOS the one with flow control both ways (IOBluetooth opens L2CAP in basic mode only). The box's side runs wherever `btconsole serve` does, and serves both.

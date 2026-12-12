@@ -43,8 +43,8 @@ struct options {
 	unsigned pairing_window;
 	/* the control socket */
 	const char *control, *control_group;
-	/* forwarding: the classic L2CAP PSM (0: none) */
-	int forward_psm;
+	/* forwarding: the classic L2CAP PSM and the RFCOMM channel (0: none) */
+	int forward_psm, forward_channel;
 };
 
 extern struct options opt;

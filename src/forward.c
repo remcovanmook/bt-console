@@ -1,21 +1,42 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
- * Port forwarding over classic L2CAP (forward.h, docs/FORWARDING.md).
+ * Port forwarding (forward.h, docs/FORWARDING.md).
  *
- * One L2CAP channel per forwarded connection, all on one PSM (forward-psm, default 0x1001). The
- * client's first line names the target, "tcp 22" or "udp 51820"; the box answers "ok", or
- * "no: why" and hangs up. Then the channel carries the bytes: TCP's as they are, UDP's datagrams
- * each behind its length (2 bytes, big endian), so that boundaries survive any transport.
+ * The client keeps a control channel to the box: classic L2CAP on forward-psm (0x1001), or RFCOMM
+ * on forward-channel (23) for clients that have only RFCOMM (Windows, macOS). Each forwarded
+ * connection runs on a data channel of its own, with the kernel's flow control, and data channels
+ * are reused, never closed while the client runs: macOS takes another channel to the device down
+ * when one closes. The control channel lasts as long as the client: when it closes, the client
+ * ends, and the box closes the client's data channels. On it, the client asks:
+ *
+ *   open ID tcp|udp PORT [CH]	a connection to PORT on the box's localhost, on a new data
+ *				channel, or on the idle one CH
+ *
+ * and the box answers "ok ID CH" (for a new channel, the PSM or RFCOMM channel it listens on for it
+ * alone) or "no ID why". Either end then says, on the control channel:
+ *
+ *   end CH BYTES		I've sent BYTES on CH in this connection, and send no more
+ *   reset CH			my side failed: stop sending (an end follows)
+ *
+ * Every PING_MS the box sends "ping" on each control channel, and the client answers "pong". A
+ * control channel that says nothing for DEAD_MS is closed, with its data channels: a client can end
+ * without its channels closing (macOS keeps them open after the process has gone).
+ *
+ * The count makes the end exact although the two channels don't keep order between them: the
+ * receiver reads up to that byte. When both ends have ended, the channel is idle. A data channel
+ * carries TCP's bytes as they are, and UDP's datagrams each behind its length (2 bytes, big
+ * endian).
  *
  * The box connects to its own localhost only (127.0.0.1, then ::1 for TCP), and only to a port the
  * device's line in the access list grants with forward= (access.c); sc and mitm on that line apply.
- * Only bonded devices get as far as the request.
+ * Only bonded devices get a control channel, and a data channel only from the device it was opened
+ * for.
  *
- * Both ends relay through queues and never block. Toward L2CAP: for TCP, a full queue stops
+ * Both ends relay through queues and never block. Toward the channel: for TCP, a full queue stops
  * reading the socket (TCP's own flow control does the rest); for UDP the oldest datagram that
- * hasn't started going out is dropped. From L2CAP: in ERTM the channel has flow control of its
- * own, so a full queue stops reading it; in basic mode (no flow control: what the kernel can't
- * hand to a reader is lost) the relay reads on, up to Q_HARD, then gives up the connection.
+ * hasn't started going out is dropped. From the channel: in ERTM, and over RFCOMM, the channel has
+ * flow control of its own, so a full queue stops reading it; in basic mode (no flow control: what
+ * the kernel can't hand to a reader is lost) the relay reads on, up to Q_HARD, then gives up.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -53,12 +74,15 @@ struct l2cap_options {
 };
 
 #define FWD_IMTU	4096		/* what we ask to receive in one SDU */
-#define FWD_MAX		128		/* forwarded connections at once, at either end */
+#define FWD_MAX		128		/* data channels at once, at either end */
+#define CTL_MAX		16		/* the box: control channels at once */
 #define Q_MAX		(256 * 1024)	/* a queue's bytes, before reading stops (or UDP drops) */
 #define Q_HARD		(4 << 20)	/* from a basic-mode channel: the most we hold */
-#define REQ_MAX		64
-#define REQ_MS		10000		/* for the request line, and for the box's answer */
-#define LINGER_MS	3000		/* at the end: for the kernel to send what we wrote */
+#define LINE_MAX	128
+#define PING_MS		15000		/* the box's "ping" on each control channel */
+#define DEAD_MS		40000		/* a control channel this long silent is gone */
+#define RC_SNDBUF	(16 * 1024)	/* an RFCOMM data channel's send buffer, on the box */
+#define REQ_MS		10000		/* for an answer, and for a new data channel to come */
 #define UDP_IDLE_MS	(5 * 60 * 1000)
 
 struct queue {
@@ -67,32 +91,54 @@ struct queue {
 	size_t head_left;	/* UDP frames: bytes left of the frame at the front, 0: one starts there */
 };
 
-enum state { S_CONNECTING, S_WAIT_OK, S_REQUEST, S_RELAY, S_LINGER };
-static const char *const state_names[] = { "connecting", "waiting", "request", "relay", "closing" };
+/*
+ * A data channel, and the connection it carries, if any. accept: the box waits for a new channel;
+ * asked: the client waits for the box's answer; connecting: the client's new channel is on its way;
+ * relay: a connection; idle: none, the channel waits for the next.
+ */
+enum state { S_ACCEPT, S_ASKED, S_CONNECTING, S_RELAY, S_IDLE };
+static const char *const state_names[] = { "accept", "asked", "connecting", "relay", "idle" };
 
 struct listener {		/* the client's, on 127.0.0.1 */
 	int fd;
 	struct forward_spec spec;
 };
 
+struct ctl {			/* a control channel */
+	int used, fd, rfcomm, counted;
+	int dead;		/* it said something that isn't ours: close it */
+	bdaddr_t la, ra;	/* the box: its adapter, the device */
+	char peer[18];
+	char line[LINE_MAX];
+	size_t linelen;
+	long started, heard;	/* heard: its last line */
+};
+
 struct fwd {
 	int used;
 	enum state st;
 	int server;		/* the box's end */
+	struct ctl *ctl;	/* the box: the control channel that last spoke of it */
+	int num;		/* the channel's PSM, or RFCOMM channel; 0 while there is none */
 	int counted;		/* the box: in the peer table */
-	int bt, net;		/* net: the TCP socket, or the box's UDP socket; -1 for the client's UDP */
-	int udp, port;		/* the target */
-	int ertm;
+	int bt, acc;		/* acc: the box's listener, held while the channel lives (its number taken) */
+	int ertm, rfcomm;
 	unsigned omtu;
 	char peer[18];		/* the box: the device; the client: the box */
+	bdaddr_t ra;		/* the box: the device */
+	long started;
+	/* the connection */
+	unsigned id;		/* the client's, for the answer */
+	int net;		/* the TCP socket, or the box's UDP socket; -1 for the client's UDP */
+	int udp, port;		/* the target */
 	struct listener *l;	/* the client's */
 	struct sockaddr_in src;	/* the client's UDP: the local program's address */
 	struct queue to_bt, to_net;
-	char line[REQ_MAX];
-	size_t linelen;
-	int bt_eof, net_eof;
+	unsigned long long sent, rcvd, peer_total;
+	int net_eof;		/* nothing more from the local side: our end is due once to_bt is out */
+	int end_sent, peer_end, shut, discard;
 	unsigned timer;
-	long started, last, linger_until;
+	long since, last;
 	unsigned long dropped;
 };
 
@@ -183,7 +229,7 @@ static void q_free(struct queue *q)
 	memset(q, 0, sizeof(*q));
 }
 
-/* ---- a connection ---- */
+/* ---- channels ---- */
 
 static struct fwd *fwd_new(void)
 {
@@ -193,19 +239,19 @@ static struct fwd *fwd_new(void)
 		if (!fw[i].used) {
 			memset(&fw[i], 0, sizeof(fw[i]));
 			fw[i].used = 1;
-			fw[i].bt = fw[i].net = -1;
-			fw[i].started = fw[i].last = now_ms();
+			fw[i].bt = fw[i].net = fw[i].acc = -1;
+			fw[i].started = fw[i].since = fw[i].last = now_ms();
 			return &fw[i];
 		}
 	return NULL;
 }
 
-static int fwd_count(void)
+static int fwd_count(enum state st)
 {
 	int i, n = 0;
 
 	for (i = 0; i < FWD_MAX; i++)
-		n += fw[i].used;
+		n += fw[i].used && (st == (enum state)-1 || fw[i].st == st);
 	return n;
 }
 
@@ -229,76 +275,60 @@ static void note(struct fwd *c, const char *fmt, ...)
 		say_client("%d/%s: %s", c->port, c->udp ? "udp" : "tcp", msg);
 }
 
-static void fwd_close(struct fwd *c)
+/* The connection is over (or never was): the channel waits for the next. */
+static void conn_clear(struct fwd *c)
 {
 	ev_cancel(c->timer);
+	c->timer = 0;
+	if (c->net >= 0) {
+		ev_del(c->net);
+		close(c->net);
+	}
+	if (c->dropped)
+		note(c, "%lu datagram%s dropped (the channel was slower than they came)", c->dropped,
+		     c->dropped == 1 ? "" : "s");
+	q_free(&c->to_bt);
+	q_free(&c->to_net);
+	c->net = -1;
+	c->l = NULL;
+	c->id = 0;
+	c->sent = c->rcvd = c->peer_total = 0;
+	c->net_eof = c->end_sent = c->peer_end = c->shut = c->discard = 0;
+	c->dropped = 0;
+	c->since = c->last = now_ms();
+}
+
+/* The channel goes, and its connection with it. */
+static void fwd_close(struct fwd *c)
+{
+	conn_clear(c);
 	if (c->bt >= 0) {
 		ev_del(c->bt);
 		close(c->bt);
 	}
-	if (c->net >= 0) {
-		ev_del(c->net);
-		close(c->net);
+	if (c->acc >= 0) {
+		ev_del(c->acc);
+		close(c->acc);
 	}
-	q_free(&c->to_bt);
-	q_free(&c->to_net);
 	if (c->counted)
 		peers_forward_closed(c->peer);
-	if (c->dropped)
-		note(c, "%lu datagram%s dropped (the channel was slower than they came)", c->dropped,
-		     c->dropped == 1 ? "" : "s");
 	c->used = 0;
 }
-
-/* What the kernel still holds of what we wrote to the channel. */
-static int bt_unsent(int fd)
-{
-	int room = 0, sndbuf = 0;
-	socklen_t len = sizeof(sndbuf);
-
-	if (ioctl(fd, TIOCOUTQ, &room) < 0 || getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, &len) < 0)
-		return 0;
-	return sndbuf - room > 0 ? sndbuf - room : 0;
-}
-
-static void linger_tick(void *ud)
-{
-	struct fwd *c = ud;
-
-	c->timer = 0;
-	if (bt_unsent(c->bt) && now_ms() < c->linger_until) {
-		c->timer = ev_after(50, linger_tick, c);
-		return;
-	}
-	fwd_close(c);
-}
-
-/* Close, once the kernel has sent what we wrote to the channel (closing drops it otherwise). */
-static void fwd_finish(struct fwd *c)
-{
-	if (c->net >= 0) {
-		ev_del(c->net);
-		close(c->net);
-		c->net = -1;
-	}
-	if (c->bt < 0) {
-		fwd_close(c);
-		return;
-	}
-	ev_cancel(c->timer);
-	c->st = S_LINGER;
-	ev_del(c->bt);		/* nothing more to read; a hangup mustn't spin the loop */
-	c->linger_until = now_ms() + LINGER_MS;
-	linger_tick(c);
-}
-
-static void update(struct fwd *c);
 
 static void get_options(struct fwd *c)
 {
 	struct l2cap_options o;
 	socklen_t len = sizeof(o);
 
+	if (c->rfcomm) {	/* a stream with flow control: write what we have, the kernel splits it */
+		int sndbuf = RC_SNDBUF;
+
+		/* the device's channels share one link: a short queue each, so one doesn't hold up the rest */
+		setsockopt(c->bt, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+		c->ertm = 1;
+		c->omtu = FWD_IMTU;
+		return;
+	}
 	memset(&o, 0, sizeof(o));
 	if (getsockopt(c->bt, SOL_L2CAP, L2CAP_OPTIONS, &o, &len) == 0) {
 		c->omtu = o.omtu;
@@ -319,6 +349,59 @@ static void ask_imtu(int fd)
 	}
 }
 
+/* ---- the control channel's lines ---- */
+
+/* Read lines from a control channel, calling fn for each. -1 when it has closed. */
+static int ctl_read(struct ctl *k, void (*fn)(struct ctl *k, const char *line))
+{
+	ssize_t n = recv(k->fd, iobuf, sizeof(iobuf), MSG_DONTWAIT);
+	ssize_t i;
+
+	if (n < 0 && (errno == EAGAIN || errno == EINTR))
+		return 0;
+	if (n <= 0)
+		return -1;
+	for (i = 0; i < n; i++) {
+		if (iobuf[i] == '\n') {
+			if (k->linelen && k->line[k->linelen - 1] == '\r')
+				k->linelen--;
+			k->line[k->linelen] = 0;
+			k->linelen = 0;
+			k->heard = now_ms();
+			fn(k, k->line);
+			if (k->dead)
+				return -1;
+		} else if (k->linelen < sizeof(k->line) - 1) {
+			k->line[k->linelen++] = iobuf[i];
+		} else {
+			return -1;	/* a line that long isn't ours */
+		}
+	}
+	return 0;
+}
+
+/* A line on a control channel; they are short, and the kernel has room for them. */
+static void ctl_send(struct ctl *k, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void ctl_send(struct ctl *k, const char *fmt, ...)
+{
+	char line[LINE_MAX + 200];
+	va_list ap;
+	int n;
+
+	if (!k || k->fd < 0)
+		return;
+	va_start(ap, fmt);
+	n = vsnprintf(line, sizeof(line) - 1, fmt, ap);
+	va_end(ap);
+	if (n > (int)sizeof(line) - 2)
+		n = sizeof(line) - 2;
+	line[n++] = '\n';
+	send(k->fd, line, n, MSG_DONTWAIT | MSG_NOSIGNAL);
+}
+
+static struct ctl *ctl_of(struct fwd *c);
+static void conn_done(struct fwd *c);
+
 /* ---- relaying ---- */
 
 /* Datagrams that arrived over the channel: on to the local program. */
@@ -338,6 +421,22 @@ static void udp_out(struct fwd *c)
 	}
 }
 
+/* The local end is gone, or failed: tell the other end to stop, and end ours. */
+static void conn_reset(struct fwd *c)
+{
+	if (c->net >= 0) {
+		ev_del(c->net);
+		close(c->net);
+		c->net = -1;
+	}
+	q_free(&c->to_net);
+	q_free(&c->to_bt);
+	if (!c->discard && c->st == S_RELAY)
+		ctl_send(ctl_of(c), "reset %d", c->num);
+	c->discard = 1;
+	c->net_eof = 1;
+}
+
 static void bt_read(struct fwd *c)
 {
 	ssize_t n = recv(c->bt, iobuf, sizeof(iobuf), MSG_DONTWAIT);
@@ -345,14 +444,27 @@ static void bt_read(struct fwd *c)
 	if (n < 0 && (errno == EAGAIN || errno == EINTR))
 		return;
 	if (n <= 0) {
-		c->bt_eof = 1;
+		if (c->st == S_RELAY)
+			note(c, "the channel closed");
+		fwd_close(c);
 		return;
 	}
+	if (c->st != S_RELAY || (c->peer_end && c->rcvd + n > c->peer_total)) {
+		/* bytes no connection is waiting for: the two ends don't agree on this channel */
+		if (is_server)
+			logmsg("%s: forward: channel %d: %zd bytes out of turn: closed", c->peer, c->num, n);
+		else
+			say_client("channel %d: %zd bytes out of turn: closed", c->num, n);
+		fwd_close(c);
+		return;
+	}
+	c->rcvd += n;
 	c->last = now_ms();
+	if (c->discard)
+		return;
 	if (q_push(&c->to_net, iobuf, n) < 0 || c->to_net.len > Q_HARD) {
-		note(c, "more came over the channel than could be passed on: closed");
-		c->bt_eof = 1;
-		q_free(&c->to_net);
+		note(c, "more came over the channel than could be passed on: given up");
+		conn_reset(c);
 		return;
 	}
 	if (c->udp)
@@ -366,10 +478,13 @@ static void bt_write(struct fwd *c)
 		ssize_t w = send(c->bt, c->to_bt.b, n, MSG_DONTWAIT | MSG_NOSIGNAL);
 
 		if (w < 0) {
-			if (errno != EAGAIN && errno != EINTR)
-				c->bt_eof = 1;
+			if (errno != EAGAIN && errno != EINTR) {
+				note(c, "the channel failed: %s", strerror(errno));
+				fwd_close(c);
+			}
 			return;
 		}
+		c->sent += w;
 		q_consume(&c->to_bt, w, c->udp);
 	}
 }
@@ -390,45 +505,72 @@ static void net_read(struct fwd *c)
 		 MSG_DONTWAIT);
 	if (n < 0 && (errno == EAGAIN || errno == EINTR))
 		return;
-	if (n <= 0) {
+	if (n < 0) {
+		conn_reset(c);
+		return;
+	}
+	if (n == 0) {
 		c->net_eof = 1;
 		return;
 	}
 	if (q_push(&c->to_bt, iobuf, n) < 0)
-		c->net_eof = 1;
+		conn_reset(c);
 }
 
 static void net_write(struct fwd *c)
 {
-	while (c->to_net.len) {
+	while (c->to_net.len && c->net >= 0) {
 		ssize_t w = send(c->net, c->to_net.b, c->to_net.len, MSG_DONTWAIT | MSG_NOSIGNAL);
 
 		if (w < 0) {
-			if (errno != EAGAIN && errno != EINTR) {
-				c->net_eof = 1;
-				q_free(&c->to_net);
-			}
+			if (errno != EAGAIN && errno != EINTR)
+				conn_reset(c);	/* the local program went: the other end stops */
 			return;
 		}
 		q_consume(&c->to_net, w, 0);
 	}
 }
 
-/* After any event: what to wait for next, or the end. */
+/*
+ * Where the connection stands, after any event: our end when the local side has finished and all
+ * of it went out; the local socket's write side shut once the other end's bytes are all through;
+ * done when both ends are.
+ */
+static void progress(struct fwd *c)
+{
+	if (c->st != S_RELAY)
+		return;
+	if (c->net_eof && !c->to_bt.len && !c->end_sent) {
+		c->end_sent = 1;
+		ctl_send(ctl_of(c), "end %d %llu", c->num, c->sent);
+	}
+	if (c->peer_end && c->rcvd == c->peer_total && !c->to_net.len) {
+		if (!c->udp && !c->shut && c->net >= 0)
+			shutdown(c->net, SHUT_WR);
+		c->shut = 1;
+		if (c->udp)
+			c->net_eof = 1;	/* UDP has no end of its own: the other end's ends it */
+		if (c->net_eof && !c->to_bt.len && !c->end_sent) {
+			c->end_sent = 1;
+			ctl_send(ctl_of(c), "end %d %llu", c->num, c->sent);
+		}
+	}
+	if (c->end_sent && c->peer_end && c->rcvd == c->peer_total && !c->to_net.len)
+		conn_done(c);
+}
+
+/* After any event: what to wait for next. */
 static void update(struct fwd *c)
 {
 	short be = 0, ne = 0;
 
+	if (!c->used)
+		return;
+	progress(c);
+	if (!c->used)
+		return;
 	if (c->st == S_RELAY) {
-		if (c->bt_eof && (c->udp || !c->to_net.len)) {
-			fwd_close(c);
-			return;
-		}
-		if (c->net_eof && !c->udp && !c->to_bt.len) {
-			fwd_finish(c);
-			return;
-		}
-		if (!c->bt_eof && (c->udp || !c->ertm || c->to_net.len < Q_MAX))
+		if (c->discard || c->udp || !c->ertm || c->to_net.len < Q_MAX)
 			be |= POLLIN;
 		if (c->to_bt.len)
 			be |= POLLOUT;
@@ -438,21 +580,26 @@ static void update(struct fwd *c)
 			ne |= POLLOUT;
 	} else if (c->st == S_CONNECTING) {
 		be = POLLOUT;
-	} else if (c->st == S_REQUEST || c->st == S_WAIT_OK) {
-		be = POLLIN;
-	}
+	} else if (c->st == S_IDLE) {
+		be = POLLIN;	/* nothing should come: a close, or an error */
+	}	/* asked, on a channel of ours: the box's first bytes may beat its "ok": they wait */
 	if (c->bt >= 0)
 		ev_set_events(c->bt, be);
 	if (c->net >= 0)
 		ev_set_events(c->net, ne);
 }
 
-static void relay_bt(struct fwd *c, short revents)
+static void on_bt(int fd, short revents, void *ud)
 {
+	struct fwd *c = ud;
+
 	if (revents & POLLOUT)
 		bt_write(c);
-	if (revents & (POLLIN | POLLHUP | POLLERR))
+	if (c->used && (revents & (POLLIN | POLLHUP | POLLERR)))
 		bt_read(c);
+	if (c->used && c->to_net.len && !c->udp)
+		net_write(c);
+	update(c);
 }
 
 static void on_net(int fd, short revents, void *ud)
@@ -460,50 +607,55 @@ static void on_net(int fd, short revents, void *ud)
 	struct fwd *c = ud;
 
 	if (c->st != S_RELAY) {		/* watched for nothing yet: only a hangup gets here */
-		fwd_close(c);
+		conn_reset(c);
+		update(c);
 		return;
 	}
 	if (revents & POLLOUT)
 		net_write(c);
-	if (revents & (POLLIN | POLLHUP | POLLERR))
+	if (c->net >= 0 && (revents & (POLLIN | POLLHUP | POLLERR)))
 		net_read(c);
 	if (c->to_bt.len)
 		bt_write(c);
 	update(c);
 }
 
-/* Read a line from the channel into c->line: 1 when it's complete (what came after it is in
- * to_net), 0 not yet, -1 on an error or a line too long. */
-static int read_line(struct fwd *c)
+/* "end CH BYTES" and "reset CH", from the other end. */
+static void peer_end(struct fwd *c, unsigned long long total)
 {
-	ssize_t n = recv(c->bt, iobuf, sizeof(iobuf), MSG_DONTWAIT);
-	uint8_t *nl;
-	size_t take;
+	if (c->st != S_RELAY || c->peer_end)
+		return;
+	if (total < c->rcvd) {
+		note(c, "the other end counts %llu bytes, %llu came: closed", total, c->rcvd);
+		fwd_close(c);
+		return;
+	}
+	c->peer_end = 1;
+	c->peer_total = total;
+	update(c);
+}
 
-	if (n < 0 && (errno == EAGAIN || errno == EINTR))
-		return 0;
-	if (n <= 0)
-		return -1;
-	nl = memchr(iobuf, '\n', n);
-	take = nl ? (size_t)(nl - iobuf) : (size_t)n;
-	if (c->linelen + take >= sizeof(c->line))
-		return -1;
-	memcpy(c->line + c->linelen, iobuf, take);
-	c->linelen += take;
-	c->line[c->linelen] = 0;
-	if (!nl)
-		return 0;
-	if (c->linelen && c->line[c->linelen - 1] == '\r')
-		c->line[--c->linelen] = 0;
-	if (nl + 1 < iobuf + n && q_push(&c->to_net, nl + 1, iobuf + n - nl - 1) < 0)
-		return -1;
-	return 1;
+static void peer_reset(struct fwd *c)
+{
+	if (c->st != S_RELAY)
+		return;
+	if (c->net >= 0) {
+		ev_del(c->net);
+		close(c->net);
+		c->net = -1;
+	}
+	q_free(&c->to_bt);	/* what hasn't gone out, needn't */
+	q_free(&c->to_net);
+	c->discard = 1;
+	c->net_eof = 1;
+	update(c);
 }
 
 /* ---- the box ---- */
 
-static int lsk = -1;
+static int lsk = -1, lsk_rc = -1, listening_channel;
 static unsigned listening_psm;
+static struct ctl ctls[CTL_MAX];
 
 /* Did a pairing leave a link key for PEER with the adapter at LOCAL? An encrypted link alone
  * doesn't say so (rfcomm.c, peer_bonded()). */
@@ -523,28 +675,6 @@ static int bonded(const bdaddr_t *local, const bdaddr_t *peer)
 		found = !strncmp(line, "[LinkKey]", 9);
 	fclose(f);
 	return found;
-}
-
-static void refuse(struct fwd *c, const char *why)
-{
-	char msg[200];
-	int n = snprintf(msg, sizeof(msg), "no: %.180s\n", why);
-
-	note(c, "refused: %s", why);
-	send(c->bt, msg, n, MSG_DONTWAIT | MSG_NOSIGNAL);
-	fwd_finish(c);
-}
-
-static void req_timeout(void *ud)
-{
-	struct fwd *c = ud;
-
-	c->timer = 0;
-	if (is_server)
-		logmsg("%s: forward: no request within %d s: closed", c->peer, REQ_MS / 1000);
-	else
-		note(c, "no answer from the box within %d s", REQ_MS / 1000);
-	fwd_close(c);
 }
 
 /* A socket to port on localhost: TCP to 127.0.0.1, else ::1; UDP to 127.0.0.1. fd, or -1 (why). */
@@ -575,114 +705,342 @@ ok:
 	return fd;
 }
 
-static void request(struct fwd *c)
+/* The adapter's and the device's address of a connected socket, L2CAP or RFCOMM. */
+static int bt_addrs(int sk, int rfcomm, bdaddr_t *local, bdaddr_t *peer)
 {
-	struct sockaddr_l2 la, ra;
-	socklen_t len = sizeof(la);
-	struct access_rule r;
-	struct link_info li = LINK_UNKNOWN;
-	char proto[8], why[320], extra;
-	int port;
+	union { struct sockaddr_l2 l2; struct sockaddr_rc rc; } l, r;
+	socklen_t ll = sizeof(l), rl = sizeof(r);
 
-	if (sscanf(c->line, "%7s %d %c", proto, &port, &extra) != 2 || port < 1 || port > 65535 ||
-	    (strcmp(proto, "tcp") && strcmp(proto, "udp"))) {
-		logmsg("%s: forward: a request that isn't one (\"%.40s\"): closed", c->peer, c->line);
-		refuse(c, "a request is \"tcp PORT\" or \"udp PORT\"");
-		return;
+	if (getsockname(sk, (struct sockaddr *)&l, &ll) < 0 || getpeername(sk, (struct sockaddr *)&r, &rl) < 0)
+		return -1;
+	*local = rfcomm ? l.rc.rc_bdaddr : l.l2.l2_bdaddr;
+	*peer = rfcomm ? r.rc.rc_bdaddr : r.l2.l2_bdaddr;
+	return 0;
+}
+
+/* Where the box's listeners bind: the adapter --adapter names by address, else every one. A data
+ * listener binds there too, so that the kernel, picking its PSM or channel, skips ours. */
+static bdaddr_t bind_addr(void)
+{
+	return opt.sel.name && opt.sel.by_addr ? opt.sel.addr : bt_addr_any;
+}
+
+/* A listener for one data channel, on the next free PSM (or RFCOMM channel), in turn: a number just
+ * given up isn't handed out again at once, while the device may still be closing its channel there
+ * (an RFCOMM channel takes one connection per device). Its fd, and the number in *num. */
+static int data_listener(int rfcomm, int *num)
+{
+	static int next_ch = 1, next_psm = DEFAULT_FORWARD_PSM + 2;
+	struct bt_security sec = { .level = BT_SECURITY_MEDIUM };
+	int tries, fd = -1;
+
+	for (tries = 0; tries < (rfcomm ? 30 : 128); tries++) {
+		union { struct sockaddr_l2 l2; struct sockaddr_rc rc; } a;
+		int n;
+
+		if (rfcomm) {
+			n = next_ch;
+			next_ch = next_ch % 30 + 1;
+			if (n == opt.channel || n == opt.forward_channel)
+				continue;
+		} else {
+			n = next_psm;
+			next_psm = next_psm >= 0x10ff ? 0x1001 : next_psm + 2;
+			if (n == opt.forward_psm)
+				continue;
+		}
+		fd = socket(AF_BLUETOOTH, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, rfcomm ? BTPROTO_RFCOMM : BTPROTO_L2CAP);
+		if (fd < 0)
+			return -1;
+		memset(&a, 0, sizeof(a));
+		if (rfcomm) {
+			a.rc.rc_family = AF_BLUETOOTH;
+			a.rc.rc_bdaddr = bind_addr();
+			a.rc.rc_channel = n;
+		} else {
+			a.l2.l2_family = AF_BLUETOOTH;
+			a.l2.l2_bdaddr = bind_addr();
+			a.l2.l2_psm = htole16(n);
+			ask_imtu(fd);
+		}
+		if (setsockopt(fd, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec)) == 0 &&
+		    bind(fd, (struct sockaddr *)&a, rfcomm ? sizeof(a.rc) : sizeof(a.l2)) == 0 && listen(fd, 1) == 0) {
+			*num = n;
+			return fd;
+		}
+		close(fd);
+		if (errno != EADDRINUSE)
+			return -1;
 	}
-	c->udp = !strcmp(proto, "udp");
-	c->port = port;
-	if (!access_forward(ACCESS_FILE, c->peer, c->udp, port, &r)) {
-		refuse(c, r.why);
-		return;
-	}
-	if (getsockname(c->bt, (struct sockaddr *)&la, &len) == 0 &&
-	    (len = sizeof(ra), getpeername(c->bt, (struct sockaddr *)&ra, &len)) == 0) {
-		li.le = 0;
-		link_kernel(-1, &la.l2_bdaddr, &ra.l2_bdaddr, &li);
-		link_socket(c->bt, &li);
-		link_keys(opt.storage, &la.l2_bdaddr, &ra.l2_bdaddr, &li);
-	}
-	if (!access_link_ok(&r, &li, why, sizeof(why)) || peers_forward_open(c->peer, why, sizeof(why)) < 0) {
-		refuse(c, why);
-		return;
-	}
-	c->counted = 1;
-	c->net = connect_local(c->udp, port, why, sizeof(why));
-	if (c->net < 0) {
-		refuse(c, why);
-		return;
-	}
-	if (send(c->bt, "ok\n", 3, MSG_DONTWAIT | MSG_NOSIGNAL) != 3) {
-		fwd_close(c);
-		return;
-	}
-	ev_cancel(c->timer);
+	errno = EADDRINUSE;
+	return -1;
+}
+
+static void accept_timeout(void *ud)
+{
+	struct fwd *c = ud;
+
 	c->timer = 0;
-	get_options(c);
+	note(c, "no data channel within %d s: closed", REQ_MS / 1000);
+	fwd_close(c);
+}
+
+/* A connection on channel c starts at the box: relay. */
+static void relay_start(struct fwd *c)
+{
 	c->st = S_RELAY;
+	c->since = c->last = now_ms();
 	ev_add(c->net, 0, on_net, c);
-	note(c, "open (%s, %u-byte packets)", c->ertm ? "ERTM" : "basic mode", c->omtu);
 	if (c->udp)
 		udp_out(c);
 	update(c);
 }
 
-static void on_bt_server(int fd, short revents, void *ud)
+/* A new data channel, from the device that asked for it. */
+static void on_data_accept(int fd, short revents, void *ud)
 {
 	struct fwd *c = ud;
-	int r;
+	bdaddr_t la, ra;
+	char who[18] = "?";
+	int sk = accept4(fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
 
-	if (c->st == S_REQUEST) {
-		r = read_line(c);
-		if (r < 0) {
-			logmsg("%s: forward: closed before its request", c->peer);
-			fwd_close(c);
-		} else if (r > 0) {
-			request(c);
-		}
+	if (sk < 0)
+		return;
+	if (c->bt >= 0) {	/* it has its channel: the listener only keeps the number taken */
+		close(sk);
 		return;
 	}
-	if (c->st == S_LINGER)
+	if (bt_addrs(sk, c->rfcomm, &la, &ra) < 0 || bacmp(&ra, &c->ra)) {
+		ba2str(&ra, who);
+		note(c, "a data channel from %s, not from the device that asked: refused", who);
+		close(sk);
 		return;
-	relay_bt(c, revents);
-	if (c->to_net.len && !c->udp)
-		net_write(c);
+	}
+	ev_cancel(c->timer);
+	c->timer = 0;
+	c->bt = sk;
+	get_options(c);
+	ev_add(sk, 0, on_bt, c);
+	if (c->rfcomm)
+		note(c, "open on RFCOMM channel %d", c->num);
+	else
+		note(c, "open on PSM 0x%04x (%s, %u-byte packets)", c->num, c->ertm ? "ERTM" : "basic mode", c->omtu);
+	relay_start(c);
+}
+
+/* What the access list and the link allow for a connection to port, and the local socket: 0, or -1
+ * (why). */
+static int conn_open(struct fwd *c, struct ctl *k, int udp, int port, char *why, size_t len)
+{
+	struct access_rule r;
+	struct link_info li = LINK_UNKNOWN;
+
+	c->udp = udp;
+	c->port = port;
+	if (!access_forward(ACCESS_FILE, k->peer, udp, port, &r)) {
+		snprintf(why, len, "%s", r.why);
+		return -1;
+	}
+	li.le = 0;
+	link_kernel(-1, &k->la, &k->ra, &li);
+	link_socket(k->fd, &li);
+	link_keys(opt.storage, &k->la, &k->ra, &li);
+	if (!access_link_ok(&r, &li, why, len))
+		return -1;
+	c->net = connect_local(udp, port, why, len);
+	return c->net < 0 ? -1 : 0;
+}
+
+/* Control channel k's data channel num. */
+static struct fwd *find_chan(struct ctl *k, int num)
+{
+	int i;
+
+	for (i = 0; i < FWD_MAX; i++)
+		if (fw[i].used && fw[i].ctl == k && fw[i].num == num && fw[i].st != S_ACCEPT)
+			return &fw[i];
+	return NULL;
+}
+
+static struct ctl cc;		/* the client's control channel */
+
+/* Where c's messages go: its control channel. */
+static struct ctl *ctl_of(struct fwd *c)
+{
+	return c->server ? c->ctl : &cc;
+}
+
+/* "open ID tcp|udp PORT [CH]": a connection, on a new channel or the idle channel CH. */
+static void open_request(struct ctl *k, unsigned id, int udp, int port, int num)
+{
+	char why[320];
+	struct fwd *c;
+
+	if (num) {
+		c = find_chan(k, num);
+		if (!c || c->st != S_IDLE) {
+			ctl_send(k, "no %u channel %d %s", id, num, c ? "is busy" : "isn't there");
+			return;
+		}
+		c->id = id;
+		if (conn_open(c, k, udp, port, why, sizeof(why)) < 0) {
+			note(c, "refused: %s", why);
+			ctl_send(k, "no %u %.180s", id, why);
+			conn_clear(c);
+			return;
+		}
+		ctl_send(k, "ok %u %d", id, num);
+		if (c->rfcomm)
+			note(c, "open on RFCOMM channel %d again", c->num);
+		else
+			note(c, "open on PSM 0x%04x again", c->num);
+		relay_start(c);
+		return;
+	}
+	c = fwd_new();
+	if (!c) {
+		logmsg("%s: forward: refused: %d channels open", k->peer, FWD_MAX);
+		ctl_send(k, "no %u %d channels open on the box", id, FWD_MAX);
+		return;
+	}
+	c->server = 1;
+	c->ctl = k;
+	c->id = id;
+	c->rfcomm = k->rfcomm;
+	c->ra = k->ra;
+	c->st = S_ACCEPT;
+	snprintf(c->peer, sizeof(c->peer), "%s", k->peer);
+	if (conn_open(c, k, udp, port, why, sizeof(why)) < 0 ||
+	    peers_forward_open(c->peer, why, sizeof(why)) < 0)
+		goto refuse;
+	c->counted = 1;
+	c->acc = data_listener(c->rfcomm, &c->num);
+	if (c->acc < 0) {
+		snprintf(why, sizeof(why), "no %s free on the box (%s)", c->rfcomm ? "RFCOMM channel" : "PSM",
+			 strerror(errno));
+		goto refuse;
+	}
+	ev_add(c->acc, POLLIN, on_data_accept, c);
+	ev_add(c->net, 0, on_net, c);
+	c->timer = ev_after(REQ_MS, accept_timeout, c);
+	if (c->rfcomm)
+		ctl_send(k, "ok %u %d", id, c->num);
+	else
+		ctl_send(k, "ok %u 0x%04x", id, c->num);
+	return;
+refuse:
+	note(c, "refused: %s", why);
+	ctl_send(k, "no %u %.180s", id, why);
+	fwd_close(c);
+}
+
+/* A line from a client. */
+static void ctl_request(struct ctl *k, const char *line)
+{
+	char proto[8], extra;
+	unsigned id;
+	unsigned long long n;
+	int port, num = 0, args;
+	struct fwd *c;
+
+	if (!strncmp(line, "open ", 5)) {
+		args = sscanf(line, "open %u %7s %d %i %c", &id, proto, &port, &num, &extra);
+		if ((args == 3 || args == 4) && port >= 1 && port <= 65535 && num >= 0 &&
+		    (!strcmp(proto, "tcp") || !strcmp(proto, "udp"))) {
+			open_request(k, id, !strcmp(proto, "udp"), port, args == 4 ? num : 0);
+			return;
+		}
+	} else if (sscanf(line, "end %i %llu %c", &num, &n, &extra) == 2) {
+		if ((c = find_chan(k, num)))
+			peer_end(c, n);
+		return;
+	} else if (!strcmp(line, "pong")) {	/* the answer to our "ping": heard is all it's for */
+		return;
+	} else if (sscanf(line, "reset %i %c", &num, &extra) == 1) {
+		if ((c = find_chan(k, num)))
+			peer_reset(c);
+		return;
+	}
+	logmsg("%s: forward: a line that isn't ours (\"%.40s\"): closed", k->peer, line);
+	k->dead = 1;
+}
+
+static void conn_done(struct fwd *c)
+{
+	if (c->server)
+		note(c, "done after %ld s: %llu bytes in, %llu out", (now_ms() - c->since) / 1000, c->rcvd, c->sent);
+	conn_clear(c);
+	c->st = S_IDLE;
 	update(c);
+}
+
+static void ctl_close(struct ctl *k)
+{
+	int i;
+
+	for (i = 0; i < FWD_MAX; i++)
+		if (fw[i].used && fw[i].ctl == k)
+			fwd_close(&fw[i]);	/* the client has ended: its data channels go with it */
+	if (k->fd >= 0) {
+		ev_del(k->fd);
+		close(k->fd);
+	}
+	if (k->counted)
+		peers_forward_closed(k->peer);
+	k->used = 0;
+}
+
+static void on_ctl_server(int fd, short revents, void *ud)
+{
+	struct ctl *k = ud;
+
+	if (ctl_read(k, ctl_request) < 0) {
+		logmsg("%s: forward: control channel closed", k->peer);
+		ctl_close(k);
+	}
 }
 
 static void on_accept(int fd, short revents, void *ud)
 {
-	struct sockaddr_l2 ra, la;
-	socklen_t alen = sizeof(ra), llen = sizeof(la);
-	struct fwd *c;
-	char peer[18];
+	int rfcomm = fd == lsk_rc, i;
+	char why[200];
+	bdaddr_t la, ra;
+	struct ctl *k = NULL;
+	char peer[18] = "?";
 	int sk;
 
-	sk = accept4(fd, (struct sockaddr *)&ra, &alen, SOCK_CLOEXEC | SOCK_NONBLOCK);
+	sk = accept4(fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
 	if (sk < 0) {
 		if (errno != EAGAIN && errno != EINTR && errno != ECONNABORTED)
 			logmsg("forward: accept: %s", strerror(errno));
 		return;
 	}
-	ba2str(&ra.l2_bdaddr, peer);
-	if (getsockname(sk, (struct sockaddr *)&la, &llen) < 0 || !bonded(&la.l2_bdaddr, &ra.l2_bdaddr)) {
+	if (bt_addrs(sk, rfcomm, &la, &ra) == 0)
+		ba2str(&ra, peer);
+	if (!strcmp(peer, "?") || !bonded(&la, &ra)) {
 		logmsg("%s: forward: refused: not paired with this adapter (no stored link key)", peer);
 		close(sk);
 		return;
 	}
-	c = fwd_new();
-	if (!c) {
-		logmsg("%s: forward: refused: %d forwards open", peer, FWD_MAX);
+	for (i = 0; i < CTL_MAX && !k; i++)
+		if (!ctls[i].used)
+			k = &ctls[i];
+	if (!k || peers_forward_open(peer, why, sizeof(why)) < 0) {
+		logmsg("%s: forward: refused: %s", peer, k ? why : "too many control channels");
 		close(sk);
 		return;
 	}
-	c->server = 1;
-	c->bt = sk;
-	c->st = S_REQUEST;
-	snprintf(c->peer, sizeof(c->peer), "%s", peer);
-	ev_add(sk, POLLIN, on_bt_server, c);
-	c->timer = ev_after(REQ_MS, req_timeout, c);
+	memset(k, 0, sizeof(*k));
+	k->used = 1;
+	k->counted = 1;
+	k->fd = sk;
+	k->rfcomm = rfcomm;
+	k->la = la;
+	k->ra = ra;
+	k->started = k->heard = now_ms();
+	snprintf(k->peer, sizeof(k->peer), "%s", peer);
+	ev_add(sk, POLLIN, on_ctl_server, k);
+	logmsg("%s: forward: control channel open (%s)", peer, rfcomm ? "RFCOMM" : "L2CAP");
 }
 
 static int listener_open(void)
@@ -691,11 +1049,10 @@ static int listener_open(void)
 	struct bt_security sec = { .level = BT_SECURITY_MEDIUM };
 	int fd = socket(AF_BLUETOOTH, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, BTPROTO_L2CAP);
 
-	/* as RFCOMM: the adapter --adapter names by address, else every one */
-	a.l2_bdaddr = opt.sel.name && opt.sel.by_addr ? opt.sel.addr : bt_addr_any;
+	a.l2_bdaddr = bind_addr();
 	if (fd < 0 || setsockopt(fd, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec)) < 0 ||
-	    (ask_imtu(fd), bind(fd, (struct sockaddr *)&a, sizeof(a))) < 0 || listen(fd, 8) < 0) {
-		logmsg("forward: L2CAP PSM 0x%04x: %s: no forwarding", opt.forward_psm, strerror(errno));
+	    bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0 || listen(fd, 8) < 0) {
+		logmsg("forward: L2CAP PSM 0x%04x: %s: no forwarding over L2CAP", opt.forward_psm, strerror(errno));
 		if (fd >= 0)
 			close(fd);
 		return -1;
@@ -707,21 +1064,8 @@ static int listener_open(void)
 	return 0;
 }
 
-int forward_start(void)
+static void listener_close(void)
 {
-	is_server = 1;
-	if (!opt.forward_psm)
-		return 0;
-	return listener_open();
-}
-
-void forward_stop(void)
-{
-	int i;
-
-	for (i = 0; i < FWD_MAX; i++)
-		if (fw[i].used)
-			fwd_close(&fw[i]);
 	if (lsk >= 0) {
 		ev_del(lsk);
 		close(lsk);
@@ -730,22 +1074,107 @@ void forward_stop(void)
 	listening_psm = 0;
 }
 
+static int listener_rc_open(void)
+{
+	struct sockaddr_rc a = { .rc_family = AF_BLUETOOTH, .rc_channel = opt.forward_channel };
+	struct bt_security sec = { .level = BT_SECURITY_MEDIUM };
+	int fd = socket(AF_BLUETOOTH, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, BTPROTO_RFCOMM);
+
+	a.rc_bdaddr = bind_addr();
+	if (fd < 0 || setsockopt(fd, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec)) < 0 ||
+	    bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0 || listen(fd, 8) < 0) {
+		logmsg("forward: RFCOMM channel %d: %s: no forwarding over RFCOMM", opt.forward_channel, strerror(errno));
+		if (fd >= 0)
+			close(fd);
+		return -1;
+	}
+	lsk_rc = fd;
+	listening_channel = opt.forward_channel;
+	ev_add(lsk_rc, POLLIN, on_accept, NULL);
+	logmsg("forward: listening on RFCOMM channel %d, for the macOS and Windows clients", opt.forward_channel);
+	return 0;
+}
+
+static void listener_rc_close(void)
+{
+	if (lsk_rc >= 0) {
+		ev_del(lsk_rc);
+		close(lsk_rc);
+		lsk_rc = -1;
+	}
+	listening_channel = 0;
+}
+
+/* "ping" on each control channel; one silent too long is gone. */
+static unsigned ping_timer;
+
+static void ping_tick(void *ud)
+{
+	long now = now_ms();
+	int i;
+
+	for (i = 0; i < CTL_MAX; i++) {
+		struct ctl *k = &ctls[i];
+
+		if (!k->used)
+			continue;
+		if (now - k->heard >= DEAD_MS) {
+			logmsg("%s: forward: control channel silent for %ld s: closed", k->peer, (now - k->heard) / 1000);
+			ctl_close(k);
+		} else {
+			ctl_send(k, "ping");
+		}
+	}
+	ping_timer = ev_after(PING_MS, ping_tick, NULL);
+}
+
+int forward_start(void)
+{
+	is_server = 1;
+	ping_timer = ev_after(PING_MS, ping_tick, NULL);
+	if (opt.forward_channel)
+		listener_rc_open();
+	if (opt.forward_psm)
+		listener_open();
+	return 0;
+}
+
+void forward_stop(void)
+{
+	int i;
+
+	ev_cancel(ping_timer);
+	ping_timer = 0;
+	for (i = 0; i < CTL_MAX; i++)
+		if (ctls[i].used)
+			ctl_close(&ctls[i]);
+	for (i = 0; i < FWD_MAX; i++)
+		if (fw[i].used)
+			fwd_close(&fw[i]);
+	listener_close();
+	listener_rc_close();
+}
+
 void forward_reload(const struct options *old, say_fn say, void *ud)
 {
-	if (opt.forward_psm == old->forward_psm)
-		return;
-	if (lsk >= 0) {
-		ev_del(lsk);
-		close(lsk);
-		lsk = -1;
-		listening_psm = 0;
+	if (opt.forward_channel != old->forward_channel) {
+		listener_rc_close();
+		if (!opt.forward_channel)
+			say(ud, "forward: RFCOMM off (open forwards go on)");
+		else if (listener_rc_open() < 0)
+			say(ud, "forward: RFCOMM channel %d: failed, not listening", opt.forward_channel);
+		else
+			say(ud, "forward: listening on RFCOMM channel %d (open forwards go on)", opt.forward_channel);
 	}
-	if (!opt.forward_psm)
-		say(ud, "forward: off (open forwards go on)");
-	else if (listener_open() < 0)
-		say(ud, "forward: PSM 0x%04x: failed, not listening", opt.forward_psm);
-	else
-		say(ud, "forward: listening on PSM 0x%04x (open forwards go on)", opt.forward_psm);
+	if (opt.forward_psm != old->forward_psm) {
+		listener_close();
+		if (!opt.forward_psm)
+			say(ud, "forward: L2CAP off (open forwards go on)");
+		else if (listener_open() < 0)
+			say(ud, "forward: PSM 0x%04x: failed, not listening", opt.forward_psm);
+		else
+			say(ud, "forward: listening on PSM 0x%04x (open forwards go on)", opt.forward_psm);
+	}
 }
 
 void forward_status(say_fn say, void *ud)
@@ -753,33 +1182,41 @@ void forward_status(say_fn say, void *ud)
 	long now = now_ms();
 	int i;
 
-	if (lsk < 0 && !fwd_count()) {
+	if (lsk < 0 && lsk_rc < 0 && !fwd_count(-1)) {
 		say(ud, "forward off");
 		return;
 	}
-	if (lsk >= 0)
-		say(ud, "forward psm=0x%04x listening=yes open=%d", listening_psm, fwd_count());
-	else
-		say(ud, "forward listening=no open=%d", fwd_count());
+	say(ud, "forward psm=0x%04x channel=%d channels=%d open=%d", listening_psm, listening_channel,
+	    fwd_count(-1), fwd_count(S_RELAY));
+	for (i = 0; i < CTL_MAX; i++)
+		if (ctls[i].used)
+			say(ud, "forward control peer=%s via=%s age=%lds", ctls[i].peer, ctls[i].rfcomm ? "rfcomm" : "l2cap",
+			    (now - ctls[i].started) / 1000);
 	for (i = 0; i < FWD_MAX; i++) {
 		const struct fwd *c = &fw[i];
 
-		if (c->used)
-			say(ud, "forward peer=%s port=%d/%s state=%s mode=%s queued=%zu/%zu age=%lds dropped=%lu",
-			    c->peer, c->port, c->udp ? "udp" : "tcp", state_names[c->st], c->ertm ? "ertm" : "basic",
-			    c->to_bt.len, c->to_net.len, (now - c->started) / 1000, c->dropped);
+		if (!c->used)
+			continue;
+		if (c->st != S_RELAY)
+			say(ud, "forward peer=%s %s=%d state=%s age=%lds", c->peer, c->rfcomm ? "channel" : "psm", c->num,
+			    state_names[c->st], (now - c->started) / 1000);
+		else
+			say(ud, "forward peer=%s %s=%d state=relay port=%d/%s mode=%s in=%llu out=%llu queued=%zu/%zu "
+			    "for=%lds dropped=%lu", c->peer, c->rfcomm ? "channel" : "psm", c->num, c->port,
+			    c->udp ? "udp" : "tcp", c->rfcomm ? "rfcomm" : c->ertm ? "ertm" : "basic", c->rcvd, c->sent,
+			    c->to_bt.len, c->to_net.len, (now - c->since) / 1000, c->dropped);
 	}
 }
 
 /* ---- the client ---- */
 
-static void udp_idle(void *ud);
-
 static struct listener ls[16];
 static int nls;
-static struct sockaddr_l2 box;
+static struct sockaddr_l2 box;	/* its address; the PSM is the control channel's */
 static bdaddr_t client_src;
 static const char *box_name;
+static int cc_up;
+static unsigned next_id;
 
 static void say_client(const char *fmt, ...)
 {
@@ -813,112 +1250,36 @@ int forward_parse(const char *s, struct forward_spec *f)
 	return 0;
 }
 
-static void on_bt_client(int fd, short revents, void *ud)
-{
-	struct fwd *c = ud;
-	char req[32];
-	int err = 0, r, n;
-	socklen_t len = sizeof(err);
-
-	if (c->st == S_CONNECTING) {
-		getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len);
-		if (err) {
-			note(c, "can't reach %s: %s%s", box_name, strerror(err),
-			     err == EHOSTDOWN || err == ETIMEDOUT ? " (out of range, or it isn't connectable)" :
-			     err == ECONNREFUSED ? " (it doesn't forward: btconsole serve too old, or forward-psm 0)" :
-			     err == EACCES || err == ECONNRESET ? " (pair the devices first)" : "");
-			fwd_close(c);
-			return;
-		}
-		n = snprintf(req, sizeof(req), "%s %d\n", c->udp ? "udp" : "tcp", c->port);
-		if (send(fd, req, n, MSG_DONTWAIT | MSG_NOSIGNAL) != n) {
-			note(c, "the channel closed at once");
-			fwd_close(c);
-			return;
-		}
-		c->st = S_WAIT_OK;
-		c->timer = ev_after(REQ_MS, req_timeout, c);
-		update(c);
-		return;
-	}
-	if (c->st == S_WAIT_OK) {
-		r = read_line(c);
-		if (r == 0)
-			return;
-		if (r < 0 || strcmp(c->line, "ok")) {
-			note(c, "%s refused it: %s", box_name,
-			     r < 0 ? "it hung up (look at its log)" :
-			     !strncmp(c->line, "no: ", 4) ? c->line + 4 : c->line);
-			fwd_close(c);
-			return;
-		}
-		ev_cancel(c->timer);
-		c->timer = 0;
-		get_options(c);
-		c->st = S_RELAY;
-		if (c->udp) {
-			udp_out(c);
-			c->timer = ev_after(60000, udp_idle, c);
-		}
-		if (c->to_bt.len)
-			bt_write(c);
-		update(c);
-		return;
-	}
-	if (c->st == S_LINGER)
-		return;
-	relay_bt(c, revents);
-	if (c->to_net.len && !c->udp)
-		net_write(c);
-	update(c);
-}
-
-/* A channel to the box for c, connecting. 0, or -1. */
-static int bt_open(struct fwd *c)
+/* An L2CAP socket to the box on psm, connecting. fd, or -1. */
+static int bt_connect(unsigned psm, int imtu)
 {
 	struct sockaddr_l2 local = { .l2_family = AF_BLUETOOTH, .l2_bdaddr = client_src };
+	struct sockaddr_l2 to = box;
 	struct bt_security sec = { .level = BT_SECURITY_MEDIUM };
 	int fd = socket(AF_BLUETOOTH, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, BTPROTO_L2CAP);
 
 	if (fd < 0)
 		return -1;
 	setsockopt(fd, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec));
-	ask_imtu(fd);
+	if (imtu)
+		ask_imtu(fd);
+	to.l2_psm = htole16(psm);
 	if ((bacmp(&client_src, &bt_addr_any) && bind(fd, (struct sockaddr *)&local, sizeof(local)) < 0) ||
-	    (connect(fd, (struct sockaddr *)&box, sizeof(box)) < 0 && errno != EINPROGRESS)) {
-		note(c, "can't reach %s: %s", box_name, strerror(errno));
+	    (connect(fd, (struct sockaddr *)&to, sizeof(to)) < 0 && errno != EINPROGRESS)) {
+		int e = errno;
+
 		close(fd);
+		errno = e;
 		return -1;
 	}
-	c->bt = fd;
-	c->st = S_CONNECTING;
-	ev_add(fd, POLLOUT, on_bt_client, c);
-	return 0;
+	return fd;
 }
 
-static void on_tcp_accept(int fd, short revents, void *ud)
+static const char *why_unreachable(int err)
 {
-	struct listener *l = ud;
-	struct fwd *c;
-	int sk = accept4(fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
-
-	if (sk < 0)
-		return;
-	c = fwd_new();
-	if (!c) {
-		say_client("%d/tcp: %d forwards open already: refused", l->spec.remote, FWD_MAX);
-		close(sk);
-		return;
-	}
-	c->l = l;
-	c->port = l->spec.remote;
-	c->net = sk;
-	snprintf(c->peer, sizeof(c->peer), "%s", box_name);
-	if (bt_open(c) < 0) {
-		fwd_close(c);
-		return;
-	}
-	ev_add(sk, 0, on_net, c);
+	return err == EHOSTDOWN || err == ETIMEDOUT ? " (out of range, or it isn't connectable)" :
+	       err == ECONNREFUSED ? " (it doesn't forward: btconsole serve too old, or forward-psm 0)" :
+	       err == EACCES || err == ECONNRESET ? " (pair the devices first)" : "";
 }
 
 static void udp_idle(void *ud)
@@ -927,10 +1288,215 @@ static void udp_idle(void *ud)
 
 	c->timer = 0;
 	if (c->st == S_RELAY && now_ms() - c->last >= UDP_IDLE_MS) {
-		fwd_finish(c);
+		c->net_eof = 1;		/* our end; the box answers with its own */
+		update(c);
 		return;
 	}
 	c->timer = ev_after(60000, udp_idle, c);
+}
+
+/* The client's connection on c starts: the channel is there and the box said ok. */
+static void client_relay(struct fwd *c)
+{
+	ev_cancel(c->timer);
+	c->timer = 0;
+	c->st = S_RELAY;
+	c->since = c->last = now_ms();
+	if (c->discard)		/* the local side went while we waited */
+		ctl_send(&cc, "reset %d", c->num);
+	if (c->udp)
+		c->timer = ev_after(60000, udp_idle, c);
+	if (c->to_bt.len)
+		bt_write(c);
+	update(c);
+}
+
+/* A new data channel: connected, or not. */
+static void on_data_connect(int fd, short revents, void *ud)
+{
+	struct fwd *c = ud;
+	int err = 0;
+	socklen_t len = sizeof(err);
+
+	if (c->st != S_CONNECTING) {
+		on_bt(fd, revents, ud);
+		return;
+	}
+	getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len);
+	if (err) {
+		note(c, "the data channel didn't open: %s", strerror(err));
+		fwd_close(c);
+		return;
+	}
+	get_options(c);
+	client_relay(c);
+}
+
+static void answer_timeout(void *ud)
+{
+	struct fwd *c = ud;
+
+	c->timer = 0;
+	note(c, "no answer from %s within %d s", box_name, REQ_MS / 1000);
+	fwd_close(c);
+}
+
+static void ask(struct fwd *c)
+{
+	if (c->num)
+		ctl_send(&cc, "open %u %s %d 0x%04x", c->id, c->udp ? "udp" : "tcp", c->port, c->num);
+	else
+		ctl_send(&cc, "open %u %s %d", c->id, c->udp ? "udp" : "tcp", c->port);
+	ev_cancel(c->timer);
+	c->timer = ev_after(REQ_MS, answer_timeout, c);
+}
+
+static struct fwd *chan_by_num(int num)
+{
+	int i;
+
+	for (i = 0; i < FWD_MAX; i++)
+		if (fw[i].used && fw[i].num == num && fw[i].bt >= 0)
+			return &fw[i];
+	return NULL;
+}
+
+/* A line from the box. */
+static void ctl_answer(struct ctl *k, const char *line)
+{
+	unsigned id;
+	unsigned long long n;
+	int i, num = 0, off = 0;
+	struct fwd *c = NULL;
+
+	if (!strcmp(line, "ping")) {
+		ctl_send(&cc, "pong");
+		return;
+	}
+	if (sscanf(line, "end %i %llu", &num, &n) == 2) {
+		if ((c = chan_by_num(num)))
+			peer_end(c, n);
+		return;
+	}
+	if (sscanf(line, "reset %i", &num) == 1) {
+		if ((c = chan_by_num(num)))
+			peer_reset(c);
+		return;
+	}
+	if (sscanf(line, "ok %u %i", &id, &num) != 2 && sscanf(line, "no %u %n", &id, &off) != 1)
+		return;
+	for (i = 0; i < FWD_MAX; i++)
+		if (fw[i].used && fw[i].st == S_ASKED && fw[i].id == id)
+			c = &fw[i];
+	if (!c)
+		return;
+	if (line[0] == 'n') {
+		note(c, "%s refused it: %s", box_name, line + off);
+		if (c->bt >= 0) {		/* a channel we had: it waits for the next */
+			conn_clear(c);
+			c->st = S_IDLE;
+			update(c);
+		} else {
+			fwd_close(c);
+		}
+		return;
+	}
+	if (c->bt >= 0) {
+		client_relay(c);
+		return;
+	}
+	c->num = num;
+	c->bt = bt_connect(num, 1);
+	if (c->bt < 0) {
+		note(c, "the data channel didn't open: %s", strerror(errno));
+		fwd_close(c);
+		return;
+	}
+	c->st = S_CONNECTING;
+	ev_cancel(c->timer);
+	c->timer = ev_after(REQ_MS, answer_timeout, c);
+	ev_add(c->bt, POLLOUT, on_data_connect, c);
+}
+
+/* The control channel went, or never came: the client ends (the box closes our data channels). */
+static void cc_down(const char *why)
+{
+	say_client("control channel to %s: %s", box_name, why);
+	exit(1);
+}
+
+static void on_cc(int fd, short revents, void *ud)
+{
+	int err = 0, i;
+	socklen_t len = sizeof(err);
+	char why[160];
+
+	if (!cc_up) {
+		getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len);
+		if (err) {
+			snprintf(why, sizeof(why), "%s%s", strerror(err), why_unreachable(err));
+			cc_down(why);
+		}
+		cc_up = 1;
+		ev_set_events(fd, POLLIN);
+		say_client("connected to %s", box_name);
+		for (i = 0; i < FWD_MAX; i++)	/* what came meanwhile */
+			if (fw[i].used && fw[i].st == S_ASKED)
+				ask(&fw[i]);
+		return;
+	}
+	if (ctl_read(&cc, ctl_answer) < 0)
+		cc_down("closed");
+}
+
+static void cc_open(void)
+{
+	cc.used = 1;
+	cc.fd = bt_connect(le16toh(box.l2_psm), 0);
+	if (cc.fd < 0)
+		cc_down(strerror(errno));
+	ev_add(cc.fd, POLLOUT, on_cc, NULL);
+}
+
+/* A new forwarded connection: on an idle channel if there is one, else on a new one. */
+static struct fwd *start(struct listener *l)
+{
+	struct fwd *c = NULL;
+	int i;
+
+	for (i = 0; i < FWD_MAX && !c; i++)
+		if (fw[i].used && fw[i].st == S_IDLE)
+			c = &fw[i];
+	if (!c && !(c = fwd_new())) {
+		say_client("%d/%s: %d channels open already: refused", l->spec.remote, l->spec.udp ? "udp" : "tcp",
+			   FWD_MAX);
+		return NULL;
+	}
+	c->l = l;
+	c->udp = l->spec.udp;
+	c->port = l->spec.remote;
+	c->id = ++next_id;
+	c->st = S_ASKED;
+	snprintf(c->peer, sizeof(c->peer), "%s", box_name);
+	if (cc_up)
+		ask(c);
+	return c->used && c->st == S_ASKED ? c : NULL;
+}
+
+static void on_tcp_accept(int fd, short revents, void *ud)
+{
+	struct fwd *c;
+	int sk = accept4(fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+
+	if (sk < 0)
+		return;
+	c = start(ud);
+	if (!c) {
+		close(sk);
+		return;
+	}
+	c->net = sk;
+	ev_add(sk, 0, on_net, c);
 }
 
 static void on_udp(int fd, short revents, void *ud)
@@ -946,24 +1512,23 @@ static void on_udp(int fd, short revents, void *ud)
 	if (n < 0)
 		return;
 	for (i = 0; i < FWD_MAX; i++)
-		if (fw[i].used && fw[i].l == l && fw[i].st != S_LINGER && fw[i].src.sin_port == src.sin_port &&
+		if (fw[i].used && fw[i].l == l && !fw[i].net_eof && fw[i].src.sin_port == src.sin_port &&
 		    fw[i].src.sin_addr.s_addr == src.sin_addr.s_addr) {
 			c = &fw[i];
 			break;
 		}
 	if (!c) {
-		c = fwd_new();
+		uint8_t first[2048];
+		size_t keep = n < (ssize_t)sizeof(first) ? (size_t)n : 0;
+
+		memcpy(first, iobuf, keep);	/* start() may read: iobuf isn't ours meanwhile */
+		c = start(l);
 		if (!c)
 			return;
-		c->l = l;
-		c->udp = 1;
-		c->port = l->spec.remote;
 		c->src = src;
-		snprintf(c->peer, sizeof(c->peer), "%s", box_name);
-		if (bt_open(c) < 0) {
-			fwd_close(c);
-			return;
-		}
+		if (keep)
+			q_push_frame(c, &c->to_bt, first, keep);
+		return;
 	}
 	c->last = now_ms();
 	q_push_frame(c, &c->to_bt, iobuf, n);
@@ -988,6 +1553,7 @@ int forward_client(const char *address, const char *name, const char *src, unsig
 	client_src = bt_addr_any;
 	if (src && str2ba(src, &client_src) < 0)
 		return 2;
+	cc.fd = -1;
 	signal(SIGPIPE, SIG_IGN);
 	for (i = 0; i < n && i < (int)(sizeof(ls) / sizeof(ls[0])); i++) {
 		struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(f[i].local),
@@ -1007,5 +1573,6 @@ int forward_client(const char *address, const char *name, const char *src, unsig
 		say_client("127.0.0.1:%d -> %s port %d/%s", f[i].local, name, f[i].remote, f[i].udp ? "udp" : "tcp");
 	}
 	say_client("forwarding until interrupted (^C); the box's access list says which ports it allows");
+	cc_open();
 	return ev_run() < 0 ? 1 : 0;
 }

@@ -62,6 +62,7 @@ static const struct option long_opts[] = {
 	{ "led", required_argument, NULL, 'l' },
 	{ "pairing-window", required_argument, NULL, 'w' },
 	{ "forward-psm", required_argument, NULL, 'L' },
+	{ "forward-channel", required_argument, NULL, 'J' },
 	{ "help", no_argument, NULL, 'h' },
 	{ NULL, 0, NULL, 0 }
 };
@@ -128,7 +129,10 @@ static void serve_usage(FILE *f)
 		"\n"
 		"Forwarding (btconsole -L; the access list's forward= says which device may reach\n"
 		"which port on localhost; none without it):\n"
-		"      --forward-psm PSM the classic L2CAP PSM (default 0x%04x); 0: no forwarding\n"
+		"      --forward-psm PSM the classic L2CAP PSM (default 0x%04x); 0: none\n"
+		"      --forward-channel N\n"
+		"                        the RFCOMM channel, for clients that have only RFCOMM\n"
+		"                        (Windows; default %d); 0: none\n"
 		"\n"
 		"The daemon:\n"
 		"      --config FILE     the configuration file (default %s)\n"
@@ -141,7 +145,7 @@ static void serve_usage(FILE *f)
 		"                        (default: agetty --noissue {pty} 115200 xterm-256color;\n"
 		"                        without agetty: /usr/libexec/login.sh (OpenWrt), busybox\n"
 		"                        getty, or /bin/login)\n",
-		DEFAULT_CONFIG, DEFAULT_MAX_SESSIONS, DEFAULT_CHANNEL, DEFAULT_PSM, DEFAULT_FORWARD_PSM, DEFAULT_CONFIG);
+		DEFAULT_CONFIG, DEFAULT_MAX_SESSIONS, DEFAULT_CHANNEL, DEFAULT_PSM, DEFAULT_FORWARD_PSM, DEFAULT_FORWARD_CHANNEL, DEFAULT_CONFIG);
 }
 
 /* The command line serve was started with, for each reload. */
@@ -180,6 +184,7 @@ static void defaults(struct options *o)
 	o->hold_ms = 3000;
 	o->pairing_window = 120;
 	o->forward_psm = DEFAULT_FORWARD_PSM;
+	o->forward_channel = DEFAULT_FORWARD_CHANNEL;
 }
 
 /* A line's words, as an argv (for "command" in the file). */
@@ -329,6 +334,11 @@ static int parse_options(struct options *o, char *err, size_t errlen, int *help)
 			if (o->forward_psm && !forward_psm_valid(o->forward_psm))
 				return snprintf(err, errlen, "--forward-psm %s: odd, its upper byte even, 0x1001 or above "
 						"(0x1001, 0x1003, ...), or 0 for none", a), -1;
+			break;
+		case 'J':
+			o->forward_channel = strtol(a, NULL, 10);
+			if (o->forward_channel < 0 || o->forward_channel > 30)
+				return snprintf(err, errlen, "--forward-channel %s: 1 to 30, or 0 for none", a), -1;
 			break;
 		case 'N':
 			if (!*a || strlen(a) > 248)
@@ -525,7 +535,7 @@ int daemon_reload(say_fn say, void *ud)
 		ble_reload(&old, say, ud);
 		changes++;
 	}
-	if (opt.forward_psm != old.forward_psm) {
+	if (opt.forward_psm != old.forward_psm || opt.forward_channel != old.forward_channel) {
 		forward_reload(&old, say, ud);
 		changes++;
 	}
