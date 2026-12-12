@@ -46,7 +46,7 @@ static int att_lfd = -1;
  *   Device Information, 3 handles: PnP ID (populate_devinfo_service)
  *   while bleconsole serve asks for it, the Nordic UART Service as bleconsole serve registers it:
  *     where /var/lib/btconsole/ble-handle says bluetoothd put it, else at the first free handle; the
- *     L2CAP channel's PSM (unless --psm 0), TX with its CCC, RX
+ *     RX, the L2CAP channel's PSM (unless --psm 0), TX with its CCC
  * With LL Privacy that is 0x0001-0x0007, 0x0008-0x0011, 0x0012-0x0014.
  */
 enum { A_SVC, A_CHRC, A_NAME, A_APPEARANCE, A_CAR, A_SC, A_SC_CCC, A_CLI_FEAT, A_HASH, A_PNP, A_PSM, A_TX, A_TX_CCC, A_RX };
@@ -296,16 +296,20 @@ static void nus_table(void)
 			h = 0;
 		fclose(f);
 	}
+	/*
+	 * In bluetoothd's order (5.85, from bleconsole serve's objects): RX, the PSM, TX and its CCC.
+	 * A Mac that paired under bluetoothd uses the handles it cached, without discovering again.
+	 */
 	nus_uuid(u, 1);
 	service(u, 16, psm ? 8 : 6, h);
+	nus_uuid(u, 2);
+	chrc(A_RX, u, 16, 0x0c);
 	if (psm)
 		chrc(A_PSM, psm_uuid, 16, 0x02);
 	nus_uuid(u, 3);
 	chrc(A_TX, u, 16, 0x10);
 	h_tx = tab[n_attr - 1].h;
 	descriptor(A_TX_CCC, 0x2902);
-	nus_uuid(u, 2);
-	chrc(A_RX, u, 16, 0x0c);
 	hash_table(0);
 }
 

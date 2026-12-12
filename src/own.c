@@ -586,6 +586,12 @@ static void adapter_setup(void)
 	mgmt_cmd(0x003f, buf, 1, NULL);	/* whatever bluetoothd left, if anything */
 	advertise(pair_until != 0);
 	mgmt_cmd(0x0005, &on, 1, "power on");
+	/*
+	 * LL Privacy, as bluetoothd sees it when it builds its table: the kernel turns it on with the
+	 * identity keys and power, after adapter_wait() read the settings.
+	 */
+	if (mgmt_cmd(0x0004, NULL, 0, NULL) == 0)
+		ll_privacy = mgmt_rsp[15] >> 6 & 1;
 }
 
 /*
