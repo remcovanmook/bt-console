@@ -121,6 +121,7 @@ static int adapter_selected(const struct adapter_sel *a, uint16_t index)
 /* ---- adapter management (kernel mgmt API) ---- */
 
 #define MGMT_OP_READ_INDEX_LIST	0x0003
+#define MGMT_OP_READ_INFO	0x0004
 #define MGMT_OP_SET_CONNECTABLE	0x0007
 #define MGMT_EV_CMD_COMPLETE	0x0001
 #define MGMT_EV_CMD_STATUS	0x0002
@@ -168,19 +169,33 @@ static void mgmt_set_connectable(int fd, uint16_t index)
 }
 
 /*
- * The kernel answers "busy" while another management command for the adapter is under way, e.g.
- * bluetoothd's own changes after a power-on or a replug. Try again a second later, a few times.
+ * Ask the adapter for its settings first; the answer (mgmt_event) turns connectable on only if
+ * it's off. A change of the connectable setting makes the kernel redo the adapter's LE
+ * advertising, so it isn't sent for nothing.
+ */
+static void mgmt_check(int fd, uint16_t index)
+{
+	struct mgmt_hdr hdr = { htole16(MGMT_OP_READ_INFO), htole16(index), 0 };
+
+	if (write(fd, &hdr, sizeof(hdr)) < 0)
+		logmsg("hci%u: read info: %s", index, strerror(errno));
+}
+
+/*
+ * The kernel answers "busy" while another request to change connectable or discoverable is
+ * pending for the adapter, e.g. bluetoothd's own after a power-on or a replug. When that one
+ * changes the settings, MGMT_EV_NEW_SETTINGS says so and is acted on at once; for when it
+ * doesn't, the adapter is asked again after a wait that doubles, from 2 s up to 30 s.
  */
 #define MGMT_STATUS_BUSY	0x0a
-#define RETRY_MS		1000
-#define RETRY_MAX		10	/* then every RETRY_SLOW_MS */
-#define RETRY_SLOW_MS		30000
+#define RETRY_FIRST_MS		2000
+#define RETRY_MAX_MS		30000
 #define RETRY_SLOTS		8
 
 static struct retry {
 	int used;
 	uint16_t index;
-	int tries;
+	int wait_ms;
 	long at;		/* now_ms() */
 } retries[RETRY_SLOTS];
 
@@ -199,21 +214,16 @@ static void retry_later(uint16_t index)
 		logmsg("hci%u: adapter busy, not retrying (too many adapters waiting)", index);
 		return;
 	}
+	/* not giving up: an adapter that isn't connectable is a console nobody can reach */
 	if (!r->used) {
 		r->used = 1;
 		r->index = index;
-		r->tries = 0;
+		r->wait_ms = RETRY_FIRST_MS;
+		logmsg("hci%u: adapter busy: waiting for it", index);
+	} else if ((r->wait_ms *= 2) > RETRY_MAX_MS) {
+		r->wait_ms = RETRY_MAX_MS;
 	}
-	/* not giving up: an adapter that isn't connectable is a console nobody can reach */
-	if (++r->tries > RETRY_MAX) {
-		if (r->tries == RETRY_MAX + 1)
-			logmsg("hci%u: adapter still busy after %d tries: trying every %d s from now on", index,
-			       RETRY_MAX, RETRY_SLOW_MS / 1000);
-		r->at = now_ms() + RETRY_SLOW_MS;
-		return;
-	}
-	r->at = now_ms() + RETRY_MS;
-	logmsg("hci%u: adapter busy, trying again in %d s", index, RETRY_MS / 1000);
+	r->at = now_ms() + r->wait_ms;
 }
 
 static void retry_done(uint16_t index)
@@ -236,7 +246,7 @@ static int retry_run(int fd)
 			continue;
 		if (retries[i].at <= now) {
 			retries[i].at = LONG_MAX;	/* until the answer comes */
-			mgmt_set_connectable(fd, retries[i].index);
+			mgmt_check(fd, retries[i].index);
 		} else if (next < 0 || retries[i].at - now < next) {
 			next = retries[i].at - now;
 		}
@@ -273,7 +283,7 @@ static void mgmt_event(int fd, const struct adapter_sel *sel)
 		switch (ev) {
 		case MGMT_EV_INDEX_ADDED:
 			if (adapter_selected(sel, idx))
-				mgmt_set_connectable(fd, idx);
+				mgmt_check(fd, idx);
 			break;
 		case MGMT_EV_NEW_SETTINGS:
 			if (plen < 4 || !adapter_selected(sel, idx))
@@ -282,6 +292,8 @@ static void mgmt_event(int fd, const struct adapter_sel *sel)
 			if ((settings & MGMT_SETTING_POWERED) && !(settings & MGMT_SETTING_CONNECTABLE)) {
 				logmsg("hci%u: no longer connectable, turning it back on", idx);
 				mgmt_set_connectable(fd, idx);
+			} else if (settings & MGMT_SETTING_CONNECTABLE) {
+				retry_done(idx);	/* someone else's change made it so */
 			}
 			break;
 		case MGMT_EV_CMD_COMPLETE:
@@ -295,7 +307,7 @@ static void mgmt_event(int fd, const struct adapter_sel *sel)
 					uint16_t ix = p[5 + 2 * k] | p[6 + 2 * k] << 8;
 
 					if (adapter_selected(sel, ix)) {
-						mgmt_set_connectable(fd, ix);
+						mgmt_check(fd, ix);
 						found++;
 					}
 				}
@@ -303,6 +315,25 @@ static void mgmt_event(int fd, const struct adapter_sel *sel)
 					logmsg("no adapter %s yet: waiting for it", sel->name);
 				else if (!found)
 					logmsg("no adapter yet: waiting for one");
+				break;
+			}
+			if (op == MGMT_OP_READ_INFO) {
+				/* address 6, version 1, manufacturer 2, supported settings 4, current 4 */
+				if (p[2] == MGMT_STATUS_BUSY) {
+					retry_later(idx);
+					break;
+				}
+				if (p[2] || plen < 3 + 17)
+					break;
+				settings = p[16] | p[17] << 8 | p[18] << 16 | (uint32_t)p[19] << 24;
+				if (!(settings & MGMT_SETTING_POWERED)) {
+					retry_done(idx);	/* NEW_SETTINGS comes when it's powered */
+				} else if (settings & MGMT_SETTING_CONNECTABLE) {
+					retry_done(idx);
+					logmsg("hci%u: connectable", idx);
+				} else {
+					mgmt_set_connectable(fd, idx);
+				}
 				break;
 			}
 			if (op != MGMT_OP_SET_CONNECTABLE)
