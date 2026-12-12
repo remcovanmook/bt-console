@@ -86,6 +86,16 @@ int kmsg_open(struct kmsg *k, int level, int replay)
 	return 0;
 }
 
+void kmsg_rewind(struct kmsg *k)
+{
+	if (k->fd < 0 || lseek(k->fd, 0, SEEK_SET) < 0)
+		return;
+	k->live = 0;
+	k->have_seq = 0;
+	k->lost = 0;
+	k->lost_unknown = 0;
+}
+
 #define NOTICE_MAX	48
 
 static void compact(struct kmsg *k)

@@ -380,8 +380,23 @@ static void split_command(char *s, char **argv, int max)
 #define KMSG_RETRY_MS	50	/* how soon to look again while lines wait */
 #define KMSG_UNSAFE_MS	200	/* how long a line waits for the output to end a sequence */
 
+/*
+ * A Bluetooth LE credit-based channel (bleconsole's L2CAP channel) refuses any one write longer
+ * than the far end's MTU with EMSGSIZE, stream socket or not: everything to the link goes in
+ * pieces no longer than that.
+ */
+#ifndef SOL_BLUETOOTH
+#define SOL_BLUETOOTH	274
+#endif
+#ifndef BT_SNDMTU
+#define BT_SNDMTU	12
+#endif
+
 struct out {
 	int sk, family;
+	size_t mtu;		/* longest single write the link takes; 0: no limit */
+	const char *peer;
+	int send_failed;	/* logged once */
 	struct kmsg *km;	/* NULL: no --kmsg */
 	int col0;		/* the last byte out ended a line */
 	struct esc_track esc;	/* inside an escape sequence ... */
@@ -420,6 +435,22 @@ static void track(struct out *o, const uint8_t *b, size_t n)
 		o->col0 = b[n - 1] == '\n';
 }
 
+/* Write all of BUF, blocking, in pieces the link takes. */
+static int link_write(const struct out *o, const void *buf, size_t n)
+{
+	const char *p = buf;
+
+	while (n) {
+		size_t len = o->mtu && n > o->mtu ? o->mtu : n;
+
+		if (write_all(o->sk, p, len) < 0)
+			return -1;
+		p += len;
+		n -= len;
+	}
+	return 0;
+}
+
 /* Finish a kmsg line that was half sent: the session's output can't go in the middle of it. */
 static int kmsg_finish_line(struct out *o)
 {
@@ -432,7 +463,7 @@ static int kmsg_finish_line(struct out *o)
 	start = k->q + k->off;
 	nl = memchr(start, '\n', kmsg_pending(k));
 	n = nl ? (size_t)(nl - start) + 1 : kmsg_pending(k);
-	if (write_all(o->sk, start, n) < 0)
+	if (link_write(o, start, n) < 0)
 		return -1;
 	kmsg_sent(k, n);
 	o->col0 = 1;
@@ -442,7 +473,7 @@ static int kmsg_finish_line(struct out *o)
 /* The session's output (or our own messages) to the link. */
 static int out_write(struct out *o, const void *buf, size_t n)
 {
-	if (kmsg_finish_line(o) < 0 || write_all(o->sk, buf, n) < 0)
+	if (kmsg_finish_line(o) < 0 || link_write(o, buf, n) < 0)
 		return -1;
 	track(o, buf, n);
 	o->last_ms = now_ms();
@@ -462,18 +493,46 @@ static int kmsg_flush(struct out *o)
 	if (link_backlog(o) >= KMSG_BACKLOG)
 		return 1;
 	if (!kmsg_mid_line(k) && !o->col0) {
-		/* the session's output is mid-line (a prompt, say): ours starts on a line of its own */
-		if (write_all(o->sk, "\r\n", 2) < 0)
+		/*
+		 * The session's output is mid-line (a prompt, say): ours starts on a line of its own.
+		 * The CRLF goes in the same send as the line, so that nothing is sent when the link
+		 * can't take the line now.
+		 */
+		char buf[2 + 1024];
+		size_t len = sizeof(buf) - 2;
+
+		if (o->mtu && len > o->mtu - 2)
+			len = o->mtu > 2 ? o->mtu - 2 : 0;
+		if (len > kmsg_pending(k))
+			len = kmsg_pending(k);
+
+		memcpy(buf, "\r\n", 2);
+		memcpy(buf + 2, k->q + k->off, len);
+		n = send(o->sk, buf, len + 2, MSG_DONTWAIT | MSG_NOSIGNAL);
+		if (n == 1 && write_all(o->sk, "\n", 1) < 0)
 			return 0;
-		o->col0 = 1;
+		if (n > 0) {
+			o->col0 = 1;
+			if (n > 2)
+				kmsg_sent(k, n - 2);
+		}
+	} else {
+		size_t len = kmsg_pending(k);
+
+		if (o->mtu && len > o->mtu)
+			len = o->mtu;
+		n = send(o->sk, k->q + k->off, len, MSG_DONTWAIT | MSG_NOSIGNAL);
+		if (n > 0)
+			kmsg_sent(k, n);
 	}
-	o->esc.state = 0;
-	o->utf8 = 0;
-	n = send(o->sk, k->q + k->off, kmsg_pending(k), MSG_DONTWAIT | MSG_NOSIGNAL);
 	if (n > 0) {
-		kmsg_sent(k, n);
+		o->esc.state = 0;
+		o->utf8 = 0;
 		if (!kmsg_mid_line(k))
 			o->col0 = 1;
+	} else if (errno != EAGAIN && errno != EINTR && !o->send_failed) {
+		o->send_failed = 1;
+		logmsg("%s: kernel log: send: %s", o->peer, strerror(errno));
 	}
 	return kmsg_pending(k) > 0;
 }
@@ -493,7 +552,7 @@ void session(int sk, const char *peer, const char *link, char **command, int ses
 	int master, hold, sfd, first_input = 1, warned = 0, replay = 0;
 	struct sockaddr_storage ss;
 	socklen_t sslen = sizeof(ss);
-	struct out out = { .sk = sk };
+	struct out out = { .sk = sk, .peer = peer };
 	struct kmsg km;
 	sigset_t sigs;
 	pid_t pid;
@@ -563,13 +622,21 @@ void session(int sk, const char *peer, const char *link, char **command, int ses
 		probe_end = now_ms() + PROBE_MS;
 	}
 
+	if (getsockname(sk, (struct sockaddr *)&ss, &sslen) == 0)
+		out.family = ss.ss_family;
+	if (out.family == AF_BLUETOOTH) {
+		uint16_t mtu = 0;
+		socklen_t ml = sizeof(mtu);
+
+		/* L2CAP answers; RFCOMM doesn't, and takes writes of any length */
+		if (getsockopt(sk, SOL_BLUETOOTH, BT_SNDMTU, &mtu, &ml) == 0 && mtu >= 16)
+			out.mtu = mtu;
+	}
 	if (kmsg_level >= 0) {
 		if (kmsg_open(&km, kmsg_level, replay) < 0) {
 			logmsg("%s: /dev/kmsg: %s: no kernel log on this console", peer, strerror(errno));
 		} else {
 			out.km = &km;
-			if (getsockname(sk, (struct sockaddr *)&ss, &sslen) == 0)
-				out.family = ss.ss_family;
 			if (replay)
 				logmsg("%s: kernel log from the start", peer);
 		}
@@ -712,6 +779,21 @@ void session(int sk, const char *peer, const char *link, char **command, int ses
 			if (n <= 0) {
 				logmsg("%s: disconnected", peer);
 				break;
+			}
+			/*
+			 * KMSG_REPLAY_MARKER that came after ping_check stopped waiting (a slow BLE
+			 * link): it still starts the client's first input, and is taken out here.
+			 */
+			if (first_input && (size_t)n >= RLEN && !memcmp(buf, replay_marker, RLEN)) {
+				memmove(buf, buf + RLEN, n - RLEN);
+				n -= RLEN;
+				if (out.km && !replay) {
+					kmsg_rewind(out.km);
+					logmsg("%s: kernel log from the start", peer);
+				}
+				replay = 1;
+				if (!n)
+					continue;
 			}
 			last_input = now_ms();
 			warned = 0;
