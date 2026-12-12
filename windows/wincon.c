@@ -283,10 +283,12 @@ int wincon_start_input(void)
 	return CreateThread(NULL, 0, input_thread, NULL, 0, NULL) ? 0 : -1;
 }
 
-void wincon_receive(const void *buf, size_t n)
+#define RECEIVE_PIECE	4096
+
+static void receive_piece(const char *buf, size_t n)
 {
-	static char lbuf[4096 + LINK_SCAN_SLACK];
-	static uint8_t obuf[4096 + LINK_SCAN_SLACK + CSI_SCAN_SLACK];
+	static char lbuf[RECEIVE_PIECE + LINK_SCAN_SLACK];
+	static uint8_t obuf[RECEIVE_PIECE + LINK_SCAN_SLACK + CSI_SCAN_SLACK];
 	int found = 0;
 
 	n = link_scan_feed(&ls, buf, n, lbuf, &found);
@@ -298,6 +300,19 @@ void wincon_receive(const void *buf, size_t n)
 		link_done = 1;
 	}
 	out_bytes(obuf, csi_feed(&scan, (uint8_t *)lbuf, n, obuf, client_csi, NULL));
+}
+
+void wincon_receive(const void *buf, size_t n)
+{
+	const char *p = buf;
+
+	while (n) {	/* the buffers above hold a piece of at most RECEIVE_PIECE */
+		size_t k = n < RECEIVE_PIECE ? n : RECEIVE_PIECE;
+
+		receive_piece(p, k);
+		p += k;
+		n -= k;
+	}
 }
 
 int wincon_held(void)

@@ -449,7 +449,7 @@ static int ping_main(int argc, char **argv)
 	int count = 1, channel = DEFAULT_CHANNEL, channel_arg = 0, i = 1, pongs = 0;
 	long ms, min = -1, max = 0, sum = 0;
 
-	if (i + 1 < argc && !strcmp(argv[i], "-c")) {
+	if (i + 1 < argc && (!strcmp(argv[i], "-c") || !strcmp(argv[i], "--count"))) {
 		count = atoi(argv[i + 1]);
 		i += 2;
 	}
