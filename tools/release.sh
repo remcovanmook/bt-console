@@ -21,7 +21,7 @@
 #   btconsole_*.deb, *.rpm, *.apk  packages
 #   btconsole-VERSION-src.tar.gz, basu-TAG-src.tar.gz, SHA256SUMS
 #
-#   ZIG, BASU_SRC, BASU_TAG   as for tools/cross-build.sh
+#   ZIG, BASU_SRC, BASU_TAG, BASU_URL   as for tools/cross-build.sh
 #   NFPM                      nfpm command (default: nfpm)
 #   HEXEC_SRC                 hexec checkout (default: build/hexec-src, fetched at HEXEC_REF)
 #   BASE_URL                  where the files are downloaded from (default: this repository's
@@ -33,6 +33,7 @@ NFPM=${NFPM:-nfpm}
 HEXEC_URL=${HEXEC_URL:-https://github.com/remcovanmook/hexec}
 HEXEC_REF=${HEXEC_REF:-7df6d7d}
 BASU_TAG=${BASU_TAG:-v0.2.1}
+BASU_URL=${BASU_URL:-https://git.sr.ht/~emersion/basu}
 
 say() { printf 'release: %s\n' "$*" >&2; }
 die() { say "$@"; exit 1; }
@@ -51,7 +52,7 @@ cd "$(dirname "$0")/.."
 TOP=$(pwd)
 BASU_SRC=${BASU_SRC:-$TOP/build/basu-src}
 HEXEC_SRC=${HEXEC_SRC:-$TOP/build/hexec-src}
-export BASU_SRC BASU_TAG
+export BASU_SRC BASU_TAG BASU_URL
 
 [ -z "$(git status --porcelain)" ] || [ -n "${ALLOW_DIRTY:-}" ] || die "uncommitted changes (ALLOW_DIRTY=1 to build anyway)"
 command -v "$NFPM" >/dev/null || die "nfpm not found (NFPM=...)"
@@ -77,6 +78,11 @@ mkdir -p "$out" "$stage"
 say "btconsole $VERSION (packages $pkgver${pkgmeta:++$pkgmeta}), into release/$VERSION"
 
 # ---- binaries ----------------------------------------------------------------------------------
+# basu's source: its licence and its tarball go in the release, even where cross-build.sh finds
+# every target's libbasu.a built already and doesn't fetch it
+if [ ! -d "$BASU_SRC" ]; then
+	git -c advice.detachedHead=false clone -q --depth 1 --branch "$BASU_TAG" "$BASU_URL" "$BASU_SRC"
+fi
 VERSION=$VERSION WERROR=1 tools/cross-build.sh >&2
 
 # ---- what every self-installer and package holds -----------------------------------------------

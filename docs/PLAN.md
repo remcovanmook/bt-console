@@ -62,7 +62,7 @@ One pairing gives keys for both transports: the side that pairs derives the othe
 
 ## A tunnel for WireGuard
 
-**Status:** proposed, not built. Out-of-band IP to a box over Bluetooth: when the box's network is down, `ssh`, `scp`, `rsync` and a web UI work, not only a tty. Over Classic Bluetooth's EDR, about 2 Mbps in practice, that is enough for most out-of-band work.
+**Status:** proposed, not built. Out-of-band IP to a box over Bluetooth: when the box's network is down, `ssh`, `scp`, `rsync` and a web UI work, not only a tty. Over Classic Bluetooth it carries about 1 Mbit/s, measured: enough for a shell, a web UI and files of a few megabytes.
 
 ### The idea
 
@@ -72,8 +72,9 @@ WireGuard needs a carrier for datagrams, and an L2CAP channel is one: it keeps m
  laptop: wg ── UDP 127.0.0.1:P ── relay ══ L2CAP over BR/EDR ══ btconsole serve ── UDP 127.0.0.1:51820 ── wg
 ```
 
-- **The carrier: a classic L2CAP channel,** basic mode, on a PSM of its own (dynamic, 0x1001 or above), published in an SDP record next to the console's Serial Port record. EDR's 2 or 3 Mbps air rate gives 1.5 to 2 Mbps of payload; the SDU size is set to 1500 or more, WireGuard's MTU to about 1420 (its overhead is 60 bytes per packet over IPv4, 80 over IPv6).
+- **The carrier: a classic L2CAP channel,** basic mode, on a PSM of its own (dynamic, 0x1001 or above), published in an SDP record next to the console's Serial Port record. The SDU size is set to 1500 or more, WireGuard's MTU to about 1420 (its overhead is 60 bytes per packet over IPv4, 80 over IPv6).
 - **The box:** `btconsole serve` listens on that PSM. Each connection gets a UDP socket to the local WireGuard port (`tunnel-port 51820`); SDUs go to it as datagrams, its datagrams come back as SDUs. No pty, no session process: a relay in the main loop.
+- **The relay never blocks on the channel.** It reads UDP all the time and keeps a short queue toward L2CAP, dropping the oldest packet when it is full; WireGuard and TCP inside it recover from a drop, not from a stalled loop. Both ends need this.
 - **The client:** `btconsole --tunnel NAME LOCALPORT` finds the PSM by SDP, opens the channel and relays between it and a UDP socket on localhost. The WireGuard peer's `Endpoint` is `127.0.0.1:LOCALPORT`. WireGuard doesn't know what carries it.
 - **Low Energy as a fallback:** the same relay over an LE credit-based channel, its PSM named in the GATT service as the console's is, for a box with an LE-only controller. A few tens of kB/s: a shell, not file transfers.
 
@@ -98,6 +99,19 @@ WireGuard needs a carrier for datagrams, and an L2CAP channel is one: it keeps m
 - **BNEP (Bluetooth PAN):** IP over Bluetooth as the spec has it. It needs bluetoothd's network plugin on the box, which the own backend leaves out by design, bridge or NAT configuration on both ends, and client support is uneven: some systems offer only the role that shares their own connection.
 - **PPP over Bluetooth (PPPoB):** `pppd` on both ends over a stream, as dial-up networking did over RFCOMM. The nearest alternative: no WireGuard needed, and RFCOMM reaches Windows. But it brings `pppd` and its configuration to both ends, HDLC framing over a stream, and only the Bluetooth link's encryption, so it inherits every weakness of how the devices paired.
 
-### First
+### Measured
 
-Measure it: a throwaway relay on both ends, Linux to Linux over BR/EDR, `iperf3` through WireGuard; then from a Mac. That gives the real number and whether the relay or the radio is the limit.
+A throwaway relay (Python, blocking, no queue) on one Linux host, between a CSR-clone USB dongle and an Intel controller, both EDR 2 Mbps; WireGuard in userspace (`wireguard-go`), MTU 1420, SDU size 2048:
+
+| | Throughput |
+|---|---|
+| L2CAP alone, 1400-byte SDUs | 1.1–1.25 Mbit/s |
+| TCP through WireGuard (`iperf3`) | 0.77 Mbit/s one way, 0.91 the other |
+| UDP through WireGuard, 1.5 Mbit/s offered | 1.07 Mbit/s, 20% lost |
+| Round trip (`ping`) | 20–30 ms, 13–42 ms range |
+
+The radio sets the ceiling, about 1.2 Mbit/s with this dongle. The loss under load was in the relay: while a blocking send waited for the channel, UDP overflowed its socket buffer. Connecting took 0.8–1.7 s.
+
+### Next
+
+Measure between better controllers and from a Mac, with a relay that queues, to see how close TCP gets to the channel's rate.
