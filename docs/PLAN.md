@@ -62,7 +62,7 @@ One pairing gives keys for both transports: the side that pairs derives the othe
 
 ## Port forwarding
 
-**Status:** proposed, not built. Reach a box's local ports over Bluetooth when its network is down, ssh style: `btconsole -L 2222:22 NAME`, then `ssh -p 2222 localhost`. TCP and UDP. Over Classic Bluetooth it carries about 1 Mbit/s, measured: enough for a shell, a web UI and files of a few megabytes.
+**Status:** proposed, not built. Reach ports on a box's localhost over Bluetooth, and nothing beyond it, when its network is down, ssh style: `btconsole -L 2222:22 NAME`, then `ssh -p 2222 localhost`. TCP and UDP. Over Classic Bluetooth it carries about 1 Mbit/s, measured: enough for a shell, a web UI and files of a few megabytes.
 
 ### The idea
 
@@ -71,15 +71,16 @@ One pairing gives keys for both transports: the side that pairs derives the othe
 ```
 
 - **One L2CAP channel per forwarded connection,** all on one PSM of its own (dynamic, 0x1001 or above), published in an SDP record next to the console's Serial Port record. A classic link carries many channels, and the kernel does flow control per channel, so a slow copy doesn't stall an interactive session, and there is no multiplexer to write. Opening a channel on a link that is up takes milliseconds; paging a new link took 0.8–1.7 s.
-- **The first SDU names the target:** `tcp 22` or `udp 51820`. The box answers `ok` or a refusal, then the channel is raw: bytes for TCP, one datagram per SDU for UDP (basic mode keeps message boundaries; `SOCK_SEQPACKET` on Linux). The SDU size is 2048, so a 1500-byte datagram fits whole.
-- **The box:** `btconsole serve` accepts on that PSM, checks the target against its list, and connects to it on localhost: a TCP connection, or a UDP socket whose replies come back as SDUs. No pty, no session process: a relay in the main loop.
+- **The first line names the target:** `tcp 22` or `udp 51820`, a port and nothing else. The box answers `ok` or a refusal, then the channel is a byte stream. TCP goes as it is. UDP goes in our own wrapper: a 2-byte length, then the datagram, so it doesn't depend on the transport keeping message boundaries and runs the same over L2CAP, RFCOMM or an LE channel.
+- **The box:** `btconsole serve` accepts on that PSM, checks the target against its list, and connects to it on localhost: a TCP connection, or a UDP socket whose replies come back wrapped. No pty, no session process: a relay in the main loop.
 - **The client:** `btconsole -L LOCAL:REMOTE[/udp] NAME`, several at once, with or without a console session on the same link. It finds the PSM by SDP, listens on `127.0.0.1:LOCAL`, and opens a channel for each TCP connection it accepts, or for each UDP source address it sees.
 - **The relay never blocks on the channel.** It keeps reading its socket and queues toward L2CAP: for TCP the queue is bounded and reading stops while it is full (TCP's own flow control does the rest); for UDP the oldest datagram is dropped. Both ends need this.
 - **Low Energy as a fallback:** the same over LE credit-based channels, the PSM named in the GATT service as the console's is, for a box with an LE-only controller. A few tens of kB/s.
 
 ### What may be forwarded
 
-- **The box lists what it offers,** always on localhost: `forward 22/tcp`, `forward 80/tcp`, `forward 51820/udp` in btconsole.conf. Nothing else is reachable, and nothing is unless a line says so. A target the client chooses freely would make the box a way into whatever network it sits on; for the same reason there is no `-D` (SOCKS) and no `-R`.
+- **Localhost only.** The box connects to 127.0.0.1 and ::1, never anywhere else: neither the request nor the configuration has a field for a host. Forwarding to other hosts would make the box a way into whatever network it sits on; for the same reason there is no `-D` (SOCKS) and no `-R`.
+- **The box lists the ports it offers:** `forward 22/tcp`, `forward 80/tcp`, `forward 51820/udp` in btconsole.conf. Nothing is reachable unless a line says so.
 - **The bond gates the channel:** only bonded devices may open it, checked as for the console.
 - **A separate grant:** a shell login and a port are different things to give a device. The access list gets an option for it (`forward`), off unless a device's line says so.
 - **Confidentiality is the protocol's own.** ssh and https encrypt end to end; plain HTTP to a web UI is protected only by the Bluetooth link's encryption, as strong as how the devices paired (legacy pairing and E0 are weak). Where that matters, forward WireGuard and run anything over it.
@@ -94,7 +95,7 @@ One pairing gives keys for both transports: the side that pairs derives the othe
 - **Platforms:**
   - Linux: kernel L2CAP sockets.
   - macOS: IOBluetooth opens classic L2CAP channels (`openL2CAPChannelSync`).
-  - Windows: Winsock's Bluetooth sockets do RFCOMM only. TCP forwards over RFCOMM as it is (a stream, one RFCOMM connection per forwarded connection, on a channel of the box's own); UDP would need a length prefix on each datagram.
+  - Windows: Winsock's Bluetooth sockets do RFCOMM only. The forward runs over RFCOMM there, one RFCOMM connection per forwarded connection on a channel of the box's own; since UDP is wrapped either way, both TCP and UDP work.
   - iOS: no classic Bluetooth for apps; not planned.
 - **Both backends** offer it: the channels are kernel sockets, and the SDP record goes where the console's goes.
 
