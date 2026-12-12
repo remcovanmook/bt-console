@@ -18,6 +18,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -230,10 +231,34 @@ int enrol_session(int sk, const char *peer)
 
 /* ---- btconsole passkey ---- */
 
+/* read_secret's terminal: put back if a signal ends or stops the program at the prompt */
+static int secret_fd = -1;
+static struct termios secret_tio, secret_noecho;
+
+static void secret_restore(int sig)
+{
+	struct sigaction dfl = { .sa_handler = SIG_DFL };
+	struct sigaction again = { .sa_handler = secret_restore, .sa_flags = SA_RESTART };
+	sigset_t set;
+
+	tcsetattr(secret_fd, TCSAFLUSH, &secret_tio);
+	sigaction(sig, &dfl, NULL);
+	sigemptyset(&set);
+	sigaddset(&set, sig);
+	sigprocmask(SIG_UNBLOCK, &set, NULL);
+	raise(sig);		/* ends the program, or (^Z) stops it until fg */
+	/* back after ^Z: echo off again for the rest of the passkey */
+	sigaction(sig, &again, NULL);
+	tcsetattr(secret_fd, TCSAFLUSH, &secret_noecho);
+}
+
 /* From the terminal without echo; without one, a line from stdin (for scripts). */
 static int read_secret(const char *prompt, char *buf, size_t len)
 {
+	static const int sigs[] = { SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGTSTP };
+	struct sigaction sa = { .sa_handler = secret_restore, .sa_flags = SA_RESTART }, saved[5];
 	struct termios old, noecho;
+	size_t i;
 	int fd = open("/dev/tty", O_RDWR | O_CLOEXEC);
 	char *nl;
 
@@ -252,10 +277,20 @@ static int read_secret(const char *prompt, char *buf, size_t len)
 		tcgetattr(fd, &old);
 		noecho = old;
 		noecho.c_lflag &= ~ECHO;
+		/* Ctrl-C (or ^Z, a hangup) at the prompt mustn't leave the terminal without echo */
+		secret_fd = fd;
+		secret_tio = old;
+		secret_noecho = noecho;
+		sigemptyset(&sa.sa_mask);
+		for (i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++)
+			sigaction(sigs[i], &sa, &saved[i]);
 		tcsetattr(fd, TCSAFLUSH, &noecho);
 		if (!fgets(buf, len, in))
 			buf[0] = 0;
 		tcsetattr(fd, TCSAFLUSH, &old);
+		for (i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++)
+			sigaction(sigs[i], &saved[i], NULL);
+		secret_fd = -1;
 		fputs("\n", in);
 		fclose(in);
 	}

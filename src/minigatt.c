@@ -19,6 +19,7 @@
 #include <dirent.h>
 #include <endian.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <getopt.h>
 #include <linux/if_alg.h>
 #include <poll.h>
@@ -147,6 +148,7 @@ static void info_set(const char *peer, const char *group, const char *key, const
 	size_t kl = strlen(key);
 	int done = 0, blank = 0, any = 0;
 	FILE *in, *out;
+	int fd;
 
 	snprintf(path, sizeof(path), "%s/%s", storage, adapter_str);
 	mkdir(storage, 0700);
@@ -155,12 +157,16 @@ static void info_set(const char *peer, const char *group, const char *key, const
 	mkdir(path, 0700);
 	info_path(peer, path, sizeof(path), "info");
 	snprintf(tmp, sizeof(tmp), "%s.new", path);
-	out = fopen(tmp, "we");
+	/* 0600 from the start: the keys mustn't be readable for a moment (as an fd kept open) */
+	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	out = fd >= 0 ? fdopen(fd, "w") : NULL;
 	if (!out) {
 		logmsg("%s: %s", tmp, strerror(errno));
+		if (fd >= 0)
+			close(fd);
 		return;
 	}
-	fchmod(fileno(out), 0600);
+	fchmod(fd, 0600);	/* a .new left over from before, with other permissions */
 	in = fopen(path, "re");
 	while (in && fgets(line, sizeof(line), in)) {
 		line[strcspn(line, "\r\n")] = 0;
@@ -358,13 +364,34 @@ static int link_change(const uint8_t *addr, int up)
 	return up;
 }
 
+/* The shortest payload of an event mgmt_event reads, by what it reads. */
+static size_t mgmt_event_min(unsigned ev)
+{
+	switch (ev) {
+	case 0x0009: return 26;		/* hint, address (7), type, key (16), PIN length */
+	case 0x000a: return 1 + sizeof(struct ltk);
+	case 0x000b: return 13;		/* address (7), flags (4), EIR length (2) */
+	case 0x000c: return 7;		/* address (7), reason */
+	case 0x000e: return 7;		/* address (7), secure */
+	case 0x000f: return 12;		/* address (7), hint, value (4) */
+	case 0x0010: return 7;
+	case 0x0011: return 8;		/* address (7), status */
+	case 0x0018: return 30;		/* hint, private address (6), identity address (7), key (16) */
+	default: return 0;
+	}
+}
+
 static void mgmt_event(const uint8_t *buf, ssize_t n)
 {
 	unsigned ev = buf[0] | buf[1] << 8, index = buf[2] | buf[3] << 8;
+	size_t plen = buf[4] | buf[5] << 8;
 	const uint8_t *p = buf + 6;
 	char who[18];
 
 	if (index != hci_index)
+		return;
+	/* the kernel sends whole events; this is so a short one can't read what an earlier one left */
+	if (n < 6 || 6 + plen > (size_t)n || plen < mgmt_event_min(ev))
 		return;
 	switch (ev) {
 	case 0x0004:	/* Index Added: after its driver's setup (firmware) is done, or bound again */
@@ -447,7 +474,7 @@ static void mgmt_event(const uint8_t *buf, ssize_t n)
 		addr_str(p, who);
 		if (link_change(p, 1))
 			logmsg("%s: link up (%s)", who, p[6] ? "LE" : "classic");
-		for (i = 13; i + 1 < end && 6 + end <= n && p[i]; i += p[i] + 1)
+		for (i = 13; i + 1 < end && (size_t)end <= plen && p[i]; i += p[i] + 1)
 			if (p[i + 1] == 0x09 && i + p[i] < end) {	/* its complete name */
 				snprintf(names[next_name].peer, 18, "%s", who);
 				snprintf(names[next_name].name, sizeof(names[0].name), "%.*s", p[i] - 1, (const char *)p + i + 2);
@@ -1400,11 +1427,13 @@ static uint8_t *de_end(uint8_t *seq, uint8_t *p) { seq[-1] = p - seq; return p; 
 /* The length of the data element at p, header included, or 0 if it doesn't fit in n bytes. */
 static size_t de_size(const uint8_t *p, size_t n)
 {
-	unsigned type = p[0] >> 3, sz = p[0] & 7;
+	unsigned type, sz;
 	size_t h = 1, len;
 
 	if (!n)
-		return 0;
+		return 0;	/* before p[0]: there may be no byte there */
+	type = p[0] >> 3;
+	sz = p[0] & 7;
 	if (type == 0)
 		len = 0;
 	else if (sz < 5)
@@ -1693,8 +1722,11 @@ static size_t sdp_request(int fd, uint16_t mtu, const uint8_t *req, size_t n, ui
 		return sdp_error(rsp, 0x0004);	/* invalid PDU size */
 	switch (req[0]) {
 	case 0x75: {	/* register, on the local socket: flags, [address], the record */
-		const uint8_t *r = p + 1 + ((p[0] & 0x02) ? 6 : 0);
+		const uint8_t *r;
 
+		if (plen < 1 || plen < 1 + ((p[0] & 0x02) ? 6u : 0u))
+			return sdp_error(rsp, 0x0004);
+		r = p + 1 + ((p[0] & 0x02) ? 6 : 0);
 		if (!(len = de_size(r, end - r)) || (r[0] != 0x35 && r[0] != 0x36))
 			return sdp_error(rsp, 0x0003);
 		/* the record's own handle (attribute 0), if it has one, is replaced by ours */
