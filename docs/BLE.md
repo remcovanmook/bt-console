@@ -53,7 +53,7 @@ bleconsole --dmesg nanopi       # a server run with --kmsg: the buffered kernel 
 
 | | Linux | macOS | Windows |
 |---|---|---|---|
-| How | its own GATT client on an L2CAP socket (`src/gatt.c`) | CoreBluetooth (`macos/bleconsole.swift`) | Windows' GATT functions for desktop programs (`windows/bleconsole.c`) |
+| How | its own GATT client on an L2CAP socket (`src/gatt.c`) | CoreBluetooth (`macos/src/bleconsole/main.swift`) | Windows' GATT functions for desktop programs (`windows/bleconsole.c`) |
 | Finding devices | `bleconsole scan`, through bluetoothd | `bleconsole scan` | add the device in Settings first; `bleconsole --list` |
 | A device is known by | address, `public` or `random` | a UUID macOS makes up, valid on that Mac only | address |
 | Packet size | what the two agree on, up to 514 bytes | what macOS agreed on | 20 bytes |
