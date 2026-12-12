@@ -15,7 +15,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <limits.h>
+#include <stdint.h>
+#include <time.h>
 #include <sys/signalfd.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -26,6 +31,9 @@
 #include "peers.h"
 #include "session.h"
 #include "util.h"
+#ifdef HAVE_SDBUS
+#include "sdbus.h"
+#endif
 
 struct options opt;
 
@@ -40,6 +48,9 @@ static const struct option long_opts[] = {
 	{ "no-rfcomm", no_argument, NULL, 'R' },
 	{ "no-connectable", no_argument, NULL, 'C' },
 	{ "no-sdp", no_argument, NULL, 'S' },
+	{ "no-ble", no_argument, NULL, 'B' },
+	{ "psm", required_argument, NULL, 'P' },
+	{ "name", required_argument, NULL, 'N' },
 	{ "no-winsize", no_argument, NULL, 'W' },
 	{ "idle-timeout", required_argument, NULL, 'T' },
 	{ "first-input-timeout", required_argument, NULL, 'F' },
@@ -92,6 +103,12 @@ static void serve_usage(FILE *f)
 		"      --no-connectable  don't manage the adapter's connectable setting\n"
 		"      --no-sdp          don't publish a Serial Port SDP record\n"
 		"\n"
+		"BLE (where there is no bluetoothd; under bluetoothd, bleconsole serve for now):\n"
+		"      --no-ble          don't offer the console over BLE\n"
+		"      --psm PSM         the L2CAP channel's PSM, 0x80 to 0xff (default 0x%02x);\n"
+		"                        0: the GATT service only\n"
+		"      --name NAME       advertise as NAME (default: the adapter's name)\n"
+		"\n"
 		"The daemon:\n"
 		"      --config FILE     the configuration file (default %s)\n"
 		"      --control PATH    the control socket (default /run/btconsole/control, or\n"
@@ -103,7 +120,7 @@ static void serve_usage(FILE *f)
 		"                        (default: agetty --noissue {pty} 115200 xterm-256color;\n"
 		"                        without agetty: /usr/libexec/login.sh (OpenWrt), busybox\n"
 		"                        getty, or /bin/login)\n",
-		DEFAULT_CONFIG, DEFAULT_MAX_SESSIONS, DEFAULT_CHANNEL, DEFAULT_CONFIG);
+		DEFAULT_CONFIG, DEFAULT_MAX_SESSIONS, DEFAULT_CHANNEL, DEFAULT_PSM, DEFAULT_CONFIG);
 }
 
 /* The command line serve was started with, for each reload. */
@@ -136,6 +153,8 @@ static void defaults(struct options *o)
 	o->channel = DEFAULT_CHANNEL;
 	o->sdp = 1;
 	o->connectable = 1;
+	o->ble = 1;
+	o->psm = DEFAULT_PSM;
 }
 
 /* A line's words, as an argv (for "command" in the file). */
@@ -274,6 +293,17 @@ static int parse_options(struct options *o, char *err, size_t errlen, int *help)
 		case 'R': o->rfcomm = 0; break;
 		case 'C': o->connectable = 0; break;
 		case 'S': o->sdp = 0; break;
+		case 'B': o->ble = 0; break;
+		case 'P':
+			o->psm = strtol(a, NULL, 0);
+			if (o->psm && (o->psm < 0x80 || o->psm > 0xff))
+				return snprintf(err, errlen, "--psm %s: 0x80 to 0xff, or 0 for no L2CAP channel", a), -1;
+			break;
+		case 'N':
+			if (!*a || strlen(a) > 248)
+				return snprintf(err, errlen, "--name: 1 to 248 characters"), -1;
+			o->name = a;
+			break;
 		case 'W': o->winsize = 0; break;
 		case 'T': case 'F':
 			if ((*(c == 'T' ? &o->idle_ms : &o->first_input_ms) = parse_duration_ms(a)) < 0)
@@ -447,9 +477,131 @@ int daemon_reload(say_fn say, void *ud)
 		rfcomm_reload(&old, say, ud);
 		changes++;
 	}
+	if (opt.ble != old.ble || opt.psm != old.psm || !same_str(opt.name, old.name)) {
+		ble_reload(&old, say, ud);
+		changes++;
+	}
+	if (backend == BACKEND_OWN && (opt.rfcomm != old.rfcomm || opt.connectable != old.connectable))
+		own_reload();
 	if (!changes)
 		say(ud, "no changes");
 	return 0;
+}
+
+/* ---- the backend ---- */
+
+enum backend backend;
+
+/*
+ * bluetoothd if org.bluez has an owner on the system bus; else our own. minigatt running means a
+ * box not yet moved over: it owns the controller, and the own backend would fight it.
+ */
+static int choose_backend(void)
+{
+	struct sockaddr_un un = { .sun_family = AF_UNIX, .sun_path = "/run/minigatt.sock" };
+	int fd;
+#ifdef HAVE_SDBUS
+	sd_bus *bus = NULL;
+	sd_bus_message *m = NULL;
+	int owned = 0;
+
+	if (sd_bus_open_system(&bus) >= 0 &&
+	    sd_bus_call_method(bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+			       "NameHasOwner", NULL, &m, "s", "org.bluez") >= 0)
+		sd_bus_message_read(m, "b", &owned);
+	sd_bus_message_unref(m);
+	sd_bus_unref(bus);
+	if (owned) {
+		backend = BACKEND_BLUETOOTHD;
+		logmsg("backend: bluetoothd (org.bluez is on the system bus)");
+		return 0;
+	}
+#endif
+	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd >= 0 && connect(fd, (struct sockaddr *)&un, sizeof(un)) == 0) {
+		close(fd);
+		logmsg("backend: minigatt is running and owns the controller: stop it first (it is not needed with this)");
+		return -1;
+	}
+	if (fd >= 0)
+		close(fd);
+	backend = BACKEND_OWN;
+	logmsg("backend: own (no bluetoothd)");
+	return 0;
+}
+
+/*
+ * The backend can't change while running: when bluetoothd appears on the bus under the own
+ * backend (started by hand, or by D-Bus activation when a client asks for org.bluez), or goes
+ * away under its own, stop; the init system starts the daemon again, on the other backend. It
+ * never shares the controller with bluetoothd.
+ */
+static int backend_changed;
+#ifdef HAVE_SDBUS
+static sd_bus *watch_bus;
+
+static int on_name_owner(sd_bus_message *m, void *ud, sd_bus_error *e)
+{
+	const char *name, *old, *new;
+
+	if (sd_bus_message_read(m, "sss", &name, &old, &new) < 0 || strcmp(name, "org.bluez"))
+		return 0;
+	if ((backend == BACKEND_OWN && *new) || (backend == BACKEND_BLUETOOTHD && !*new)) {
+		logmsg("bluetoothd %s the system bus: stopping, to start again on the %s backend",
+		       *new ? "appeared on" : "left", *new ? "bluetoothd" : "own");
+		backend_changed = 1;
+		ev_stop();
+	}
+	return 0;
+}
+
+static short bus_prepare(int fd, void *ud, int *timeout_ms)
+{
+	uint64_t t;
+	int r;
+
+	while ((r = sd_bus_process(watch_bus, NULL)) > 0)
+		;
+	if (sd_bus_get_timeout(watch_bus, &t) >= 0 && t != UINT64_MAX) {
+		struct timespec ts;
+		uint64_t now;
+
+		clock_gettime(CLOCK_MONOTONIC, &ts);
+		now = (uint64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+		*timeout_ms = t <= now ? 0 : (t - now) / 1000 >= INT_MAX ? INT_MAX : (int)((t - now + 999) / 1000);
+	}
+	r = sd_bus_get_events(watch_bus);
+	return r > 0 ? r : POLLIN;
+}
+
+static void bus_io(int fd, short revents, void *ud)
+{
+	int r;
+
+	while ((r = sd_bus_process(watch_bus, NULL)) > 0)
+		;
+	if (r < 0) {
+		logmsg("system bus: %s: no longer watching for bluetoothd", strerror(-r));
+		ev_del(fd);
+	}
+}
+#endif
+
+static void watch_backend(void)
+{
+#ifdef HAVE_SDBUS
+	if (sd_bus_open_system(&watch_bus) < 0) {
+		watch_bus = NULL;	/* no bus: no bluetoothd can come either */
+		return;
+	}
+	if (sd_bus_match_signal(watch_bus, NULL, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+				"NameOwnerChanged", on_name_owner, NULL) < 0) {
+		sd_bus_unref(watch_bus);
+		watch_bus = NULL;
+		return;
+	}
+	ev_add_prepared(sd_bus_get_fd(watch_bus), bus_prepare, bus_io, NULL);
+#endif
 }
 
 /* ---- the daemon ---- */
@@ -518,14 +670,19 @@ int serve_main(int argc, char **argv)
 	ev_add(sfd, POLLIN, on_signal, NULL);
 
 	peers_init(&env);
+	if (choose_backend() < 0 || (backend == BACKEND_OWN && own_start() < 0))
+		return 1;
 	links_start();
-	if (!opt.rfcomm)
-		logmsg("no transport to offer the console on (--no-rfcomm)");
+	watch_backend();
+	if (!opt.rfcomm && !opt.ble)
+		logmsg("no transport to offer the console on (--no-rfcomm, --no-ble)");
 	if (rfcomm_start() < 0)
 		return 1;
+	ble_start();
 	control_start();
-	logmsg("btconsole " VERSION ": the console%s, at most %d sessions, sessions run %s",
-	       opt.rfcomm ? " over RFCOMM" : "", opt.max_sessions, opt.command[0]);
+	logmsg("btconsole " VERSION ": the console%s%s, at most %d sessions, sessions run %s",
+	       opt.rfcomm ? " over RFCOMM" : "", opt.ble && backend == BACKEND_OWN ? (opt.rfcomm ? " and BLE" : " over BLE") : "",
+	       opt.max_sessions, opt.command[0]);
 
 	ev_run();
 
@@ -534,8 +691,11 @@ int serve_main(int argc, char **argv)
 	 * can be a supervisor's (runsv), which a kill(0) would take down too.
 	 */
 	peers_kill_all(SIGTERM);
+	ble_stop("stopping");
 	rfcomm_stop();
+	if (backend == BACKEND_OWN)
+		own_stop();
 	links_stop();
 	control_stop();
-	return 0;
+	return backend_changed ? 1 : 0;	/* a failure, for Restart=on-failure */
 }

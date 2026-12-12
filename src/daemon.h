@@ -6,12 +6,14 @@
 #ifndef BTCONSOLE_DAEMON_H
 #define BTCONSOLE_DAEMON_H
 
+#include <stdint.h>
 #include <stdio.h>
 #include <sys/types.h>
 
 #include "adapter.h"
 
 #define DEFAULT_CHANNEL		22
+#define DEFAULT_PSM		0xc3
 #define DEFAULT_MAX_SESSIONS	8
 #define MAX_SESSIONS_LIMIT	1000
 
@@ -31,11 +33,18 @@ struct options {
 	long idle_ms, first_input_ms;
 	/* RFCOMM */
 	int rfcomm, channel, sdp, connectable;
+	/* BLE: the L2CAP channel's PSM (0: none), the advertised name (NULL: the adapter's) */
+	int ble, psm;
+	const char *name;
 	/* the control socket */
 	const char *control, *control_group;
 };
 
 extern struct options opt;
+
+/* Chosen at startup: bluetoothd if it is on the system bus, else our own (own.c). */
+enum backend { BACKEND_OWN, BACKEND_BLUETOOTHD };
+extern enum backend backend;
 
 /* btconsole serve [options] [-- command]: argv[0] is "serve". */
 int serve_main(int argc, char **argv);
@@ -65,6 +74,29 @@ void rfcomm_stop(void);
 void rfcomm_reload(const struct options *old, say_fn say, void *ud);
 void rfcomm_status(say_fn say, void *ud);
 
+/* ---- BLE (ble.c) ---- */
+
+int ble_start(void);
+void ble_stop(const char *why);
+void ble_reload(const struct options *old, say_fn say, void *ud);
+void ble_status(say_fn say, void *ud);
+
+/* ---- the own backend (own.c; the rest is in own.h) ---- */
+
+int own_start(void);
+void own_stop(void);
+void own_reload(void);
+void own_status(say_fn say, void *ud);
+/* Pairing mode: open for secs (0, or -1 and why), stop, seconds left (0: closed). */
+int own_pair_open(unsigned secs, char *why, size_t len);
+void own_pair_stop(void);
+long own_pair_left(void);
+/* Unpair a device, ending its sessions and links: 1, or 0 if it isn't known. */
+int own_remove(const char *peer);
+/* The own backend's SDP server (sdp.c): add a record (a data element sequence), remove it. */
+uint32_t sdp_add(const uint8_t *seq, size_t len);
+void sdp_remove(uint32_t handle);
+
 /* ---- the control socket (control.c) ---- */
 
 int control_start(void);
@@ -73,5 +105,16 @@ void control_stop(void);
 const char *control_path(const char *given);
 /* The CLI: send one request, print the answer; the exit status. */
 int control_main(int argc, char **argv);
+/* To whoever asked for pairing mode: a line; final: and the window is closed. */
+void control_pair_event(int final, const char *fmt, const char *arg);
+/*
+ * A client's connection to the daemon, greeted and checked, with line sent: the fd, or -1 with
+ * errno (ENOENT: no daemon) or why. For the other commands that ask it (pairing, devices).
+ */
+int control_request(const char *given, const char *line, char *why, size_t len);
+/* One line of an answer, without its newline: its length, 0 at the end, -1 on error. */
+int control_read_line(int fd, char *buf, size_t len);
+/* Is a daemon running that owns the controller (the own backend)? Then it pairs and removes. */
+int control_own_backend(void);
 
 #endif

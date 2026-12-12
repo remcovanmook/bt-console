@@ -449,9 +449,20 @@ static void on_sdp(int fd, short revents, void *ud)
 	sdp_timer = ev_after(SDP_RETRY_MS / 2, sdp_try, NULL);
 }
 
+static uint32_t sdp_handle;	/* the record in our own SDP server (the own backend) */
+
 static void sdp_try(void *ud)
 {
 	sdp_timer = 0;
+	if (backend == BACKEND_OWN) {
+		uint8_t rec[sizeof(sdp_record)];
+
+		memcpy(rec, sdp_record, sizeof(rec));
+		rec[SDP_RECORD_CHANNEL] = opt.channel;
+		if ((sdp_handle = sdp_add(rec, sizeof(rec))))
+			logmsg("SDP: Serial Port record published for channel %u", opt.channel);
+		return;
+	}
 	if ((sdp_fd = sdp_publish(opt.channel)) < 0)
 		sdp_timer = ev_after(SDP_RETRY_MS, sdp_try, NULL);
 	else
@@ -463,6 +474,9 @@ static void sdp_off(void)
 	ev_cancel(sdp_timer);
 	sdp_timer = 0;
 	sdp_quiet = 0;
+	if (sdp_handle)
+		sdp_remove(sdp_handle);
+	sdp_handle = 0;
 	if (sdp_fd < 0)
 		return;
 	ev_del(sdp_fd);
@@ -582,7 +596,7 @@ void rfcomm_reload(const struct options *old, say_fn say, void *ud)
 	}
 	if (!opt.sdp || opt.channel != old->channel)
 		sdp_off();
-	if (opt.sdp && sdp_fd < 0 && !sdp_timer)
+	if (opt.sdp && sdp_fd < 0 && !sdp_handle && !sdp_timer)
 		sdp_try(NULL);
 	if (opt.sdp != old->sdp || (opt.sdp && opt.channel != old->channel))
 		say(ud, "rfcomm: SDP record %s", opt.sdp ? "published again" : "withdrawn");
@@ -602,5 +616,5 @@ void rfcomm_status(say_fn say, void *ud)
 		return;
 	}
 	say(ud, "rfcomm channel=%d listening=%s sdp=%s connectable=%s", listening_channel, sk >= 0 ? "yes" : "no",
-	    !opt.sdp ? "off" : sdp_fd >= 0 ? "published" : "waiting", mfd >= 0 ? "managed" : "off");
+	    !opt.sdp ? "off" : sdp_fd >= 0 || sdp_handle ? "published" : "waiting", mfd >= 0 ? "managed" : "off");
 }

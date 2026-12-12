@@ -14,9 +14,9 @@
  * Paired devices are not marked trusted: btconsole doesn't need it, and trust would let them
  * use the box's other Bluetooth profiles (audio, input, ...) without asking.
  *
- * On a box that runs minigatt instead of bluetoothd, the window is minigatt's pairing mode, asked
- * for over its control socket (minigatt.h): the same policy, without D-Bus or an agent. Built
- * without D-Bus (no HAVE_SDBUS), only that.
+ * On a box without bluetoothd, the window is btconsole serve's pairing mode (its own backend),
+ * asked for over its control socket: the same policy, without D-Bus or an agent. Built without
+ * D-Bus (no HAVE_SDBUS), only that.
  */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -40,7 +40,7 @@
 #include <unistd.h>
 
 #include "bt.h"
-#include "minigatt.h"
+#include "daemon.h"
 #ifdef HAVE_SDBUS
 #include "sdbus.h"
 #else
@@ -76,7 +76,8 @@ struct pairing {
 	uint64_t window_end, hold_end;	/* CLOCK_MONOTONIC µs; 0: not running */
 	int button_fd, key;		/* key -1: any key on the device */
 	int mgmt_fd;			/* the kernel's management socket, to see pairings fail; or -1 */
-	int mg_fd;			/* while open under minigatt: its control connection; or -1 */
+	int mg_fd;			/* while open under btconsole serve: its control connection; or -1 */
+	int mg_closed;			/* and btconsole serve closed it itself */
 	char led[PATH_MAX];		/* /sys/class/leds/NAME, or "" */
 	char led_trigger[64];
 	char led_brightness[16];
@@ -361,8 +362,15 @@ static void close_window(struct pairing *p, const char *why)
 		return;
 	p->open = 0;
 	if (p->mg_fd >= 0) {
-		close(p->mg_fd);	/* which closes minigatt's pairing mode, if it is still open */
+		close(p->mg_fd);
 		p->mg_fd = -1;
+		if (!p->mg_closed) {	/* closing the connection leaves it open: close it */
+			char why2[160];
+			int fd = control_request(NULL, "pair stop\n", why2, sizeof(why2));
+
+			if (fd >= 0)
+				close(fd);
+		}
 		goto closed;
 	}
 #ifdef HAVE_SDBUS
@@ -392,13 +400,14 @@ static void open_window(struct pairing *p)
 
 	if (p->open)
 		return;
-	if (mg_running()) {
-		char line[32], answer[64];
+	if (control_own_backend()) {
+		char line[32], answer[160] = "";
 
 		snprintf(line, sizeof(line), "pair %u\n", p->window);
-		p->mg_fd = mg_request(line);
-		if (p->mg_fd < 0 || mg_read_line(p->mg_fd, answer, sizeof(answer)) <= 0 || strncmp(answer, "open", 4)) {
-			plog("minigatt: %s", p->mg_fd < 0 ? "no answer" : answer[0] ? answer : "no answer");
+		p->mg_fd = control_request(NULL, line, answer, sizeof(answer));
+		p->mg_closed = 0;
+		if (p->mg_fd < 0 || control_read_line(p->mg_fd, answer, sizeof(answer)) <= 0 || strncmp(answer, "open", 4)) {
+			plog("btconsole serve: %s", answer[0] ? answer : "no answer");
 			if (p->mg_fd >= 0)
 				close(p->mg_fd);
 			p->mg_fd = -1;
@@ -409,11 +418,11 @@ static void open_window(struct pairing *p)
 		p->open = 1;
 		p->window_end = now_us() + (uint64_t)p->window * 1000000;
 		led_blink(p);
-		plog("open (minigatt) for %us: pair from the other device now", p->window);
+		plog("open (btconsole serve) for %us: pair from the other device now", p->window);
 		return;
 	}
 	if (!p->bus) {
-		plog(HAVE_BLUETOOTHD ? "neither bluetoothd nor minigatt is running" : "minigatt isn't running");
+		plog(HAVE_BLUETOOTHD ? "neither bluetoothd nor btconsole serve is running" : "btconsole serve isn't running");
 		if (p->once)
 			quit(p, 1);
 		return;
@@ -572,7 +581,7 @@ static void on_mgmt(struct pairing *p)
 		int paired = 0;
 
 		if (ev != MGMT_EV_AUTH_FAILED || n < 6 + 8 || !p->open || !p->bus || p->mg_fd >= 0)
-			continue;	/* under minigatt, it says so itself (on_minigatt) */
+			continue;	/* under btconsole serve, it says so itself (on_minigatt) */
 		snprintf(addr, sizeof(addr), "%02X:%02X:%02X:%02X:%02X:%02X", a[5], a[4], a[3], a[2], a[1], a[0]);
 		snprintf(path, sizeof(path), "/org/bluez/hci%u/dev_%02X_%02X_%02X_%02X_%02X_%02X", index,
 			 a[5], a[4], a[3], a[2], a[1], a[0]);
@@ -588,22 +597,25 @@ static void on_mgmt(struct pairing *p)
 }
 #endif
 
-/* What minigatt says while its pairing mode is open. */
+/* What btconsole serve says while its pairing mode is open. */
 static void on_minigatt(struct pairing *p)
 {
 	char line[64];
-	int n = mg_read_line(p->mg_fd, line, sizeof(line));
+	int n = control_read_line(p->mg_fd, line, sizeof(line));
 
+	if (n > 0 && (!strncmp(line, "paired ", 7) || !strncmp(line, "closed", 6)))
+		p->mg_closed = 1;
 	if (n > 0 && !strncmp(line, "refused ", 8)) {
-		plog("%s tried to pair, but is paired here already, and minigatt doesn't pair again: "
+		plog("%s tried to pair, but is paired here already, and isn't paired again: "
 		     "\"btconsole devices remove %s\" first, then pair", line + 8, line + 8);
 	} else if (n > 0 && !strncmp(line, "paired ", 7)) {
 		plog("paired with %s", line + 7);
 		close_window(p, "device paired");
-	} else if (n > 0 && !strncmp(line, "closed ", 7)) {
-		close_window(p, line + 7);
+	} else if (n > 0 && !strncmp(line, "closed", 6)) {
+		close_window(p, line[6] ? line + 7 : "closed");
 	} else if (n <= 0) {
-		close_window(p, "minigatt went away");
+		p->mg_closed = 1;
+		close_window(p, "btconsole serve went away");
 	}
 }
 
@@ -932,10 +944,10 @@ int pairing_main(int argc, char **argv)
 	sigprocmask(SIG_BLOCK, &sigs, NULL);
 	sfd = signalfd(-1, &sigs, SFD_CLOEXEC);
 
-	/* without a system bus there is no bluetoothd either: minigatt, then, or nothing */
+	/* without a system bus there is no bluetoothd either: btconsole serve, then, or nothing */
 	r = BUS(sd_bus_open_system(&p.bus), -ENOSYS);
-	if (r < 0 && !mg_running()) {
-		plog(HAVE_BLUETOOTHD ? "system bus: %s" : "minigatt isn't running%.0s", strerror(-r));
+	if (r < 0 && !control_own_backend()) {
+		plog(HAVE_BLUETOOTHD ? "system bus: %s" : "btconsole serve isn't running%.0s", strerror(-r));
 		return 1;
 	}
 	if (r < 0) {

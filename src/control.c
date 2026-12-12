@@ -8,7 +8,11 @@
  *   version            btconsole vX.Y.Z
  *   status             the transports and the sessions
  *   reload             "reloaded" and a line per change, or "error ...": the configuration again
- *   drop ADDRESS       "dropped ADDRESS sessions=N": that device's sessions end
+ *   drop ADDRESS       "dropped ADDRESS sessions=N": that device's sessions and links end
+ *   pair [SECONDS]     "open", "refused ADDRESS" for a device paired already, then "paired
+ *                      ADDRESS" or "closed WHY"; the connection stays open until then
+ *   pair stop          "closed"
+ *   remove ADDRESS     "removed ADDRESS" or "unknown ADDRESS"
  *
  * Root may ask everything; the group --control-group names may ask for version and status.
  */
@@ -58,6 +62,7 @@ static char sock_path[108];
 static struct client {
 	int fd;			/* -1: free */
 	int root, status;	/* may ask everything; may ask for the status */
+	int pair;		/* waits for pairing mode's events */
 	unsigned timer;
 	size_t n;
 	char buf[256];
@@ -118,7 +123,12 @@ static void request(struct client *c, char *line)
 		say(c, "btconsole " VERSION);
 	} else if (!strcmp(line, "status") && c->status) {
 		say(c, "btconsole " VERSION " pid=%d", (int)getpid());
+		if (backend == BACKEND_OWN)
+			own_status(say, c);
+		else
+			say(c, "backend bluetoothd");
 		rfcomm_status(say, c);
+		ble_status(say, c);
 		peers_status(say, c);
 	} else if (!c->root && c->status) {
 		say(c, "error %s: only root may ask that", line);
@@ -138,8 +148,32 @@ static void request(struct client *c, char *line)
 		say(c, "dropped %s sessions=%d", arg, peers_drop(arg));
 	} else if (!strcmp(line, "drop")) {
 		say(c, "error drop: give a device's address");
-	} else if (!strcmp(line, "pair") || !strcmp(line, "remove")) {
-		say(c, "error %s: not through the daemon yet: btconsole %s", line, line[0] == 'p' ? "pairing" : "devices remove");
+	} else if ((!strcmp(line, "pair") || !strcmp(line, "remove")) && backend != BACKEND_OWN) {
+		say(c, "error %s: under bluetoothd, btconsole %s does it for now", line,
+		    line[0] == 'p' ? "pairing" : "devices remove");
+	} else if (!strcmp(line, "pair") && arg && !strcmp(arg, "stop")) {
+		if (!own_pair_left())
+			say(c, "closed not open");
+		else {
+			own_pair_stop();
+			say(c, "closed");
+		}
+	} else if (!strcmp(line, "pair")) {
+		unsigned secs = arg ? strtoul(arg, NULL, 10) : 120;
+		char why[128];
+
+		if (secs < 10 || secs > 3600)
+			say(c, "error pair: 10 to 3600 seconds");
+		else if (own_pair_open(secs, why, sizeof(why)) < 0)
+			say(c, "error pair: %s", why);
+		else {
+			say(c, "open");
+			c->pair = 1;	/* it hears how it ends */
+		}
+	} else if (!strcmp(line, "remove") && arg && str2ba(arg, &ba) == 0) {
+		say(c, "%s %s", own_remove(arg) ? "removed" : "unknown", arg);
+	} else if (!strcmp(line, "remove")) {
+		say(c, "error remove: give a device's address");
 	} else {
 		say(c, "error unknown request: %s", line);
 	}
@@ -154,7 +188,7 @@ static void on_client(int fd, short revents, void *ud)
 	if (n <= 0) {
 		if (n < 0 && errno == EAGAIN)
 			return;
-		client_close(c);
+		client_close(c);	/* a pair client too: pairing mode stays open */
 		return;
 	}
 	c->n += n;
@@ -169,9 +203,31 @@ static void on_client(int fd, short revents, void *ud)
 	*nl = 0;
 	if (nl > c->buf && nl[-1] == '\r')
 		nl[-1] = 0;
+	if (c->pair) {		/* waiting for pairing mode's events: nothing more to read */
+		c->n = 0;
+		return;
+	}
 	fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);	/* the answer goes out whole */
 	request(c, c->buf);
+	if (c->pair) {
+		ev_cancel(c->timer);
+		c->timer = 0;
+		c->n = 0;
+		return;
+	}
 	client_close(c);
+}
+
+void control_pair_event(int final, const char *fmt, const char *arg)
+{
+	int i;
+
+	for (i = 0; i < MAX_CLIENTS; i++)
+		if (clients[i].fd >= 0 && clients[i].pair) {
+			say(&clients[i], fmt, arg);
+			if (final)
+				client_close(&clients[i]);
+		}
 }
 
 static void on_client_timeout(void *ud)
@@ -217,7 +273,7 @@ static void on_listen(int fd, short revents, void *ud)
 		close(c);
 		return;
 	}
-	clients[i] = (struct client){ .fd = c, .root = cred.uid == 0 };
+	clients[i] = (struct client){ .fd = c, .root = cred.uid == 0, .pair = 0 };
 	clients[i].status = clients[i].root || in_group(cred.uid, cred.gid);
 	if (!clients[i].status) {
 		static const char msg[] = "error not allowed\n";
@@ -409,4 +465,70 @@ int control_main(int argc, char **argv)
 	if (f)
 		fclose(f);
 	return failed ? 1 : first ? 1 : 0;
+}
+
+int control_request(const char *given, const char *line, char *why, size_t len)
+{
+	struct sockaddr_un un = { .sun_family = AF_UNIX };
+	const char *path = control_path(given), *p;
+	char buf[256];
+	size_t got = 0;
+	int fd;
+
+	snprintf(un.sun_path, sizeof(un.sun_path), "%s", path);
+	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0 || connect(fd, (struct sockaddr *)&un, sizeof(un)) < 0) {
+		int e = errno;
+
+		snprintf(why, len, "%s: %s", path, strerror(e));
+		if (fd >= 0)
+			close(fd);
+		errno = e;
+		return -1;
+	}
+	/* the greeting, a byte at a time so that nothing after it is taken from the caller */
+	while (got < sizeof(buf) - 1 && read(fd, buf + got, 1) == 1 && buf[got] != '\n')
+		got++;
+	buf[got] = 0;
+	if (!(p = strstr(buf, " protocol ")) || atoi(p + 10) != PROTOCOL) {
+		snprintf(why, len, "%s: %s", path, !strncmp(buf, "error", 5) ? buf : "not a server this speaks with");
+		close(fd);
+		errno = EPROTO;
+		return -1;
+	}
+	if (write_all(fd, line, strlen(line)) < 0) {
+		snprintf(why, len, "%s: %s", path, strerror(errno));
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+/* A byte at a time: the answers are a few short lines, and a line mustn't swallow the next. */
+int control_read_line(int fd, char *buf, size_t len)
+{
+	size_t n = 0;
+	char c;
+	ssize_t r;
+
+	while ((r = read(fd, &c, 1)) == 1 && c != '\n')
+		if (n + 1 < len)
+			buf[n++] = c;
+	buf[n] = 0;
+	if (r < 0)
+		return -1;
+	return r == 0 && !n ? 0 : (int)n + (n == 0);	/* an empty line counts as one */
+}
+
+int control_own_backend(void)
+{
+	char why[160], line[256];
+	int fd = control_request(NULL, "status\n", why, sizeof(why)), own = 0;
+
+	if (fd < 0)
+		return 0;
+	while (!own && control_read_line(fd, line, sizeof(line)) > 0)
+		own = !strncmp(line, "backend own", 11);
+	close(fd);
+	return own;
 }

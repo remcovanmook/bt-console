@@ -1,0 +1,995 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * The own backend (docs/DESIGN.md, "The two backends"): with no bluetoothd, the daemon owns one
+ * controller through the kernel's management socket, as minigatt did:
+ *
+ * - settings, advertising, saying yes to pairings while pairing mode is open, and the keys, kept
+ *   where bluetoothd keeps them (opt.storage, /var/lib/bluetooth), so either can take over
+ * - the SDP server (sdp.c) and the GATT server on LE (gattd.c)
+ * - holding the RFCOMM channels of bluetoothd's profiles for a second, as bluetoothd does
+ *
+ * The kernel does HCI, L2CAP, RFCOMM and the pairing itself. links.c follows the links, for both
+ * backends.
+ */
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <endian.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "enrol.h"
+#include "ev.h"
+#include "link.h"
+#include "own.h"
+#include "peers.h"
+#include "util.h"
+
+#define MAX_KEYS		32
+
+unsigned own_index;
+bdaddr_t own_addr;
+char own_addr_str[18];
+const char *own_name;
+unsigned own_class;
+int own_ll_privacy;
+
+static int mgmt = -1;
+#define storage		opt.storage
+#define adapter_str	own_addr_str
+#define hci_index	own_index
+#define adapter		own_addr
+#define dev_class	own_class
+#define ll_privacy	own_ll_privacy
+
+/*
+ * ---- keys: bluetoothd's own files ----
+ *
+ * <storage>/<adapter>/<device>/info, a GLib key file, mode 0600 in 0700 directories, so that
+ * bluetoothd finds the bonds made here and the other way round. What bluetoothd writes (BlueZ
+ * src/adapter.c: store_link_key, store_ltk_group, store_longtermkey, store_irk) and reads back
+ * (get_key_info, get_ltk, get_irk_info):
+ *   [LinkKey] Key (32 hex digits, upper case), Type, PINLength
+ *   [LongTermKey]: the key for when the device is the peripheral ("central" in the kernel's event)
+ *   [PeripheralLongTermKey] and a copy as [SlaveLongTermKey], for older versions: when we are
+ *     Key, Authenticated, EncSize, EDiv, Rand (decimal)
+ *   [IdentityResolvingKey] Key
+ *   [General] AddressType=public|static: the type of the LE address the keys are for
+ * Everything else in the file (the device's name, its services, trust) is left as it is.
+ */
+
+struct link_key { uint8_t addr[7], type, val[16], pin_len; } __attribute__((packed));		/* 25 */
+struct ltk { uint8_t addr[7], type, central, enc_size; uint16_t ediv; uint64_t rand; uint8_t val[16]; } __attribute__((packed));	/* 36 */
+struct irk { uint8_t addr[7], val[16]; } __attribute__((packed));	/* 23 */
+
+static struct link_key lks[MAX_KEYS];
+static struct ltk ltks[MAX_KEYS];
+static struct irk irks[MAX_KEYS];
+static int n_lk, n_ltk, n_irk;
+
+static int unhex(const char *s, uint8_t *out, int n)
+{
+	int i;
+	unsigned v;
+
+	for (i = 0; i < n; i++) {
+		if (sscanf(s + 2 * i, "%2x", &v) != 1)
+			return -1;
+		out[i] = v;
+	}
+	return 0;
+}
+
+static const char *addr_str(const uint8_t *a, char *out)
+{
+	sprintf(out, "%02X:%02X:%02X:%02X:%02X:%02X", a[5], a[4], a[3], a[2], a[1], a[0]);
+	return out;
+}
+
+static void set_addr(uint8_t a[7], const char *str, int type)
+{
+	bdaddr_t b;
+
+	str2ba(str, &b);
+	memcpy(a, &b, 6);
+	a[6] = type;
+}
+
+static void info_path(const char *peer, char *out, size_t len, const char *file)
+{
+	snprintf(out, len, "%s/%s/%s%s%s", storage, adapter_str, peer, file ? "/" : "", file ? file : "");
+}
+
+/* One value of a device's info file. */
+static int info_get(const char *peer, const char *group, const char *key, char *out, size_t len)
+{
+	char path[512];
+
+	info_path(peer, path, sizeof(path), "info");
+	return keyfile_get(path, group, key, out, len);
+}
+
+/*
+ * Set one value, keeping the rest of the file: the key's line is replaced, or added at the end of
+ * its group, or the group is added at the end of the file. Written to a new file and renamed.
+ */
+static void info_set(const char *peer, const char *group, const char *key, const char *value)
+{
+	char path[512], tmp[520], line[1024], sect[64] = "";
+	size_t kl = strlen(key);
+	int done = 0, blank = 0, any = 0;
+	FILE *in, *out;
+	int fd;
+
+	snprintf(path, sizeof(path), "%s/%s", storage, adapter_str);
+	mkdir(storage, 0700);
+	mkdir(path, 0700);
+	info_path(peer, path, sizeof(path), NULL);
+	mkdir(path, 0700);
+	info_path(peer, path, sizeof(path), "info");
+	snprintf(tmp, sizeof(tmp), "%s.new", path);
+	/* 0600 from the start: the keys mustn't be readable for a moment (as an fd kept open) */
+	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	out = fd >= 0 ? fdopen(fd, "w") : NULL;
+	if (!out) {
+		logmsg("%s: %s", tmp, strerror(errno));
+		if (fd >= 0)
+			close(fd);
+		return;
+	}
+	fchmod(fd, 0600);	/* a .new left over from before, with other permissions */
+	in = fopen(path, "re");
+	while (in && fgets(line, sizeof(line), in)) {
+		line[strcspn(line, "\r\n")] = 0;
+		if (!line[0]) {		/* blank lines end a group: held back, to add to the group before them */
+			blank++;
+			continue;
+		}
+		if (line[0] == '[') {
+			if (!done && !strcmp(sect, group)) {
+				fprintf(out, "%s=%s\n", key, value);
+				done = 1;
+			}
+			sscanf(line, "[%63[^]]", sect);
+		} else if (!done && !strcmp(sect, group) && !strncmp(line, key, kl) && line[kl] == '=') {
+			snprintf(line, sizeof(line), "%s=%s", key, value);
+			done = 1;
+		}
+		for (; blank; blank--)
+			fputc('\n', out);
+		fprintf(out, "%s\n", line);
+		any = 1;
+	}
+	if (in)
+		fclose(in);
+	if (!done && !strcmp(sect, group))
+		fprintf(out, "%s=%s\n", key, value);
+	else if (!done)
+		fprintf(out, "%s[%s]\n%s=%s\n", any ? "\n" : "", group, key, value);
+	if (fclose(out) || rename(tmp, path) < 0)
+		logmsg("%s: %s", path, strerror(errno));
+}
+
+static void info_set_num(const char *peer, const char *group, const char *key, unsigned long long v)
+{
+	char s[24];
+
+	snprintf(s, sizeof(s), "%llu", v);
+	info_set(peer, group, key, s);
+}
+
+static void info_set_key(const char *peer, const char *group, const uint8_t *val)
+{
+	char s[33];
+	int i;
+
+	for (i = 0; i < 16; i++)
+		sprintf(s + 2 * i, "%02X", val[i]);
+	info_set(peer, group, "Key", s);
+}
+
+/* Are there keys for this device, for this kind of address (0: classic, else LE)? */
+static int has_keys(const char *peer, int type)
+{
+	char v[40];
+
+	if (!type)
+		return info_get(peer, "LinkKey", "Key", v, sizeof(v)) == 0;
+	return info_get(peer, "LongTermKey", "Key", v, sizeof(v)) == 0 ||
+	       info_get(peer, "PeripheralLongTermKey", "Key", v, sizeof(v)) == 0 ||
+	       info_get(peer, "SlaveLongTermKey", "Key", v, sizeof(v)) == 0;
+}
+
+/* The LE address type the kernel has for a device, for bluetoothd: it loads the keys under that type. */
+static void info_set_type(const char *peer, int type)
+{
+	if (type == BDADDR_LE_PUBLIC || type == BDADDR_LE_RANDOM)
+		info_set(peer, "General", "AddressType", type == BDADDR_LE_RANDOM ? "static" : "public");
+}
+
+static int load_ltk(const char *peer, const char *group, int type, int central)
+{
+	char key[40], v[32];
+	struct ltk *k = &ltks[n_ltk];
+
+	if (n_ltk == MAX_KEYS || info_get(peer, group, "Key", key, sizeof(key)) < 0 || strlen(key) < 32 ||
+	    unhex(key, k->val, 16) < 0)
+		return 0;
+	set_addr(k->addr, peer, type);
+	k->central = central;
+	k->type = info_get(peer, group, "Authenticated", v, sizeof(v)) < 0 ? 0 : atoi(v);
+	k->enc_size = info_get(peer, group, "EncSize", v, sizeof(v)) < 0 ? 16 : atoi(v);
+	k->ediv = htole16(info_get(peer, group, "EDiv", v, sizeof(v)) < 0 ? 0 : atoi(v));
+	k->rand = htole64(info_get(peer, group, "Rand", v, sizeof(v)) < 0 ? 0 : strtoull(v, NULL, 10));
+	n_ltk++;
+	return 1;
+}
+
+/* One device's keys, as bluetoothd's load_devices() takes them from its file. */
+static void load_device(const char *peer)
+{
+	char key[40], v[32];
+	int type = BDADDR_LE_PUBLIC;
+
+	if (info_get(peer, "General", "AddressType", v, sizeof(v)) == 0 && !strcmp(v, "static"))
+		type = BDADDR_LE_RANDOM;
+	if (n_lk < MAX_KEYS && info_get(peer, "LinkKey", "Key", key, sizeof(key)) == 0 && strlen(key) >= 32 &&
+	    unhex(key, lks[n_lk].val, 16) == 0) {
+		set_addr(lks[n_lk].addr, peer, BDADDR_BREDR);
+		lks[n_lk].type = info_get(peer, "LinkKey", "Type", v, sizeof(v)) < 0 ? 0 : atoi(v);
+		lks[n_lk].pin_len = info_get(peer, "LinkKey", "PINLength", v, sizeof(v)) < 0 ? 0 : atoi(v);
+		n_lk++;
+	}
+	load_ltk(peer, "LongTermKey", type, 1);
+	if (!load_ltk(peer, "PeripheralLongTermKey", type, 0))
+		load_ltk(peer, "SlaveLongTermKey", type, 0);
+	if (n_irk < MAX_KEYS && info_get(peer, "IdentityResolvingKey", "Key", key, sizeof(key)) == 0 &&
+	    strlen(key) >= 32 && unhex(key, irks[n_irk].val, 16) == 0)
+		set_addr(irks[n_irk++].addr, peer, type);
+}
+
+static void load_keys(void)
+{
+	char dir[512];
+	struct dirent *e;
+	DIR *d;
+
+	n_lk = n_ltk = n_irk = 0;
+	snprintf(dir, sizeof(dir), "%s/%s", storage, adapter_str);
+	d = opendir(dir);
+	if (!d)
+		return;		/* no device has paired with this adapter yet */
+	while ((e = readdir(d)))
+		if (strlen(e->d_name) == 17 && e->d_name[2] == ':')
+			load_device(e->d_name);
+	closedir(d);
+}
+
+/*
+ * What the kernel called the devices that connected lately, for the Name in a bonded device's
+ * file: written when it differs, as bluetoothd's btd_device_device_set_name() does. An LE link
+ * brings no name (bluetoothd reads it over GATT, profiles/gap); a classic one does.
+ */
+static struct { char peer[18], name[64]; } names[8];
+static int next_name;
+
+static void store_name(const char *peer)
+{
+	char v[64];
+	int i, had = info_get(peer, "General", "Name", v, sizeof(v)) == 0;
+
+	for (i = next_name + 7; i > next_name - 1; i--)	/* the latest first */
+		if (!strcmp(names[i % 8].peer, peer) && names[i % 8].name[0]) {
+			if (!had || strcmp(v, names[i % 8].name))
+				info_set(peer, "General", "Name", names[i % 8].name);
+			return;
+		}
+}
+
+/* ---- the management socket ---- */
+
+/* ---- the management socket ---- */
+
+struct mgmt_hdr { uint16_t opcode, index, len; } __attribute__((packed));
+
+static void mgmt_send(uint16_t op, const void *data, size_t len)
+{
+	uint8_t buf[1024];
+	struct mgmt_hdr h = { htole16(op), htole16(hci_index), htole16(len) };
+
+	memcpy(buf, &h, 6);
+	if (len)
+		memcpy(buf + 6, data, len);
+	if (write(mgmt, buf, 6 + len) < 0)
+		logmsg("mgmt 0x%04x: %s", op, strerror(errno));
+}
+
+static long pair_until;
+static void pairing_done(const char *who);
+
+static int adapter_added;	/* Index Added for ours: set it up (again) */
+
+/*
+ * The links that are up, address and type: some kernels (Rockchip's 6.1, with an RTL8822CS)
+ * send Device Connected again for a link already up, dozens of times; log it once.
+ */
+static struct { uint8_t addr[7]; int up; } links[16];
+
+/* Note a link up (up 1) or down (0); whether that is news. */
+static int link_change(const uint8_t *addr, int up)
+{
+	int i, free = -1;
+
+	for (i = 0; i < 16; i++) {
+		if (links[i].up && !memcmp(links[i].addr, addr, 7)) {
+			links[i].up = up;
+			return !up;
+		}
+		if (!links[i].up && free < 0)
+			free = i;
+	}
+	if (up && free >= 0) {
+		memcpy(links[free].addr, addr, 7);
+		links[free].up = 1;
+	}
+	return up;
+}
+
+/* The shortest payload of an event mgmt_event reads, by what it reads. */
+static size_t mgmt_event_min(unsigned ev)
+{
+	switch (ev) {
+	case 0x0009: return 26;		/* hint, address (7), type, key (16), PIN length */
+	case 0x000a: return 1 + sizeof(struct ltk);
+	case 0x000b: return 13;		/* address (7), flags (4), EIR length (2) */
+	case 0x000c: return 7;		/* address (7), reason */
+	case 0x000e: return 7;		/* address (7), secure */
+	case 0x000f: return 12;		/* address (7), hint, value (4) */
+	case 0x0010: return 7;
+	case 0x0011: return 8;		/* address (7), status */
+	case 0x0018: return 30;		/* hint, private address (6), identity address (7), key (16) */
+	default: return 0;
+	}
+}
+
+static void mgmt_event(const uint8_t *buf, ssize_t n)
+{
+	unsigned ev = buf[0] | buf[1] << 8, index = buf[2] | buf[3] << 8;
+	size_t plen = buf[4] | buf[5] << 8;
+	const uint8_t *p = buf + 6;
+	char who[18];
+
+	if (index != hci_index)
+		return;
+	/* the kernel sends whole events; this is so a short one can't read what an earlier one left */
+	if (n < 6 || 6 + plen > (size_t)n || plen < mgmt_event_min(ev))
+		return;
+	switch (ev) {
+	case 0x0004:	/* Index Added: after its driver's setup (firmware) is done, or bound again */
+		adapter_added = 1;
+		break;
+	case 0x0005:	/* Index Removed */
+		logmsg("hci%u: gone: waiting for it to come back", hci_index);
+		break;
+	case 0x000f: {	/* User Confirmation Request: address (7), "just works" hint, value */
+		/*
+		 * As bluetoothd's device_confirm_passkey(): a device that has keys already doesn't pair
+		 * again through "just works" (JustWorksRepairing = never); any other is the agent's to
+		 * decide, which is pairing mode's yes while it is open. Outside it there is no agent and
+		 * bluetoothd refuses (user_confirm_request_callback).
+		 */
+		int again = p[7] && has_keys(addr_str(p, who), p[6]);
+
+		logmsg("pairing: %s asks to pair: %s", who, again ? "refused: paired here already; \"btconsole devices remove\" it first" :
+		       pair_until ? "accepted (pairing mode)" : "refused: pairing mode is closed");
+		mgmt_send(again || !pair_until ? 0x001d : 0x001c, p, 7);
+		if (again)	/* so btconsole pairing can say what to do */
+			control_pair_event(0, "refused %s", who);
+		break;
+	}
+	case 0x000e:	/* PIN Code Request, User Passkey Request: a box with no keyboard can't */
+	case 0x0010:
+		logmsg("pairing: %s asks for a %s: refused", addr_str(p, who), ev == 0x000e ? "PIN" : "passkey");
+		mgmt_send(ev == 0x000e ? 0x0017 : 0x001f, p, 7);
+		break;
+	case 0x0009:	/* New Link Key: store hint, address, type, key, PIN length */
+		addr_str(p + 1, who);
+		logmsg("pairing: link key for %s (type %u)%s", who, p[8], p[0] ? ": stored" : "");
+		if (p[0]) {
+			info_set_key(who, "LinkKey", p + 9);
+			info_set_num(who, "LinkKey", "Type", p[8]);
+			info_set_num(who, "LinkKey", "PINLength", p[25]);
+			store_name(who);
+			pairing_done(who);
+		}
+		break;
+	case 0x000a: {	/* New Long Term Key: store hint, then a struct ltk */
+		const struct ltk *k = (const struct ltk *)(p + 1);
+		const char *groups[] = { k->central ? "LongTermKey" : "PeripheralLongTermKey",
+					 k->central ? NULL : "SlaveLongTermKey" };
+		/* a key for a private address is of no use later (bluetoothd: new_long_term_key_callback) */
+		int keep = p[0] && !(k->addr[6] == BDADDR_LE_RANDOM && (k->addr[5] & 0xc0) != 0xc0), i;
+
+		addr_str(k->addr, who);
+		logmsg("pairing: long-term key for %s (type %u, %s)%s", who, k->type, k->central ? "central" : "peripheral",
+		       keep ? ": stored" : "");
+		for (i = 0; keep && i < 2 && groups[i]; i++) {
+			info_set_key(who, groups[i], k->val);
+			info_set_num(who, groups[i], "Authenticated", k->type);
+			info_set_num(who, groups[i], "EncSize", k->enc_size);
+			info_set_num(who, groups[i], "EDiv", le16toh(k->ediv));
+			info_set_num(who, groups[i], "Rand", le64toh(k->rand));
+		}
+		if (keep) {
+			info_set_type(who, k->addr[6]);
+			store_name(who);
+			pairing_done(who);
+		}
+		break;
+	}
+	case 0x0018:	/* New IRK: store hint, the private address it used, then identity address and key */
+		addr_str(p + 7, who);
+		logmsg("pairing: identity key for %s%s", who, p[0] ? ": stored" : "");
+		if (p[0]) {
+			info_set_key(who, "IdentityResolvingKey", p + 14);
+			info_set_type(who, p[13]);
+		}
+		break;
+	case 0x0011:
+		addr_str(p, who);
+		logmsg("pairing: %s failed (status 0x%02x)", who, p[7]);
+		break;
+	case 0x000b: {	/* Device Connected: address, flags (4), EIR length (2), EIR */
+		int end = 13 + (p[11] | p[12] << 8), i;
+
+		addr_str(p, who);
+		if (link_change(p, 1))
+			logmsg("%s: link up (%s)", who, p[6] ? "LE" : "classic");
+		for (i = 13; i + 1 < end && (size_t)end <= plen && p[i]; i += p[i] + 1)
+			if (p[i + 1] == 0x09 && i + p[i] < end) {	/* its complete name */
+				snprintf(names[next_name].peer, 18, "%s", who);
+				snprintf(names[next_name].name, sizeof(names[0].name), "%.*s", p[i] - 1, (const char *)p + i + 2);
+				next_name = (next_name + 1) % 8;
+			}
+		if (has_keys(who, 0) || has_keys(who, 1))
+			store_name(who);
+		break;
+	}
+	case 0x000c:
+		addr_str(p, who);
+		link_change(p, 0);
+		logmsg("%s: link down", who);
+		break;
+	}
+}
+
+static uint8_t mgmt_rsp[512];	/* the last command's return parameters */
+
+/* Send a command and wait for its answer; what else arrives meanwhile is handled. The status, or -1. */
+
+static int mgmt_cmd(uint16_t op, const void *data, size_t len, const char *what)
+{
+	uint8_t buf[1024];
+	struct pollfd p = { .fd = mgmt, .events = POLLIN };
+	ssize_t n;
+
+	mgmt_send(op, data, len);
+	while (poll(&p, 1, 3000) > 0) {
+		n = read(mgmt, buf, sizeof(buf));
+		if (n < 9)
+			continue;
+		if ((buf[0] | buf[1] << 8) <= 2 && (buf[6] | buf[7] << 8) == op) {
+			if (buf[8] && what)	/* NULL: a failure is expected */
+				logmsg("%s: status 0x%02x", what, buf[8]);
+			memset(mgmt_rsp, 0, sizeof(mgmt_rsp));
+			memcpy(mgmt_rsp, buf + 9, n - 9 > (ssize_t)sizeof(mgmt_rsp) ? sizeof(mgmt_rsp) : (size_t)(n - 9));
+			return buf[8];
+		}
+		mgmt_event(buf, n);
+	}
+	logmsg("%s: no answer", what ? what : "mgmt");
+	return -1;
+}
+
+static void advertise(int discoverable);
+
+static int mgmt_open(void)
+{
+	struct sockaddr_hci a = { .hci_family = AF_BLUETOOTH, .hci_dev = HCI_DEV_NONE, .hci_channel = HCI_CHANNEL_CONTROL };
+
+	mgmt = socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC, BTPROTO_HCI);
+	if (mgmt < 0 || bind(mgmt, (struct sockaddr *)&a, sizeof(a)) < 0) {
+		logmsg("management socket: %s", strerror(errno));
+		if (mgmt >= 0)
+			close(mgmt);
+		mgmt = -1;
+		return -1;
+	}
+	return 0;
+}
+
+static int sc_supported;
+
+/*
+ * Wait until the kernel offers the adapter: systemd starts minigatt when the device appears,
+ * while its driver may still be loading firmware, and until that is done every command gets
+ * Invalid Index. bluetoothd waits for Index Added the same way. Then its address, as the kernel
+ * has it (the device's own may still read 00:00:00:00:00:00 at that point).
+ */
+static void adapter_wait(void)
+{
+	struct pollfd p = { .fd = mgmt, .events = POLLIN };
+	uint8_t buf[1024];
+	int st, said = 0;
+	ssize_t n;
+
+	/* Read Info: address (6), version, manufacturer (2), supported and current settings (4 each), class (3) */
+	while ((st = mgmt_cmd(0x0004, NULL, 0, NULL)) != 0) {
+		if (!said++)
+			logmsg("hci%u: not ready (status 0x%02x): waiting for it", hci_index, st < 0 ? 0xff : st);
+		adapter_added = 0;
+		while (!adapter_added && poll(&p, 1, 2000) > 0 && (n = read(mgmt, buf, sizeof(buf))) >= 6)
+			mgmt_event(buf, n);
+	}
+	adapter_added = 0;
+	memcpy(&adapter, mgmt_rsp, 6);
+	sc_supported = mgmt_rsp[10] >> 3 & 1;		/* supported setting 11 */
+	ll_privacy = mgmt_rsp[15] >> 6 & 1;		/* current setting 22, as populate_gap_service() asks */
+	dev_class = mgmt_rsp[17] | mgmt_rsp[18] << 8 | mgmt_rsp[19] << 16;
+	if (said)
+		logmsg("hci%u: ready", hci_index);
+}
+
+/*
+ * Keys, settings, the advertisement, then power: in bluetoothd's order, so an adapter that comes
+ * up powered off has them all before it goes on. It is never powered off here: some controllers
+ * (an RTL8822CS on UART) lose the firmware patch their driver loaded when they are, and run
+ * their ROM code after.
+ */
+static void adapter_setup(void)
+{
+	uint8_t on = 1, off = 0, io = 3, buf[1024], name[260];
+
+	buf[0] = 0;	/* no debug keys */
+	buf[1] = n_lk; buf[2] = 0;
+	memcpy(buf + 3, lks, n_lk * sizeof(lks[0]));
+	mgmt_cmd(0x0012, buf, 3 + n_lk * sizeof(lks[0]), "load link keys");
+	buf[0] = n_ltk; buf[1] = 0;
+	memcpy(buf + 2, ltks, n_ltk * sizeof(ltks[0]));
+	mgmt_cmd(0x0013, buf, 2 + n_ltk * sizeof(ltks[0]), "load long-term keys");
+	buf[0] = n_irk; buf[1] = 0;
+	memcpy(buf + 2, irks, n_irk * sizeof(irks[0]));
+	mgmt_cmd(0x0030, buf, 2 + n_irk * sizeof(irks[0]), "load identity keys");
+	logmsg("keys loaded: %d link keys, %d long-term keys, %d identity keys", n_lk, n_ltk, n_irk);
+
+	mgmt_cmd(0x000b, &on, 1, "simple pairing");
+	mgmt_cmd(0x000d, &on, 1, "low energy");
+	if (sc_supported)	/* bluetoothd's SecureConnections = on */
+		mgmt_cmd(0x002d, &on, 1, "secure connections");
+	mgmt_cmd(0x0007, opt.rfcomm && opt.connectable ? &on : &off, 1, opt.rfcomm && opt.connectable ? "connectable" : "connectable off");
+	/* not pairable but in pairing mode: bluetoothd's Pairable=false, which leaves bondable off */
+	mgmt_cmd(0x0009, &off, 1, "bondable off");
+	mgmt_cmd(0x0006, (uint8_t[3]){ 0 }, 3, "discoverable off");
+	mgmt_cmd(0x0018, &io, 1, "io capability");
+	memset(name, 0, sizeof(name));
+	snprintf((char *)name, 249, "%s", own_name);	/* no short name, as bluetoothd's set_name() */
+	mgmt_cmd(0x000f, name, sizeof(name), "name");
+
+	buf[0] = 0;
+	mgmt_cmd(0x003f, buf, 1, NULL);	/* whatever bluetoothd left, if anything */
+	advertise(pair_until != 0);
+	mgmt_cmd(0x0005, &on, 1, "power on");
+}
+
+/*
+ * The advertisement bluetoothd makes of bleconsole serve's (Type peripheral, the service's UUID,
+ * Includes local-name): the UUID alone, and flags connectable, discoverable while the adapter is,
+ * and local name (0x40), with which the kernel puts the adapter's name in the scan response,
+ * shortened if it doesn't fit (advertising.c: get_adv_flags(), generate_scan_rsp()).
+ */
+static void advertise(int discoverable)
+{
+	uint8_t buf[11 + 18 + 31] = { 1, 0x01 | (discoverable ? 0x02 : 0) | 0x40, 0, 0, 0, 0, 0, 0, 0, 18, 0,
+				      17, 0x07, 0x9e, 0xca, 0xdc, 0x24, 0x0e, 0xe5, 0xa9, 0xe0, 0x93, 0xf3, 0xa3, 0xb5,
+				      0x01, 0x00, 0x40, 0x6e };	/* instance 1, flags, ..., advert length 18: the UUID */
+	size_t len = 11 + 18, nl;
+
+	if (!gatt_service_is_on()) {	/* nothing to advertise: bluetoothd advertises only what is registered */
+		mgmt_cmd(0x003f, (uint8_t[1]){ 1 }, 1, NULL);
+		return;
+	}
+	/*
+	 * --name, bleconsole serve's LocalName: then bluetoothd puts it in the scan response itself,
+	 * shortened if it doesn't fit, and drops the local-name flag (generate_scan_rsp(), serialize_name())
+	 */
+	if (opt.name) {
+		nl = strlen(opt.name) > 29 ? 29 : strlen(opt.name);
+		buf[1] &= ~0x40;
+		buf[10] = nl + 2;
+		buf[len++] = nl + 1;
+		buf[len++] = nl < strlen(opt.name) ? 0x08 : 0x09;
+		memcpy(buf + len, opt.name, nl);
+		len += nl;
+	}
+	if (mgmt_cmd(0x003e, buf, len, "advertising") == 0)
+		logmsg("hci%u: advertising as %s%s", hci_index, opt.name ? opt.name : own_name,
+		       discoverable ? ", discoverable" : "");
+}
+
+/*
+ * ---- pairing mode ----
+ *
+ * The policy of btconsole pairing, without D-Bus: pairable (bondable) and discoverable for a
+ * while, the first device that pairs is accepted and closes it, a device with keys already is
+ * refused. Asked for on the control socket ("pair", control.c), which hears how it goes.
+ */
+static unsigned pair_timer;
+
+static void pairing_close(const char *why, const char *who)
+{
+	uint8_t off = 0;
+
+	if (!pair_until)
+		return;
+	pair_until = 0;
+	ev_cancel(pair_timer);
+	pair_timer = 0;
+	mgmt_cmd(0x0009, &off, 1, "bondable off");
+	mgmt_cmd(0x0006, (uint8_t[3]){ 0 }, 3, "discoverable off");
+	advertise(0);
+	logmsg("pairing mode closed (%s%s%s)", why, who ? " " : "", who ? who : "");
+	if (who)
+		control_pair_event(1, "paired %s", who);
+	else
+		control_pair_event(1, "closed %s", why);
+}
+
+static void pairing_done(const char *who)
+{
+	pairing_close("paired with", who);
+}
+
+static void pair_timeout(void *ud)
+{
+	pair_timer = 0;
+	pairing_close("timeout", NULL);
+}
+
+int own_pair_open(unsigned secs, char *why, size_t len)
+{
+	uint8_t on = 1, d[3] = { 1, secs & 0xff, secs >> 8 };
+
+	if (pair_until)
+		return snprintf(why, len, "pairing mode is open already"), -1;
+	if (mgmt < 0)
+		return snprintf(why, len, "no adapter"), -1;
+	pair_until = now_ms() + secs * 1000L;
+	pair_timer = ev_after(secs * 1000L, pair_timeout, NULL);
+	mgmt_cmd(0x0009, &on, 1, "bondable");
+	mgmt_cmd(0x0006, d, 3, "discoverable");	/* the kernel ends it itself after secs */
+	advertise(1);
+	logmsg("pairing mode open for %u s: pair from the other device now", secs);
+	return 0;
+}
+
+void own_pair_stop(void)
+{
+	pairing_close("as asked", NULL);
+}
+
+long own_pair_left(void)
+{
+	return pair_until ? pair_until - now_ms() : 0;
+}
+
+/* Take a group out of a key file, as device_remove_stored() does for the cache. */
+static void drop_groups(const char *path)
+{
+	char tmp[820], line[1024];
+	int skip = 0;
+	FILE *in = fopen(path, "re"), *out;
+
+	if (!in)
+		return;
+	snprintf(tmp, sizeof(tmp), "%s.new", path);
+	out = fopen(tmp, "we");
+	if (!out) {
+		fclose(in);
+		return;
+	}
+	fchmod(fileno(out), 0600);
+	while (fgets(line, sizeof(line), in)) {
+		if (line[0] == '[')
+			skip = !strncmp(line, "[ServiceRecords]", 16) || !strncmp(line, "[Attributes]", 12) ||
+			       !strncmp(line, "[Endpoints]", 11);
+		if (!skip)
+			fputs(line, out);
+	}
+	fclose(in);
+	if (fclose(out) == 0)
+		rename(tmp, path);
+}
+
+/* As bluetoothd's RemoveDevice, and btconsole devices remove's enrolment: 1, or 0 if unknown. */
+int own_remove(const char *peer)
+{
+	char path[512], file[800], v[8];
+	uint8_t cp[8];
+	struct dirent *e;
+	bdaddr_t ba;
+	DIR *d;
+	int type;
+
+	info_path(peer, path, sizeof(path), NULL);
+	if (str2ba(peer, &ba) < 0 || !(d = opendir(path)))
+		return 0;
+	peers_drop(peer);
+	/* the kernel forgets the keys of both kinds, and drops the device's links */
+	for (type = 0; type < 2; type++) {
+		memcpy(cp, &ba, 6);
+		cp[6] = type ? BDADDR_LE_PUBLIC : BDADDR_BREDR;
+		if (type && info_get(peer, "General", "AddressType", v, sizeof(v)) == 0 && !strcmp(v, "static"))
+			cp[6] = BDADDR_LE_RANDOM;
+		cp[7] = 1;
+		mgmt_cmd(0x001b, cp, 8, "unpair");
+	}
+	while ((e = readdir(d)))
+		if (e->d_name[0] != '.') {
+			snprintf(file, sizeof(file), "%s/%s", path, e->d_name);
+			unlink(file);
+		}
+	closedir(d);
+	rmdir(path);
+	snprintf(file, sizeof(file), "%s/%s/cache/%s", storage, adapter_str, peer);
+	drop_groups(file);
+	enrol_remove(peer);
+	load_keys();	/* so that keys loaded again after a reset don't bring it back */
+	logmsg("%s: removed", peer);
+	return 1;
+}
+
+/*
+ * ---- what isn't offered ----
+ *
+ * bluetoothd, asked for a profile it has but won't authorise for this device (no agent, not
+ * trusted), leaves the request pending and then refuses it (src/profile.c ext_auth(),
+ * profiles/audio/{avctp,a2dp}.c auth_cb()). In the capture: RFCOMM channel 7 got no answer for 207
+ * ms, then DM; PSM 23 and 25 got "pending, authorisation pending", then "refused, security block".
+ * Meanwhile channel 22 opened. A Mac that remembers the box's audio services asks for them first,
+ * and drops the whole link if one is refused at once (the kernel's answer when nobody listens),
+ * or before it has asked for what it came for: it asks about 250 ms apart and opens channel 22
+ * last, while the others are still pending. bluetoothd's refusals came when it got round to its
+ * queued authorisations, all at once and after channel 22 was open, not after a fixed time. A
+ * second outlasts the Mac's round (tested: 200 ms doesn't, and the Mac gives up).
+ * Deferred setup gives bluetoothd's answers: the kernel says "pending" itself, and closing the
+ * socket before accepting it sends DM. Held: the channels of BlueZ's own profile table
+ * (src/profile.c *_DEFAULT_CHANNEL); one that something else has bound already is left to it.
+ */
+#define BT_DEFER_SETUP		7
+#define HOLD_MS			1000
+
+static const uint8_t held_channels[] = { 1, 3, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17 };
+/*
+ * Not held: AVCTP (23) and AVDTP (25). bluetoothd answers them "pending", then "security block",
+ * but a Mac held there for a second never opened channel 22, while one turned away at once ("PSM
+ * not supported", as on a box whose bluetoothd has no audio) went straight on to it.
+ */
+
+#define MAX_HOLDS	16	/* listeners for what is held and refused */
+#define MAX_HELD	16
+static struct { int fd; unsigned channel; } holds[MAX_HOLDS];
+static struct { int fd; unsigned timer; } held[MAX_HELD];
+static int n_holds;
+
+static void hold_expire(void *ud)
+{
+	int k = (int)(intptr_t)ud;
+
+	close(held[k].fd);	/* the kernel refuses it */
+	held[k].fd = -1;
+	held[k].timer = 0;
+}
+
+static void on_hold(int fd, short revents, void *ud)
+{
+	int i = (int)(intptr_t)ud, s = accept4(fd, NULL, NULL, SOCK_CLOEXEC), k;
+
+	if (s < 0)
+		return;
+	for (k = 0; k < MAX_HELD && held[k].fd >= 0; k++)
+		;
+	if (k == MAX_HELD) {
+		close(s);
+		return;
+	}
+	logmsg("RFCOMM channel %u: held, refused in %d ms, as bluetoothd does", holds[i].channel, HOLD_MS);
+	held[k].fd = s;
+	held[k].timer = ev_after(HOLD_MS, hold_expire, (void *)(intptr_t)k);
+}
+
+static void hold_listen(void)
+{
+	int defer = 1, fd;
+	size_t i;
+
+	for (i = 0; i < MAX_HELD; i++)
+		held[i].fd = -1;
+	for (i = 0; i < sizeof(held_channels) && n_holds < MAX_HOLDS; i++) {
+		struct sockaddr_rc a = { .rc_family = AF_BLUETOOTH, .rc_bdaddr = adapter, .rc_channel = held_channels[i] };
+
+		if (held_channels[i] == opt.channel)
+			continue;
+		fd = socket(AF_BLUETOOTH, SOCK_STREAM | SOCK_CLOEXEC, BTPROTO_RFCOMM);
+		if (fd < 0)
+			continue;
+		if (bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0 ||
+		    setsockopt(fd, SOL_BLUETOOTH, BT_DEFER_SETUP, &defer, sizeof(defer)) < 0 || listen(fd, 4) < 0) {
+			close(fd);
+			continue;
+		}
+		holds[n_holds].fd = fd;
+		holds[n_holds].channel = held_channels[i];
+		ev_add(fd, POLLIN, on_hold, (void *)(intptr_t)n_holds);
+		n_holds++;
+	}
+}
+
+static void hold_close(void)
+{
+	int i;
+
+	for (i = 0; i < n_holds; i++) {
+		ev_del(holds[i].fd);
+		close(holds[i].fd);
+	}
+	n_holds = 0;
+	for (i = 0; i < MAX_HELD; i++)
+		if (held[i].fd >= 0) {
+			ev_cancel(held[i].timer);
+			close(held[i].fd);
+			held[i].fd = -1;
+		}
+}
+
+/* --adapter: hciN, or an address; sets hci_index and adapter. */
+static int find_adapter(const char *want)
+{
+	struct hci_dev_info di;
+	bdaddr_t b;
+	int fd = socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC, BTPROTO_HCI), id, r = -1;
+	char *end;
+
+	if (fd < 0)
+		return -1;
+	for (id = 0; id < 32 && r < 0; id++) {
+		memset(&di, 0, sizeof(di));
+		di.dev_id = id;
+		if (ioctl(fd, HCIGETDEVINFO, &di) < 0)
+			continue;
+		if (!strncmp(want, "hci", 3) ? (strtoul(want + 3, &end, 10) == (unsigned)id && end > want + 3 && !*end)
+					      : (str2ba(want, &b) == 0 && !memcmp(&b, &di.bdaddr, 6))) {
+			hci_index = id;
+			adapter = di.bdaddr;
+			r = 0;
+		}
+	}
+	close(fd);
+	return r;
+}
+
+#undef adapter
+
+/* ---- the backend's entry points ---- */
+
+int own_info_get(const char *peer, const char *group, const char *key, char *out, size_t len)
+{
+	return info_get(peer, group, key, out, len);
+}
+
+void own_info_set_num(const char *peer, const char *group, const char *key, unsigned long long v)
+{
+	info_set_num(peer, group, key, v);
+}
+
+int own_has_keys(const char *peer, int type)
+{
+	return has_keys(peer, type);
+}
+
+int own_mgmt_cmd(uint16_t op, const void *data, size_t len, const char *what)
+{
+	return mgmt_cmd(op, data, len, what);
+}
+
+void own_advertise(void)
+{
+	advertise(pair_until != 0);
+}
+
+static void on_mgmt(int fd, short revents, void *ud)
+{
+	uint8_t buf[1024];
+	ssize_t n = read(mgmt, buf, sizeof(buf));
+
+	if (n >= 6)
+		mgmt_event(buf, n);
+	if (adapter_added) {	/* bound again, or out of a reset: it has forgotten everything */
+		logmsg("hci%u: back: setting it up again", hci_index);
+		memset(links, 0, sizeof(links));
+		adapter_wait();
+		load_keys();
+		adapter_setup();
+	}
+}
+
+int own_start(void)
+{
+	static char name[249];
+	char path[600];
+
+	if (find_adapter(opt.adapter ? opt.adapter : "hci0") < 0) {
+		logmsg("own backend: no adapter %s", opt.adapter ? opt.adapter : "hci0");
+		return -1;
+	}
+	if (mgmt_open() < 0)
+		return -1;
+	adapter_wait();
+	ba2str(&own_addr, adapter_str);
+	/* the adapter's name as bluetoothd has it: the alias it stored, or the host's name */
+	snprintf(path, sizeof(path), "%s/%s/settings", storage, adapter_str);
+	if (keyfile_get(path, "General", "Alias", name, sizeof(name)) < 0 || !name[0])
+		gethostname(name, sizeof(name) - 1);
+	own_name = name;
+	load_keys();
+	adapter_setup();
+	gatt_build();
+	gatt_start();
+	sdp_start();
+	hold_listen();
+	ev_add(mgmt, POLLIN, on_mgmt, NULL);
+	logmsg("own backend: hci%u %s as \"%s\": GATT on LE, SDP on PSM 1", hci_index, adapter_str, own_name);
+	return 0;
+}
+
+void own_stop(void)
+{
+	if (mgmt < 0)
+		return;
+	pairing_close("stopping", NULL);
+	gatt_stop();
+	advertise(0);
+	sdp_stop();
+	hold_close();
+	ev_del(mgmt);
+	close(mgmt);
+	mgmt = -1;
+}
+
+/* After a reload: connectable follows RFCOMM, the advertisement the name. */
+void own_reload(void)
+{
+	uint8_t v = opt.rfcomm && opt.connectable;
+
+	if (mgmt < 0)
+		return;
+	mgmt_cmd(0x0007, &v, 1, "connectable");
+	advertise(pair_until != 0);
+}
+
+void own_status(say_fn say, void *ud)
+{
+	say(ud, "backend own adapter=hci%u address=%s name=%s keys=%d/%d/%d", hci_index, adapter_str, own_name,
+	    n_lk, n_ltk, n_irk);
+	if (pair_until)
+		say(ud, "pairing open left=%lds", (pair_until - now_ms() + 999) / 1000);
+	else
+		say(ud, "pairing closed");
+	gatt_status(say, ud);
+}
