@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * The own backend (docs/DESIGN.md, "The two backends"): with no bluetoothd, the daemon owns one
- * controller through the kernel's management socket, as minigatt did:
+ * controller through the kernel's management socket:
  *
  * - settings, advertising, saying yes to pairings while pairing mode is open, and the keys, kept
  *   where bluetoothd keeps them (opt.storage, /var/lib/bluetooth), so either can take over
@@ -518,7 +518,7 @@ static int mgmt_open(void)
 static int sc_supported;
 
 /*
- * Wait until the kernel offers the adapter: systemd starts minigatt when the device appears,
+ * Wait until the kernel offers the adapter: the daemon may start when the device appears,
  * while its driver may still be loading firmware, and until that is done every command gets
  * Invalid Index. bluetoothd waits for Index Added the same way. Then its address, as the kernel
  * has it (the device's own may still read 00:00:00:00:00:00 at that point).
@@ -595,7 +595,7 @@ static void adapter_setup(void)
 }
 
 /*
- * The advertisement bluetoothd makes of bleconsole serve's (Type peripheral, the service's UUID,
+ * The advertisement bluetoothd makes of the bluetoothd backend's (Type peripheral, the service's UUID,
  * Includes local-name): the UUID alone, and flags connectable, discoverable while the adapter is,
  * and local name (0x40), with which the kernel puts the adapter's name in the scan response,
  * shortened if it doesn't fit (advertising.c: get_adv_flags(), generate_scan_rsp()).
@@ -612,7 +612,7 @@ static void advertise(int discoverable)
 		return;
 	}
 	/*
-	 * --name, bleconsole serve's LocalName: then bluetoothd puts it in the scan response itself,
+	 * --name, the bluetoothd backend's LocalName: then bluetoothd puts it in the scan response itself,
 	 * shortened if it doesn't fit, and drops the local-name flag (generate_scan_rsp(), serialize_name())
 	 */
 	if (opt.name) {

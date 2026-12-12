@@ -104,7 +104,7 @@ int link_verdict(const struct link_info *li, char *what, size_t wlen, char *why,
 	if (li->encrypted < 0) {
 		snprintf(what, wlen, "encryption not known");
 		snprintf(why, ylen, "This client can't tell whether the connection is encrypted, and the far end "
-			 "doesn't say (a btconsole or bleconsole server does). Assume it isn't: don't type a "
+			 "doesn't say (a btconsole server does). Assume it isn't: don't type a "
 			 "password you use anywhere else.");
 		return LINK_UNSURE;
 	}

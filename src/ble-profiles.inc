@@ -3,7 +3,7 @@
  * characteristics a device has is used. Sources are in docs/BLE.md.
  */
 { "nus", "6e400001-b5a3-f393-e0a9-e50e24dcca9e", "6e400002-b5a3-f393-e0a9-e50e24dcca9e",
-  "6e400003-b5a3-f393-e0a9-e50e24dcca9e", 0, "Nordic UART Service: bleconsole serve, nRF5x, Adafruit Bluefruit, many others" },
+  "6e400003-b5a3-f393-e0a9-e50e24dcca9e", 0, "Nordic UART Service: btconsole serve, nRF5x, Adafruit Bluefruit, many others" },
 { "airconsole", "0f1e4b13-16d2-4396-bf25-000000000000", "0f1e4b13-16d2-4396-bf25-000000000001",
   "0f1e4b13-16d2-4396-bf25-000000000001", BLE_TELNET | BLE_WRITE_RSP | BLE_CHUNK_20, "Get Console Airconsole (LE, 2.0, Mini, TS)" },
 { "microchip", "49535343-fe7d-4ae5-8fa9-9fafd205e455", "49535343-8841-43f4-a8d4-ecbe34729bb3",

@@ -1,7 +1,7 @@
 #!/bin/sh
-# Static musl builds of btconsole, bleconsole and minigatt for many architectures, cross-compiled with zig.
-# Binaries land in dist/. They need nothing at runtime but the kernel's Bluetooth support and bluetoothd,
-# or minigatt in its place.
+# Static musl builds of btconsole and bleconsole for many architectures, cross-compiled with zig.
+# Binaries land in dist/. They need nothing at runtime but the kernel's Bluetooth support (and
+# bluetoothd, if the daemon is to work through it).
 #
 #   tools/cross-build.sh [NAME ...]      default: all of them
 #   ZIG="python3 -m ziglang" tools/cross-build.sh aarch64
@@ -12,7 +12,8 @@
 #   ZIG     the zig command (default: zig); "pip install ziglang" provides "python3 -m ziglang"
 #   DBUS    basu (default): every feature, with basu (sd-bus without systemd) linked in statically,
 #           built here from BASU_SRC (fetched at BASU_TAG if missing). Needs meson, ninja and gperf.
-#           0: no D-Bus features (no pairing mode, btconsole devices or name lookup), half the size.
+#           0: no D-Bus features (no bluetoothd backend, btconsole devices or name lookup under
+#           bluetoothd), half the size.
 set -eu
 
 ZIG=${ZIG:-zig}
@@ -142,9 +143,8 @@ echo "$TARGETS" | while read -r name target meson flags; do
 		CFLAGS="-Os ${WERROR:+-Werror}" LDFLAGS="-static -s" >/dev/null; then
 		mv btconsole "$out"
 		mv bleconsole "dist/bleconsole-linux-$name"
-		mv minigatt "dist/minigatt-linux-$name"
-		printf '%-9s %8s + %8s + %8s bytes  %s\n' "$name" "$(wc -c < "$out")" "$(wc -c < "dist/bleconsole-linux-$name")" \
-			"$(wc -c < "dist/minigatt-linux-$name")" "$target $flags"
+		printf '%-9s %8s + %8s bytes  %s\n' "$name" "$(wc -c < "$out")" "$(wc -c < "dist/bleconsole-linux-$name")" \
+			"$target $flags"
 	else
 		echo "$name: FAILED ($target $flags)" >&2
 		echo "$name" >> build/failed

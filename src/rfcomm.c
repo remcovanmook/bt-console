@@ -285,7 +285,7 @@ _Static_assert(sizeof(sdp_record) == 2 + 0x4c, "SDP record length");
 
 /*
  * Register the record with bluetoothd over its local SDP socket (bluetoothd --compat), or with
- * minigatt. It stays published as long as the returned socket is open. -1 on failure, said once:
+ * the own backend. It stays published as long as the returned socket is open. -1 on failure, said once:
  * serve tries again every SDP_RETRY_MS, quietly, until it works (sdp_quiet).
  */
 #define SDP_RETRY_MS	2000
@@ -301,7 +301,7 @@ static int sdp_publish(uint8_t channel)
 	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
 	if (fd < 0 || connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
 		if (!sdp_quiet++)
-			logmsg("no local SDP server yet (bluetoothd with --compat, or minigatt): %s; "
+			logmsg("no local SDP server yet (bluetoothd with --compat): %s; "
 			       "publishing the Serial Port record when there is one", strerror(errno));
 		if (fd >= 0)
 			close(fd);
@@ -434,7 +434,7 @@ static void connectable_off(void)
 
 static void sdp_try(void *ud);
 
-/* The SDP server's end: it hangs up when bluetoothd or minigatt stops, taking the record. */
+/* The SDP server's end: it hangs up when bluetoothd stops, taking the record. */
 static void on_sdp(int fd, short revents, void *ud)
 {
 	uint8_t junk[64];

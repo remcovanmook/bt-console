@@ -23,7 +23,7 @@
 
 /*
  * The console on an L2CAP channel (LE credit-based flow control) instead of the GATT service: a
- * stream as RFCOMM gives, with flow control, and a session for each connection. bleconsole serve
+ * stream as RFCOMM gives, with flow control, and a session for each connection. btconsole serve
  * names its PSM in a characteristic of its service, the UUID Apple defined for that; a client that
  * finds it opens the channel and leaves the service's notifications alone.
  */
@@ -44,7 +44,7 @@ void uuid_str(const uint8_t u[16], char buf[37]);
 extern const struct ble_profile ble_profiles[];
 extern const size_t ble_n_profiles;
 
-/* The service bleconsole serve offers: the Nordic UART Service, which every BLE terminal app knows. */
+/* The service btconsole serve offers: the Nordic UART Service, which every BLE terminal app knows. */
 #define BLE_SERVE_PROFILE	"nus"
 
 const struct ble_profile *ble_profile_named(const char *name);
@@ -110,17 +110,6 @@ int ble_scan(const char *adapter, int seconds, int all, struct ble_dev *devs, in
 int ble_find(const char *adapter, const char *who, int seconds, struct ble_dev *out);
 /* What bluetoothd knows about ADDRESS: 0 and *out, or -1. */
 int ble_known(const char *address, struct ble_dev *out);
-
-/* ---- the server (bleserve.c; only with HAVE_SDBUS) ---- */
-
-int ble_serve(int argc, char **argv);
-
-/*
- * The server's session process: relays between the session's stream socket and the two datagram
- * sockets that stand for the characteristics. Output goes out in packets of at most CHUNK bytes,
- * GAP_MS apart. Returns when either side closes.
- */
-void ble_bridge(int stream, int from_ble, int to_ble, size_t chunk, int gap_ms);
 
 /* hciN or an adapter's address -> its address; 0 or -1. */
 static inline int bt_adapter_address(const char *adapter, bdaddr_t *out)

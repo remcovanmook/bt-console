@@ -3,7 +3,7 @@
  * btconsole: a login console over Bluetooth RFCOMM, and a client for it.
  *
  *   btconsole serve [options] [-- command ...]   run the console server (as root)
- *   btconsole pairing [options]                   pairing mode, e.g. on a button press (pairing.c)
+ *   btconsole pairing --now                       ask the server to open pairing mode (pairing.c)
  *   btconsole devices [untrust|remove|enrol WHO]  paired devices, by name (devices.c)
  *   btconsole passkey set|clear|status            enrolment passkey (enrol.c)
  *   btconsole NAME|ADDRESS [channel]              connect to a console ("~." quits)
@@ -68,7 +68,7 @@ static void usage(FILE *f)
 		"       btconsole serve [options] [-- command ...]   run the server (btconsole serve --help)\n"
 		"       btconsole status | reload            ask the running server (root)\n"
 		"       btconsole drop NAME|ADDRESS          end that device's sessions on this server\n"
-		"       btconsole pairing [options]            pairing mode (btconsole pairing --help)\n"
+		"       btconsole pairing --now               open pairing mode (btconsole pairing --help)\n"
 		"       btconsole devices [untrust|remove|enrol ...] paired devices (btconsole devices --help)\n"
 		"       btconsole passkey set|clear|status     enrolment passkey for newly paired devices\n"
 		"\n"

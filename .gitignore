@@ -8,6 +8,5 @@ release/
 /bleconsole
 /macos/bleconsole
 /macos/.bleconsole.plist
-/minigatt
 /tests/kmsg-test
 /tests/kmsg-test.dSYM

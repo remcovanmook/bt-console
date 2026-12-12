@@ -36,6 +36,11 @@ struct options {
 	/* BLE: the L2CAP channel's PSM (0: none), the advertised name (NULL: the adapter's) */
 	int ble, psm;
 	const char *name;
+	/* pairing mode: the button (DEVICE[:KEY]) that opens it, held for hold_ms; an LED; the window */
+	const char *button, *led;
+	int grab;
+	long hold_ms;
+	unsigned pairing_window;
 	/* the control socket */
 	const char *control, *control_group;
 };
@@ -117,6 +122,19 @@ int own_remove(const char *peer);
 /* The own backend's SDP server (sdp.c): add a record (a data element sequence), remove it. */
 uint32_t sdp_add(const uint8_t *seq, size_t len);
 void sdp_remove(uint32_t handle);
+
+/* ---- pairing mode (pairing.c), on either backend ---- */
+
+void pairing_start(void);
+void pairing_end(void);
+void pairing_reload(const struct options *old, say_fn say, void *ud);
+void pairing_status(say_fn say, void *ud);
+/* The window: open for secs (0, or -1 and why), stop, seconds left (0: closed). */
+int pairing_open(unsigned secs, char *why, size_t len);
+void pairing_stop(void);
+long pairing_left(void);
+/* The backend closed the window (control_pair_event): the LED as it was. */
+void pairing_closed(void);
 
 /* ---- the control socket (control.c) ---- */
 

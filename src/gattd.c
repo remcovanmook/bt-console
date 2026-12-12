@@ -48,7 +48,7 @@ static int att_lfd = -1, att_br_lfd = -1;	/* LE; classic (PSM 31) */
  *   Generic Attribute, 10 handles: Service Changed and its CCC, Client Supported Features, Database
  *     Hash; the last two handles stay empty, they are for EATT (populate_gatt_service)
  *   Device Information, 3 handles: PnP ID (populate_devinfo_service)
- *   while bleconsole serve asks for it, the Nordic UART Service as bleconsole serve registers it:
+ *   while BLE is on, the Nordic UART Service as the bluetoothd backend registers it (bluez.c):
  *     where /var/lib/btconsole/ble-handle says bluetoothd put it, else at the first free handle; the
  *     RX, the L2CAP channel's PSM (unless --psm 0), TX with its CCC
  * With LL Privacy that is 0x0001-0x0007, 0x0008-0x0011, 0x0012-0x0014.
@@ -214,7 +214,7 @@ static int attr_value(const struct conn *c, int i, uint8_t *out)
 	case A_PNP:		/* source 2 (USB), 1d6b:0246, version 5.85: bluetoothd's default Device ID */
 		memcpy(out, "\x02\x6b\x1d\x46\x02\x55\x05", 7);
 		return 7;
-	case A_PSM:		/* bleconsole serve's flags are read and encrypt-read */
+	case A_PSM:		/* the bluetoothd backend's flags are read and encrypt-read */
 		if (c && !encrypted(c))
 			return -0x0f;
 		out[0] = psm & 0xff;
@@ -285,7 +285,7 @@ void gatt_build(void)
 	hash_table(0);
 }
 
-/* bleconsole serve's service, added to the table */
+/* the console's service, added to the table */
 static void nus_table(void)
 {
 	uint8_t u[16];
@@ -293,7 +293,7 @@ static void nus_table(void)
 	FILE *f;
 
 	nus_at = n_attr;
-	/* where bluetoothd put bleconsole serve's service on this box: it counts up at every registration */
+	/* where bluetoothd put the console's service on this box: it counts up at every registration */
 	f = fopen(HANDLE_FILE, "re");
 	if (f) {
 		if (fscanf(f, "%u", &h) != 1 || h > 0xff00)
@@ -301,7 +301,7 @@ static void nus_table(void)
 		fclose(f);
 	}
 	/*
-	 * In bluetoothd's order (5.85, from bleconsole serve's objects): RX, the PSM, TX and its CCC.
+	 * In bluetoothd's order (5.85, from the bluetoothd backend's objects): RX, the PSM, TX and its CCC.
 	 * A Mac that paired under bluetoothd uses the handles it cached, without discovering again.
 	 */
 	nus_uuid(u, 1);
@@ -517,7 +517,7 @@ static void att_pdu(struct conn *c, const uint8_t *p, ssize_t n)
 		vl = !a ? 0x01 : 0;
 		if (a && a->kind != A_SC_CCC && a->kind != A_CLI_FEAT && a->kind != A_TX_CCC && a->kind != A_RX)
 			vl = 0x03;
-		/* bleconsole serve's flags: encrypt-notify, encrypt-write */
+		/* the bluetoothd backend's flags: encrypt-notify, encrypt-write */
 		else if (a && (a->kind == A_TX_CCC || a->kind == A_RX) && !encrypted(c))
 			vl = 0x0f;	/* insufficient encryption: the client pairs, or encrypts */
 		else if (a && a->kind != A_RX && n < 4)

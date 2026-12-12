@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * One console session: the session command (a getty) on a pseudo-terminal, relayed to a connected
- * stream socket. btconsole serve hands it an RFCOMM socket; bleconsole serve a socket whose other
- * end is bridged to the GATT characteristics (blebridge.c). See docs/DESIGN.md.
+ * stream socket: an RFCOMM or L2CAP channel socket, or one whose other end the daemon bridges to
+ * the GATT service (gattd.c, bluez.c). See docs/DESIGN.md.
  */
 #define _GNU_SOURCE
 #include <errno.h>

@@ -1,4 +1,0 @@
-#!/bin/sh
-# to syslog (socklog on Void)
-command -v vlogger >/dev/null && exec vlogger -t bleconsole -p daemon
-exec logger -t bleconsole

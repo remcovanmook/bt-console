@@ -3,12 +3,12 @@
  * The bluetoothd backend (docs/DESIGN.md, "The two backends"): what is bluetoothd's goes through
  * it, on the system bus.
  *
- *  - The console's GATT service and its advertisement (GattManager1, LEAdvertisingManager1), as
- *    bleconsole serve offered them, at the same object paths and in the same order, so that
- *    bluetoothd gives them the handles a Mac remembers. A central that subscribes gets a session,
+ *  - The console's GATT service and its advertisement (GattManager1, LEAdvertisingManager1), at
+ *    fixed object paths and in a fixed order (RX, TX, the PSM), so that bluetoothd gives them the
+ *    handles a Mac remembers (and the own backend's table matches, gattd.c). A central that subscribes gets a session,
  *    bridged here between AcquireNotify's socket and WriteValue.
- *  - The pairing window: an Agent1 and the adapters' Pairable and Discoverable, as btconsole
- *    pairing did; and removing a device (RemoveDevice).
+ *  - The pairing window: an Agent1 and the adapters' Pairable and Discoverable; and removing a
+ *    device (RemoveDevice).
  *
  * Links, connectable and the SDP record stay on the kernel's sockets (links.c, rfcomm.c).
  *
@@ -57,7 +57,7 @@
 #define PSM_UUID	"abdd3056-28fa-441d-a470-55a75a52553a"
 
 #define MAX_ADAPTERS	8
-#define GAP_MS		8	/* between notifications: about what a link carries (see blebridge.c) */
+#define GAP_MS		8	/* between notifications: about what a link carries */
 #define LINGER_MS	400	/* after the session's last output, before its link is dropped */
 
 #ifndef STATE_DIR

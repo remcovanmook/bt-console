@@ -9,11 +9,35 @@ laptop$ btconsole nanopi
 nanopi login:
 ```
 
-The server runs on Linux. The client runs on Linux, macOS and Windows.
+The server runs on Linux, over Classic Bluetooth and [Bluetooth Low Energy](#bluetooth-low-energy). The clients run on Linux, macOS and Windows.
 
 Only devices you've paired get a prompt, and the link is encrypted. The client tells you how well, and warns you loudly when it isn't. [Security](#security) says what that covers and what it doesn't.
 
-**`bleconsole`** is the same for Bluetooth Low Energy: a terminal on BLE serial adapters (Airconsole LE, HM-10, anything with a Nordic UART Service), and the box's console for clients without RFCOMM, such as iPhones. It is installed alongside; see [Bluetooth Low Energy](#bluetooth-low-energy).
+## Quick start
+
+**1. On the box,** as root: install and start the server.
+
+```bash
+curl -fsSLO https://github.com/remcovanmook/bt-console/releases/latest/download/btconsole-install.ps1
+sudo bash btconsole-install.ps1
+```
+
+**2. On your computer:** the same two lines, with `bash btconsole-install.ps1` on macOS (add `-- --sdp` to the box's install above, if it runs BlueZ) or `sudo bash btconsole-install.ps1 -- --client` on Linux. Windows: see [Install](#install).
+
+**3. Pair,** once: open pairing mode on the box, then pair from your computer's Bluetooth settings within 2 minutes.
+
+```bash
+sudo btconsole pairing --now
+```
+
+**4. Connect:**
+
+```bash
+btconsole nanopi           # Classic Bluetooth: Linux, macOS, Windows
+bleconsole nanopi          # Bluetooth Low Energy: the same console
+```
+
+`~.` at the start of a line quits. Settings go in `/etc/btconsole/btconsole.conf`. The rest of this page is the detail.
 
 ## Install
 
@@ -26,7 +50,7 @@ curl -fsSLO https://github.com/remcovanmook/bt-console/releases/latest/download/
 sudo bash btconsole-install.ps1
 ```
 
-It installs `btconsole`, sets it up for the box's init system (systemd, OpenWrt, OpenRC, runit or sysvinit) and starts it. The box needs a Classic Bluetooth controller. If BlueZ (`bluetoothd`) is installed, btconsole uses it; if not, [minigatt](#without-bluez-minigatt) stands in for it, with no BlueZ or D-Bus to install.
+It installs `btconsole`, sets it up as one service for the box's init system (systemd, OpenWrt, OpenRC, runit or sysvinit) and starts it. The box needs a Bluetooth controller. If BlueZ (`bluetoothd`) runs, btconsole works through it; if not, it [owns the controller itself](#without-bluez), with no BlueZ or D-Bus to install.
 
 **On your computer**, the client:
 
@@ -38,7 +62,7 @@ It installs `btconsole`, sets it up for the box's init system (systemd, OpenWrt,
 
 **Notes:**
 - **The installer needs bash and openssl.** On OpenWrt: `opkg install bash openssl-util`; on Alpine: `apk add bash openssl`. Without `curl`, use `wget` for the first line.
-- **Connecting from a Mac:** macOS also needs the box to publish its Serial Port record. With BlueZ, install the server with `sudo bash btconsole-install.ps1 -- --sdp` (on systemd); minigatt always publishes it.
+- **Connecting from a Mac:** macOS also needs the box to publish its Serial Port record. With BlueZ, install the server with `sudo bash btconsole-install.ps1 -- --sdp` (on systemd); without BlueZ btconsole always publishes it.
 - **Windows** installs for your user only, no administrator needed. The client isn't code-signed, so Smart App Control blocks it.
 - **Packages:** each [release](https://github.com/remcovanmook/bt-console/releases) also has `.deb`, `.rpm` and Alpine `.apk` packages.
 - **Uninstall:** run the installer again with `-- --uninstall`. Your settings are kept.
@@ -78,13 +102,13 @@ connected to nanopi (AA:BB:CC:DD:EE:FF) channel 22 in 125 ms
 
 If the console doesn't answer, an SDP query says whether the box itself is there ("the box answers, but channel 22 doesn't"). Exit status 0 means a pong came back.
 
-**`btconsole --dmesg nanopi`** (or `-k`; `bleconsole` too, on Linux, macOS and Windows) starts with the kernel log the box has buffered, then carries on with the login prompt and new messages, when the box runs `btconsole serve --kmsg` (see [Settings](#settings)). It is meant for a box whose userspace is in trouble: login fails, the disk is full, the OOM killer is busy. Once you're logged in, `dmesg -w` does the same. A box without `--kmsg` ignores it; one older than the option takes it as typing at the login prompt.
+**`btconsole --dmesg nanopi`** (or `-k`; `bleconsole` too, on Linux, macOS and Windows) starts with the kernel log the box has buffered, then carries on with the login prompt and new messages, when the box runs `btconsole serve --kmsg` (see [Settings](#settings)). It is meant for a box whose userspace is in trouble: login fails, the disk is full, the OOM killer is busy. Once you're logged in, `dmesg -w` does the same. A box without `--kmsg` ignores it.
 
 **Nothing appears before the connection closes:** the box refused you, usually because this computer isn't paired with it. The box's log says why: `journalctl -u btconsole`, or `logread` on OpenWrt.
 
 ## Bluetooth Low Energy
 
-`bleconsole` comes with `btconsole` on every platform.
+The box offers the same console over BLE, for clients without RFCOMM such as iPhones. `bleconsole` is its client, installed with `btconsole` on every platform, and a terminal on BLE serial adapters (Airconsole LE, HM-10, anything with a Nordic UART Service).
 
 **A BLE serial adapter** on a switch's or router's console port:
 
@@ -95,11 +119,10 @@ bleconsole -b 115200 airconsole-4f # Airconsole: set the serial line's speed
 bleconsole --profiles              # the adapters it knows
 ```
 
-**The box's console over BLE**, next to or without `btconsole serve` (BlueZ 5.62 or later):
+**The box's console over BLE** is on by default, next to RFCOMM (with BlueZ, 5.62 or later; `no-ble` in the [settings](#settings) turns it off):
 
 ```bash
-sudo bash btconsole-install.ps1 -- --ble     # or: systemctl enable --now bleconsole
-sudo btconsole pairing --now                 # pairing, devices and the passkey are btconsole's
+sudo btconsole pairing --now                 # the same pairing, devices and passkey
 laptop$ bleconsole --encrypt nanopi          # the first time, to pair; then: bleconsole nanopi
 ```
 
@@ -107,31 +130,21 @@ A phone connects with any BLE terminal app that knows the Nordic UART Service, o
 
 ## Settings
 
-Options for the server go in:
-
-| Init system | File |
-|---|---|
-| systemd, sysvinit | `/etc/default/btconsole`: `BTCONSOLE_OPTS="--idle-timeout 15m"` |
-| OpenRC | `/etc/conf.d/btconsole` |
-| runit | `/etc/sv/btconsole/conf` |
-| OpenWrt | `uci set btconsole.main.opts='--idle-timeout 15m'; uci commit` |
-
-They can also go in `/etc/btconsole/btconsole.conf`, one a line by its long name without the dashes (`idle-timeout 15m`, `kmsg warn`, `command picocom -b 115200 /dev/ttyUSB0`); options on the command line win over the file. `btconsole serve --help` lists them. The ones you're most likely to want:
+Options for the server go in `/etc/btconsole/btconsole.conf`, on every init system: one a line, by its long name without the dashes (`idle-timeout 15m`, `kmsg warn`, `command picocom -b 115200 /dev/ttyUSB0`). The installed file lists the common ones, commented out. Options on `btconsole serve`'s command line win over the file. `btconsole serve --help` lists them all. The ones you're most likely to want:
 
 | Option | Default | What it does |
 |---|---|---|
 | `--adapter hciN` or `--adapter ADDRESS` | every adapter | Only this Bluetooth adapter. By address (`AA:BB:CC:DD:EE:FF`), it follows a USB dongle whatever `hciN` it gets, and the console listens on that adapter only. Without it, every adapter is used, including ones plugged in later. |
 | `--idle-timeout T` | off | Log a session out after `T` with no key pressed (`90`, `15m`, `1h`), with a warning a minute before. Output doesn't count, so a forgotten `top` doesn't keep a session open. |
 | `--first-input-timeout T` | `30s` | Drop a connection that sends no key at all within `T` of connecting, without a warning. `0` turns it off. |
-| `--kmsg` or `--kmsg=LEVEL` | off | Put the kernel log on the console, as a serial console with `console=ttyS0` would: at the login prompt, in a session, whoever is logged in. `LEVEL` and more urgent are shown: `emerg`, `alert`, `crit`, `err`, `warn`, `notice`, `info` (the default) or `debug`. A client gets new messages only; `btconsole --dmesg` asks for the buffered log first. **Any paired device sees the kernel log without logging in:** see [Security](#security). `bleconsole serve` takes it too. To watch without typing, set `--first-input-timeout 0` too, or press a key. |
+| `--kmsg` or `--kmsg=LEVEL` | off | Put the kernel log on the console, as a serial console with `console=ttyS0` would: at the login prompt, in a session, whoever is logged in. `LEVEL` and more urgent are shown: `emerg`, `alert`, `crit`, `err`, `warn`, `notice`, `info` (the default) or `debug`. A client gets new messages only; `btconsole --dmesg` asks for the buffered log first. **Any paired device sees the kernel log without logging in:** see [Security](#security). It is on every transport, BLE too. To watch without typing, set `--first-input-timeout 0` too, or press a key. |
 | `--channel N` | 22 | RFCOMM channel. |
-| `--max-sessions N` | 8 | Sessions open at once. |
+| `--max-sessions N` | 8 | Sessions open at once, on every transport together. |
+| `--no-ble`, `--psm`, `--name` | on, `0xc3`, the adapter's | The console over BLE: off, the L2CAP channel's PSM, the advertised name. |
 
-**Changing them while it runs:** `sudo btconsole reload` (or `systemctl reload btconsole`, or `SIGHUP`) reads the file again and says what changed. New sessions get the new settings; open ones keep theirs. `--adapter`, `--storage` and the control socket need a restart, and the answer says so.
+**Changing them while it runs:** `sudo btconsole reload` (or `systemctl reload btconsole`, or `SIGHUP`) reads the file again and says what changed. New sessions get the new settings; open ones keep theirs. `--adapter`, `--storage` and the control socket need a restart, and the answer says so. A line the server doesn't know rejects the whole reload, and nothing changes.
 
-**Asking the running server:** `sudo btconsole status` lists the sessions open, with each device's address; `sudo btconsole drop NAME` ends a device's sessions. These go through the server's control socket, `/run/btconsole/control` (`/var/run/btconsole/control` where there is no `/run`), which only root can use. `--control-group GROUP` lets that group ask for the status too.
-
-`btconsole pairing` takes `--adapter` too; without it, pairing mode opens on every adapter there is when you press the button.
+**Asking the running server:** `sudo btconsole status` says which backend it runs on, and lists each connected device with its links and sessions; `sudo btconsole drop NAME` ends a device's sessions and links. These go through the server's control socket, `/run/btconsole/control` (`/var/run/btconsole/control` where there is no `/run`), which only root can use. `--control-group GROUP` lets that group ask for the status too.
 
 Sessions run the system's usual login: `agetty`, busybox `getty`, or OpenWrt's `login.sh`, which gives a root shell unless `uci set system.@system[0].ttylogin=1`. Any other command can be given after `--`, for example a serial bridge: `btconsole serve --channel 23 -- picocom -b 115200 /dev/ttyUSB0`.
 
@@ -140,16 +153,17 @@ Sessions run the system's usual login: `agetty`, busybox `getty`, or OpenWrt's `
 Physical access to the box then proves you may pair.
 
 1. **Find the button:** `btconsole pairing --list-buttons` lists the input devices and their keys.
-2. **Configure it,** in `BTCONSOLE_PAIRING_OPTS` (`pairing_opts` on OpenWrt):
+2. **Configure it,** in `/etc/btconsole/btconsole.conf`:
 
    ```
-   --button /dev/input/by-path/platform-gpio-keys-event:KEY_WPS_BUTTON --led blue:wps
+   button /dev/input/by-path/platform-gpio-keys-event:KEY_WPS_BUTTON
+   led blue:wps
    ```
 
-   Hold the button 3 s (`--hold`); the LED (`ls /sys/class/leds`) blinks while pairing mode is open.
-3. **Start it:** `systemctl enable --now btconsole-pairing` (or `btconsole-pairing` for your init system).
+   Hold the button 3 s (`hold`); the LED (`ls /sys/class/leds`) blinks while pairing mode is open, which is 2 minutes (`pairing-window`).
+3. **Load it:** `sudo btconsole reload`.
 
-**Check which button it is.** `btconsole pairing` takes the button for itself, so nothing else acts on it, but many boards also have a reset button that Linux never sees and that resets the board at once. On the Banana Pi BPI-R4 the button labelled WPS is the right one. OpenWrt routers usually report buttons through `/etc/rc.button/` instead: `init/openwrt/btconsole.button` handles that.
+**Check which button it is.** The server takes the button for itself, so nothing else acts on it, but many boards also have a reset button that Linux never sees and that resets the board at once. On the Banana Pi BPI-R4 the button labelled WPS is the right one. OpenWrt routers usually report buttons through `/etc/rc.button/` instead: `init/openwrt/btconsole.button` handles that.
 
 ### Who has access
 
@@ -195,7 +209,7 @@ Two more things matter:
 - **Key size:** 16 bytes is normal. A shorter key can be forced on a link by someone in range (the KNOB attack) and broken.
 - **Just Works:** the box has no screen to confirm a code on, so its pairing is never authenticated. That protects against listeners, but not against an attacker who interferes actively *while you pair* (see above). Pairing mode keeps that window short.
 
-minigatt and bluetoothd turn Secure Connections on. A device that paired the legacy way stays that way until it pairs again: remove it on both sides (`btconsole devices remove NAME`, and "Forget" on the other device), open pairing mode and pair once more.
+btconsole and bluetoothd turn Secure Connections on. A device that paired the legacy way stays that way until it pairs again: remove it on both sides (`btconsole devices remove NAME`, and "Forget" on the other device), open pairing mode and pair once more.
 
 **The client tells you.** The server knows how each device paired, from the keys it stored, and reports it at the start of each session and in `ping`. The client adds what it can see itself. A good link gets one line:
 
@@ -290,32 +304,30 @@ AB:CD:EF:01:23:45   kim,ops
 - **A file, but no line for the device** (and no `*` line): refused. Pairing mode on its own then gives a new device nothing; an administrator has to allow it.
 - **A line that doesn't parse, or a file that can't be read:** everyone is refused, and the log says which line, until it's fixed. A typo mustn't let anyone in.
 - **Changes count from the next connection;** nothing needs restarting. `btconsole devices remove` takes a device's line out with its pairing; `btconsole devices unlist` takes out only the line.
-- **The same list** is used by `btconsole serve`, `bleconsole serve` and minigatt.
+- **The same list** counts on every transport: RFCOMM, the L2CAP channel and the BLE service.
 - **User names need a login.** Lines with names need sessions that run the system's login (no command after `--` on `btconsole serve`), and `login` installed; otherwise the device is refused, and the log says why. On OpenWrt that means busybox's `login`, not the root shell `login.sh` gives.
 - **Order of the gates:** the access list first, then the [enrolment passkey](#enrolment-passkey), then the password.
 
 [docs/SECURITY.md](docs/SECURITY.md) covers the details: known Bluetooth attacks, range, and what "trusted" means.
 
-## Without BlueZ: minigatt
+## Without BlueZ
 
-On a box that is only a console, BlueZ's `bluetoothd` and the D-Bus it needs are most of the Bluetooth stack's size. `minigatt` is a stand-in for it, a single static binary of 120–200 KB that does only what btconsole and bleconsole use:
+On a box that is only a console, BlueZ's `bluetoothd` and the D-Bus it needs are most of the Bluetooth stack's size. `btconsole serve` doesn't need them: where nothing owns `org.bluez` on the system bus (no bluetoothd, or no D-Bus at all), it owns the controller itself, through the kernel's management socket. That is its **own backend**; `btconsole status` says which one runs.
 
-- **Pairing:** the kernel pairs. minigatt keeps the keys where bluetoothd keeps them (`/var/lib/bluetooth`), in the same format.
-- **SDP:** bluetoothd's SDP server, so `btconsole serve` publishes its Serial Port record as before.
-- **GATT:** bluetoothd's table, handle for handle, over LE and over classic. The console over BLE is in it while `bleconsole serve` runs, with the same options.
-- **Unchanged commands:** `btconsole pairing`, `btconsole devices` and the passkey work as with bluetoothd.
+- **Pairing:** the kernel pairs, while pairing mode is open. The keys are kept where bluetoothd keeps them (`/var/lib/bluetooth`), in the same format.
+- **SDP:** its own SDP server, with the Serial Port record macOS needs.
+- **GATT:** a GATT server laid out as bluetoothd lays it out for btconsole, handle for handle, so a device that caches handles finds the console at the same ones on either backend.
+- **The same commands:** `btconsole pairing`, `btconsole devices` and the passkey work on both backends.
 
-From outside the box, a device can't tell the two daemons apart. Either can take over from the other without re-pairing, so installing or removing BlueZ later loses no bonds.
+Either can take over from the other without re-pairing, so installing or removing BlueZ later loses no bonds. When bluetoothd starts or stops while btconsole runs, btconsole stops, and the init system starts it again on the other backend. The two never share a controller.
 
-The installer and the packages decide for you: with `bluetoothd` installed, it is the daemon. Without it, they enable the `minigatt` service, which never starts where `bluetoothd` exists. The packages suggest `bluez` but don't depend on it.
+The own backend runs on one adapter: `hci0`, unless `adapter` says otherwise. It offers no audio, keyboards or networking: a box that needs those needs bluetoothd. The packages suggest `bluez` but don't depend on it.
 
-minigatt runs on one adapter: `hci0`, unless `MINIGATT_OPTS="--adapter hci1"` (in `/etc/default/btconsole`; on OpenWrt `minigatt_opts`). It offers no audio, keyboards or networking: a box that needs those needs bluetoothd. `minigatt pair [-w SECONDS]` and `minigatt remove ADDRESS` talk to the running daemon directly; `minigatt --version` says which it is.
-
-**Removing BlueZ** to switch a Debian or Ubuntu box to minigatt: `apt remove bluez` deletes `/var/lib/bluetooth`, and with it every pairing. Copy it first (`tar czf ~/bluetooth.tgz /var/lib/bluetooth`) and put it back before minigatt starts.
+**Removing BlueZ** from a Debian or Ubuntu box: `apt remove bluez` deletes `/var/lib/bluetooth`, and with it every pairing. Copy it first (`tar czf ~/bluetooth.tgz /var/lib/bluetooth`) and put it back before btconsole starts again.
 
 ## More
 
-- **[docs/BLE.md](docs/BLE.md):** bleconsole: the adapters it knows, its clients and its server.
+- **[docs/BLE.md](docs/BLE.md):** the console over BLE, and bleconsole: the adapters it knows, its clients and the server.
 - **[docs/DESIGN.md](docs/DESIGN.md):** how it works, why not BlueZ's `rfcomm`, and the hardware it runs on.
 - **[docs/BUILDING.md](docs/BUILDING.md):** building from source, and making a release.
 

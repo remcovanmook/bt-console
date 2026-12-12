@@ -128,6 +128,7 @@ static void request(struct client *c, char *line)
 			own_status(say, c);
 		else
 			bluez_status(say, c);
+		pairing_status(say, c);
 		rfcomm_status(say, c);
 		ble_status(say, c);
 		peers_status(say, c);
@@ -150,22 +151,21 @@ static void request(struct client *c, char *line)
 	} else if (!strcmp(line, "drop")) {
 		say(c, "error drop: give a device's address");
 	} else if (!strcmp(line, "pair") && arg && !strcmp(arg, "stop")) {
-		if (!(own ? own_pair_left() : bluez_pair_left()))
+		if (!pairing_left())
 			say(c, "closed not open");
 		else {
-			if (own)
-				own_pair_stop();
-			else
-				bluez_pair_stop();
+			pairing_stop();
 			say(c, "closed");
 		}
 	} else if (!strcmp(line, "pair")) {
-		unsigned secs = arg ? strtoul(arg, NULL, 10) : 120;
+		unsigned secs = arg ? strtoul(arg, NULL, 10) : opt.pairing_window;
 		char why[128];
 
 		if (secs < 10 || secs > 3600)
 			say(c, "error pair: 10 to 3600 seconds");
-		else if ((own ? own_pair_open(secs, why, sizeof(why)) : bluez_pair_open(secs, why, sizeof(why))) < 0)
+		else if (pairing_left())
+			say(c, "error pair: pairing mode is open already");
+		else if (pairing_open(secs, why, sizeof(why)) < 0)
 			say(c, "error pair: %s", why);
 		else {
 			say(c, "open");
@@ -223,6 +223,8 @@ void control_pair_event(int final, const char *fmt, const char *arg)
 {
 	int i;
 
+	if (final)
+		pairing_closed();
 	for (i = 0; i < MAX_CLIENTS; i++)
 		if (clients[i].fd >= 0 && clients[i].pair) {
 			say(&clients[i], fmt, arg);

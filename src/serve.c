@@ -20,7 +20,6 @@
 #include <time.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
-#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -58,6 +57,11 @@ static const struct option long_opts[] = {
 	{ "config", required_argument, NULL, 'f' },
 	{ "control", required_argument, NULL, 'X' },
 	{ "control-group", required_argument, NULL, 'G' },
+	{ "button", required_argument, NULL, 'b' },
+	{ "hold", required_argument, NULL, 'H' },
+	{ "no-grab", no_argument, NULL, 'g' },
+	{ "led", required_argument, NULL, 'l' },
+	{ "pairing-window", required_argument, NULL, 'w' },
 	{ "help", no_argument, NULL, 'h' },
 	{ NULL, 0, NULL, 0 }
 };
@@ -103,11 +107,24 @@ static void serve_usage(FILE *f)
 		"      --no-connectable  don't manage the adapter's connectable setting\n"
 		"      --no-sdp          don't publish a Serial Port SDP record\n"
 		"\n"
-		"BLE (where there is no bluetoothd; under bluetoothd, bleconsole serve for now):\n"
+		"BLE:\n"
 		"      --no-ble          don't offer the console over BLE\n"
 		"      --psm PSM         the L2CAP channel's PSM, 0x80 to 0xff (default 0x%02x);\n"
 		"                        0: the GATT service only\n"
 		"      --name NAME       advertise as NAME (default: the adapter's name)\n"
+		"\n"
+		"Pairing mode (btconsole pairing --now opens it too):\n"
+		"      --button DEV[:KEY] a long press of this input device's key (name or number;\n"
+		"                        default: any key on it) opens it, e.g.\n"
+		"                        /dev/input/by-path/platform-gpio-keys-event:KEY_RESTART\n"
+		"                        (btconsole pairing --list-buttons). Bluetooth and\n"
+		"                        virtual input devices are refused\n"
+		"      --hold SECONDS    how long to hold it (default 3)\n"
+		"      --no-grab         don't take the button for ourselves (then logind and\n"
+		"                        others see the press too)\n"
+		"      --led NAME        blink /sys/class/leds/NAME while it is open\n"
+		"      --pairing-window SECONDS\n"
+		"                        how long it stays open (default 120)\n"
 		"\n"
 		"The daemon:\n"
 		"      --config FILE     the configuration file (default %s)\n"
@@ -155,6 +172,9 @@ static void defaults(struct options *o)
 	o->connectable = 1;
 	o->ble = 1;
 	o->psm = DEFAULT_PSM;
+	o->grab = 1;
+	o->hold_ms = 3000;
+	o->pairing_window = 120;
 }
 
 /* A line's words, as an argv (for "command" in the file). */
@@ -316,6 +336,19 @@ static int parse_options(struct options *o, char *err, size_t errlen, int *help)
 						"info, debug, 0-7)", a), -1;
 			break;
 		case 'f': break;	/* read above */
+		case 'b': o->button = a; break;
+		case 'H':
+			o->hold_ms = (long)(atof(a) * 1000);
+			if (o->hold_ms < 100 || o->hold_ms > 60000)
+				return snprintf(err, errlen, "--hold %s: 0.1 to 60 seconds", a), -1;
+			break;
+		case 'g': o->grab = 0; break;
+		case 'l': o->led = a; break;
+		case 'w':
+			o->pairing_window = strtoul(a, NULL, 10);
+			if (o->pairing_window < 10 || o->pairing_window > 3600)
+				return snprintf(err, errlen, "--pairing-window %s: 10 to 3600 seconds", a), -1;
+			break;
 		case 'X': o->control = a; break;
 		case 'G': o->control_group = a; break;
 		case 'h': *help = 1; return 0;
@@ -481,6 +514,11 @@ int daemon_reload(say_fn say, void *ud)
 		ble_reload(&old, say, ud);
 		changes++;
 	}
+	if (!same_str(opt.button, old.button) || opt.grab != old.grab || opt.hold_ms != old.hold_ms ||
+	    !same_str(opt.led, old.led) || opt.pairing_window != old.pairing_window) {
+		pairing_reload(&old, say, ud);
+		changes++;
+	}
 	if (backend == BACKEND_OWN && (opt.rfcomm != old.rfcomm || opt.connectable != old.connectable))
 		own_reload();
 	if (!changes)
@@ -492,14 +530,9 @@ int daemon_reload(say_fn say, void *ud)
 
 enum backend backend;
 
-/*
- * bluetoothd if org.bluez has an owner on the system bus; else our own. minigatt running means a
- * box not yet moved over: it owns the controller, and the own backend would fight it.
- */
+/* bluetoothd if org.bluez has an owner on the system bus; else our own. */
 static int choose_backend(void)
 {
-	struct sockaddr_un un = { .sun_family = AF_UNIX, .sun_path = "/run/minigatt.sock" };
-	int fd;
 #ifdef HAVE_SDBUS
 	sd_bus *bus = NULL;
 	sd_bus_message *m = NULL;
@@ -517,14 +550,6 @@ static int choose_backend(void)
 		return 0;
 	}
 #endif
-	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-	if (fd >= 0 && connect(fd, (struct sockaddr *)&un, sizeof(un)) == 0) {
-		close(fd);
-		logmsg("backend: minigatt is running and owns the controller: stop it first (it is not needed with this)");
-		return -1;
-	}
-	if (fd >= 0)
-		close(fd);
 	backend = BACKEND_OWN;
 	logmsg("backend: own (no bluetoothd)");
 	return 0;
@@ -691,6 +716,7 @@ int serve_main(int argc, char **argv)
 	if (rfcomm_start() < 0)
 		return 1;
 	ble_start();
+	pairing_start();
 	control_start();
 	logmsg("btconsole " VERSION ": the console%s%s, at most %d sessions, sessions run %s",
 	       opt.rfcomm ? " over RFCOMM" : "", opt.ble ? (opt.rfcomm ? " and BLE" : " over BLE") : "",
@@ -703,6 +729,7 @@ int serve_main(int argc, char **argv)
 	 * can be a supervisor's (runsv), which a kill(0) would take down too.
 	 */
 	peers_kill_all(SIGTERM);
+	pairing_end();
 	ble_stop("stopping");
 	rfcomm_stop();
 	if (backend == BACKEND_OWN)

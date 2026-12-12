@@ -102,7 +102,7 @@ func linkVerdict(_ li: LinkInfo) -> (LinkVerdict, String, String) {
     }
     if li.encrypted < 0 {
         return (.unsure, "encryption not known", "This client can't tell whether the connection is encrypted, and the far end "
-                + "doesn't say (a btconsole or bleconsole server does). Assume it isn't: don't type a password you use anywhere else.")
+                + "doesn't say (a btconsole server does). Assume it isn't: don't type a password you use anywhere else.")
     }
     if li.sc == 0 {
         return (.weak, "encrypted, but paired the legacy way\(key)", li.le == 1

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
  * The own backend (docs/DESIGN.md, "The two backends"): the daemon owns one controller through
- * the kernel's management socket, as minigatt did. What its parts share: own.c (the controller,
+ * the kernel's management socket. What its parts share: own.c (the controller,
  * keys, pairing), gattd.c (the GATT table and the ATT server), sdp.c (the SDP server).
  */
 #ifndef BTCONSOLE_OWN_H

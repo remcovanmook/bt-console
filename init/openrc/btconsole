@@ -1,17 +1,24 @@
 #!/sbin/openrc-run
-# btconsole on OpenRC (Alpine, Gentoo, Artix, ...): /etc/init.d/btconsole, settings in
-# /etc/conf.d/btconsole.
+# btconsole on OpenRC (Alpine, Gentoo, Artix, ...): /etc/init.d/btconsole; options in
+# /etc/btconsole/btconsole.conf (btconsole serve --help).
 #   rc-update add btconsole default; rc-service btconsole start
 
-description="Bluetooth serial console (btconsole)"
+description="Bluetooth console (btconsole serve)"
 command="${BTCONSOLE:-/usr/local/bin/btconsole}"
-command_args="serve ${BTCONSOLE_OPTS}"
+command_args="serve"
 supervisor=supervise-daemon
 respawn_delay=5
 output_logger="logger -t btconsole"
 error_logger="logger -t btconsole"
+extra_started_commands="reload"
 
 depend() {
-	need bluetooth
-	after dbus
+	# bluetoothd if there is one; without it the daemon owns the controller itself
+	after bluetooth dbus
+}
+
+reload() {
+	ebegin "Reloading btconsole"
+	"$command" reload
+	eend $?
 }
