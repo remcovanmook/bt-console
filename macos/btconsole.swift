@@ -186,7 +186,7 @@ final class LinkScanner {
 final class LinkWatch {
     var local = LinkInfo(), shown = -1, done = false
     func news(_ report: String?) {
-        let (v, what, why) = linkVerdict(report.map { linkMerge(local, parseLink($0)) } ?? local)
+        let (v, what, why) = linkVerdict(report.map { linkMerge(withReport(local), parseLink($0)) } ?? local)
         if v == .good {
             if report != nil { FileHandle.standardError.write("[\(progName)] link \(what)\r\n".data(using: .utf8)!) }
         } else if v.rawValue != shown {
@@ -203,11 +203,20 @@ final class LinkWatch {
     }
 }
 
+// What we saw ourselves, as far as it holds up next to a report. IOBluetooth's getEncryptionMode() can say
+// kEncryptionDisabled on a link that is encrypted (seen on macOS 26, the server's side showing AUTH ENCRYPT),
+// so it is only for a server that sends no report; the server's own view of the link wins.
+func withReport(_ local: LinkInfo) -> LinkInfo {
+    var li = local
+    li.encrypted = -1
+    return li
+}
+
 // ping: a line on how the link is protected, and a warning if it's weak
 func linkPingLines(_ pong: String, _ local: LinkInfo) -> String {
     let report = pong.contains("encryption=") ? parseLink(pong) : nil
     if report == nil && local.encrypted != 0 { return "" }
-    let (v, what, why) = linkVerdict(report.map { linkMerge(local, $0) } ?? local)
+    let (v, what, why) = linkVerdict(report.map { linkMerge(withReport(local), $0) } ?? local)
     return "\n  link: \(what)" + (v == .good ? "" : "\n  WARNING: \(why)")
 }
 
@@ -670,7 +679,7 @@ func start(_ opened: IOBluetoothRFCOMMChannel) {
     }
     FileHandle.standardError.write("[btconsole] connected to \(address) channel \(channelID); ~. to quit\r\n".data(using: .utf8)!)
     console.link.local.le = 0
-    console.link.local.encrypted = device.getEncryptionMode() == 0 ? 0 : 1   // kEncryptionDisabled; a report adds to it
+    console.link.local.encrypted = device.getEncryptionMode() == 0 ? 0 : 1   // kEncryptionDisabled; without a report only (withReport)
     dbg("encryption mode \(device.getEncryptionMode())")
     if isatty(STDIN_FILENO) != 0 {
         tcgetattr(STDIN_FILENO, &savedTermios); termiosSaved = true
@@ -706,7 +715,12 @@ func start(_ opened: IOBluetoothRFCOMMChannel) {
         var buf = [UInt8](repeating: 0, count: 1024)
         while true {
             let n = read(STDIN_FILENO, &buf, buf.count)
-            if n <= 0 { break }
+            if n < 0 && errno == EINTR { continue }
+            if n <= 0 {
+                let e = errno, fl = fcntl(STDIN_FILENO, F_GETFL)
+                dbg(n == 0 ? "stdin: end of input" : "stdin: read: \(String(cString: strerror(e))) (flags 0x\(String(fl, radix: 16)))")
+                break
+            }
             var out: [UInt8] = []
             var quit = false
             for b in buf[0..<n] {
@@ -724,7 +738,15 @@ func start(_ opened: IOBluetoothRFCOMMChannel) {
             }
             let send = out
             if !send.isEmpty { DispatchQueue.main.async { console.send(send) } }
-            if quit { DispatchQueue.main.async { opened.close(); restoreTerminal(); exit(0) }; return }
+            if quit {
+                DispatchQueue.main.async {
+                    restoreTerminal()
+                    FileHandle.standardError.write("\r\n[btconsole] closed\r\n".data(using: .utf8)!)
+                    opened.close()
+                    exit(0)
+                }
+                return
+            }
         }
         DispatchQueue.main.async { opened.close(); restoreTerminal(); exit(0) }
     }.start()
