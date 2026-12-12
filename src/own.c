@@ -295,8 +295,6 @@ static void store_name(const char *peer)
 
 /* ---- the management socket ---- */
 
-/* ---- the management socket ---- */
-
 struct mgmt_hdr { uint16_t opcode, index, len; } __attribute__((packed));
 
 static void mgmt_send(uint16_t op, const void *data, size_t len)
@@ -315,6 +313,9 @@ static long pair_until;
 static void pairing_done(const char *who);
 
 static int adapter_added;	/* Index Added for ours: set it up (again) */
+static int gone;		/* Index Removed for ours: it may come back under another index */
+static int candidate = -1;	/* an index added while ours is gone: ours, renumbered? */
+static void hci_watch_close(void), hci_watch_open(void);
 
 /*
  * The links that are up, address and type: some kernels (Rockchip's 6.1, with an RTL8822CS)
@@ -366,17 +367,23 @@ static void mgmt_event(const uint8_t *buf, ssize_t n)
 	const uint8_t *p = buf + 6;
 	char who[18];
 
-	if (index != hci_index)
+	if (index != hci_index) {
+		if (ev == 0x0004 && gone)
+			candidate = index;
 		return;
+	}
 	/* the kernel sends whole events; this is so a short one can't read what an earlier one left */
 	if (n < 6 || 6 + plen > (size_t)n || plen < mgmt_event_min(ev))
 		return;
 	switch (ev) {
 	case 0x0004:	/* Index Added: after its driver's setup (firmware) is done, or bound again */
 		adapter_added = 1;
+		gone = 0;
 		break;
 	case 0x0005:	/* Index Removed */
 		logmsg("hci%u: gone: waiting for it to come back", hci_index);
+		gone = 1;
+		hci_watch_close();
 		break;
 	case 0x000f: {	/* User Confirmation Request: address (7), "just works" hint, value */
 		/*
@@ -584,6 +591,7 @@ static void adapter_setup(void)
 
 	buf[0] = 0;
 	mgmt_cmd(0x003f, buf, 1, NULL);	/* whatever bluetoothd left, if anything */
+	hci_watch_open();
 	advertise(pair_until != 0);
 	mgmt_cmd(0x0005, &on, 1, "power on");
 	/*
@@ -595,6 +603,98 @@ static void adapter_setup(void)
 }
 
 /*
+ * Whether advertising took. mgmt says yes to Add Advertising before the kernel has sent the
+ * controller the commands, and doesn't say when those fail: an RTL8851BU refused the enable after
+ * a restart (status unknown to the kernel, -ENOSYS) and the box was invisible over LE, though the
+ * log said it advertised. So the daemon reads the controller's answers to those commands itself,
+ * on a raw HCI socket that only sees Command Complete and Command Status, and on a refusal removes
+ * the advertisement and adds it again, a second later, up to ADV_TRIES times.
+ */
+#define ADV_TRIES	3
+#define HCI_CHANNEL_RAW	0
+#define SOL_HCI		0
+#define HCI_FILTER	2
+struct hci_filter { uint32_t type_mask; uint32_t event_mask[2]; uint16_t opcode; };
+
+static int hci_watch = -1;
+static enum { ADV_OFF, ADV_ASKED, ADV_ON, ADV_REFUSED } adv_state;
+static int adv_tries, adv_discoverable;
+static unsigned adv_timer;
+static void adv_add(int discoverable);
+
+static int is_adv_opcode(unsigned op)
+{
+	return (op >= 0x2035 && op <= 0x2039) || (op >= 0x2006 && op <= 0x200a);
+}
+
+static void adv_retry(void *ud)
+{
+	adv_timer = 0;
+	mgmt_cmd(0x003f, (uint8_t[1]){ 1 }, 1, NULL);
+	adv_add(adv_discoverable);
+}
+
+static void on_hci(int fd, short revents, void *ud)
+{
+	uint8_t b[260];
+	ssize_t n = read(fd, b, sizeof(b));
+	unsigned op, st;
+
+	if (n < 7 || b[0] != 0x04)
+		return;
+	if (b[1] == 0x0e)		/* Command Complete: ncmd, opcode, status */
+		op = b[4] | b[5] << 8, st = b[6];
+	else if (b[1] == 0x0f)		/* Command Status: status, ncmd, opcode */
+		op = b[5] | b[6] << 8, st = b[3];
+	else
+		return;
+	if (!is_adv_opcode(op) || adv_state == ADV_OFF)
+		return;
+	if (!st) {
+		if ((op == 0x2039 || op == 0x200a) && adv_state == ADV_ASKED)
+			adv_state = ADV_ON;
+		return;
+	}
+	adv_state = ADV_REFUSED;
+	if (adv_timer)
+		return;
+	if (adv_tries < ADV_TRIES) {
+		logmsg("hci%u: the controller refused advertising (command 0x%04x, status 0x%02x): trying again",
+		       hci_index, op, st);
+		adv_timer = ev_after(1000, adv_retry, NULL);
+	} else
+		logmsg("hci%u: the controller refused advertising (command 0x%04x, status 0x%02x) %d times: "
+		       "not advertising, so not found over LE (btconsole reload tries again)", hci_index, op, st, adv_tries);
+}
+
+static void hci_watch_close(void)
+{
+	if (hci_watch < 0)
+		return;
+	ev_del(hci_watch);
+	close(hci_watch);
+	hci_watch = -1;
+}
+
+static void hci_watch_open(void)
+{
+	struct sockaddr_hci a = { .hci_family = AF_BLUETOOTH, .hci_dev = hci_index, .hci_channel = HCI_CHANNEL_RAW };
+	struct hci_filter f = { .type_mask = 1 << 4, .event_mask = { 1u << 0x0e | 1u << 0x0f, 0 } };
+
+	hci_watch_close();
+	hci_watch = socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, BTPROTO_HCI);
+	if (hci_watch < 0 || bind(hci_watch, (struct sockaddr *)&a, sizeof(a)) < 0 ||
+	    setsockopt(hci_watch, SOL_HCI, HCI_FILTER, &f, sizeof(f)) < 0) {
+		logmsg("hci%u: can't watch the controller's answers (%s): advertising unchecked", hci_index, strerror(errno));
+		if (hci_watch >= 0)
+			close(hci_watch);
+		hci_watch = -1;
+		return;
+	}
+	ev_add(hci_watch, POLLIN, on_hci, NULL);
+}
+
+/*
  * The advertisement bluetoothd makes of the bluetoothd backend's (Type peripheral, the service's UUID,
  * Includes local-name): the UUID alone, and flags connectable, discoverable while the adapter is,
  * and local name (0x40), with which the kernel puts the adapter's name in the scan response,
@@ -602,15 +702,28 @@ static void adapter_setup(void)
  */
 static void advertise(int discoverable)
 {
+	adv_tries = 0;
+	if (adv_timer)
+		ev_cancel(adv_timer);
+	adv_timer = 0;
+	adv_add(discoverable);
+}
+
+static void adv_add(int discoverable)
+{
 	uint8_t buf[11 + 18 + 31] = { 1, 0x01 | (discoverable ? 0x02 : 0) | 0x40, 0, 0, 0, 0, 0, 0, 0, 18, 0,
 				      17, 0x07, 0x9e, 0xca, 0xdc, 0x24, 0x0e, 0xe5, 0xa9, 0xe0, 0x93, 0xf3, 0xa3, 0xb5,
 				      0x01, 0x00, 0x40, 0x6e };	/* instance 1, flags, ..., advert length 18: the UUID */
 	size_t len = 11 + 18, nl;
 
 	if (!gatt_service_is_on()) {	/* nothing to advertise: bluetoothd advertises only what is registered */
+		adv_state = ADV_OFF;
 		mgmt_cmd(0x003f, (uint8_t[1]){ 1 }, 1, NULL);
 		return;
 	}
+	adv_discoverable = discoverable;
+	adv_tries++;
+	adv_state = ADV_ASKED;
 	/*
 	 * --name, the bluetoothd backend's LocalName: then bluetoothd puts it in the scan response itself,
 	 * shortened if it doesn't fit, and drops the local-name flag (generate_scan_rsp(), serialize_name())
@@ -624,9 +737,12 @@ static void advertise(int discoverable)
 		memcpy(buf + len, opt.name, nl);
 		len += nl;
 	}
-	if (mgmt_cmd(0x003e, buf, len, "advertising") == 0)
-		logmsg("hci%u: advertising as %s%s", hci_index, opt.name ? opt.name : own_name,
-		       discoverable ? ", discoverable" : "");
+	if (mgmt_cmd(0x003e, buf, len, "advertising") == 0) {
+		if (adv_tries == 1)
+			logmsg("hci%u: advertising as %s%s", hci_index, opt.name ? opt.name : own_name,
+			       discoverable ? ", discoverable" : "");
+	} else
+		adv_state = ADV_REFUSED;
 }
 
 /*
@@ -914,6 +1030,23 @@ int own_mgmt_cmd(uint16_t op, const void *data, size_t len, const char *what)
 	return mgmt_cmd(op, data, len, what);
 }
 
+/*
+ * Index Added for another index while ours is gone: the same controller under another number,
+ * as after a USB reset that renumbered it, if its address is ours. Then it is ours from now on.
+ */
+static void adopt(unsigned index)
+{
+	unsigned old = hci_index;
+
+	hci_index = index;
+	if (mgmt_cmd(0x0004, NULL, 0, NULL) == 0 && !memcmp(mgmt_rsp, &own_addr, 6)) {
+		logmsg("hci%u: back, as hci%u", old, index);
+		gone = 0;
+		adapter_added = 1;
+	} else
+		hci_index = old;
+}
+
 void own_advertise(void)
 {
 	advertise(pair_until != 0);
@@ -926,6 +1059,12 @@ static void on_mgmt(int fd, short revents, void *ud)
 
 	if (n >= 6)
 		mgmt_event(buf, n);
+	if (candidate >= 0) {
+		int c = candidate;
+
+		candidate = -1;
+		adopt(c);
+	}
 	if (adapter_added) {	/* bound again, or out of a reset: it has forgotten everything */
 		logmsg("hci%u: back: setting it up again", hci_index);
 		memset(links, 0, sizeof(links));
@@ -971,6 +1110,10 @@ void own_stop(void)
 	pairing_close("stopping", NULL);
 	gatt_stop();
 	advertise(0);
+	if (adv_timer)
+		ev_cancel(adv_timer);
+	adv_timer = 0;
+	hci_watch_close();
 	sdp_stop();
 	hold_close();
 	ev_del(mgmt);
@@ -991,8 +1134,11 @@ void own_reload(void)
 
 void own_status(say_fn say, void *ud)
 {
-	say(ud, "backend own adapter=hci%u address=%s name=%s keys=%d/%d/%d", hci_index, adapter_str, own_name,
-	    n_lk, n_ltk, n_irk);
+	static const char *const adv[] = { "off", "asked", "on", "refused" };
+
+	say(ud, "backend own adapter=hci%u address=%s name=%s keys=%d/%d/%d%s", hci_index, adapter_str, own_name,
+	    n_lk, n_ltk, n_irk, gone ? " gone" : "");
+	say(ud, "advertising %s%s", adv[adv_state], hci_watch < 0 && adv_state != ADV_OFF ? " (unchecked)" : "");
 	if (pair_until)
 		say(ud, "pairing open left=%lds", (pair_until - now_ms() + 999) / 1000);
 	else
