@@ -108,6 +108,20 @@ static void serve_usage(FILE *f)
 static int cmd_argc;
 static char **cmd_argv;
 
+/* Options the file sets and the command line sets again, which wins: the last parse's, by name. */
+static const char *overridden[32];
+static int n_overridden;
+
+static const char *option_name(int code)
+{
+	const struct option *o;
+
+	for (o = long_opts; o->name; o++)
+		if (o->val == code)
+			return o->name;
+	return "?";
+}
+
 static void defaults(struct options *o)
 {
 	memset(o, 0, sizeof(*o));
@@ -204,7 +218,8 @@ static int parse_options(struct options *o, char *err, size_t errlen, int *help)
 	static char *args[256];
 	char **file_command = NULL;
 	const char *config = DEFAULT_CONFIG;
-	int n = 0, i, c;
+	unsigned char from_file[256] = { 0 }, from_cmd[256] = { 0 };
+	int n = 0, i, c, n_file;
 
 	defaults(o);
 	*help = 0;
@@ -218,15 +233,24 @@ static int parse_options(struct options *o, char *err, size_t errlen, int *help)
 	args[n++] = "serve";
 	if (read_config(config, args, &n, 200, &file_command, err, errlen) < 0)
 		return -1;
+	n_file = n;
 	for (i = 1; i < cmd_argc && n < 255; i++)
 		args[n++] = cmd_argv[i];
 	args[n] = NULL;
 
 	optind = 0;
 	opterr = 0;
+	n_overridden = 0;
 	while ((c = getopt_long(n, args, "+i:c:n:h", long_opts, NULL)) != -1) {
 		const char *a = optarg;
 
+		/* the file's options are single "--key=value" words before the command line's */
+		if (c > 0 && c < 256) {
+			if (optind <= n_file)
+				from_file[c] = 1;
+			else if (from_file[c] && !from_cmd[c]++ && n_overridden < 32)
+				overridden[n_overridden++] = option_name(c);
+		}
 		switch (c) {
 		case 'i':
 			if (parse_adapter(a, &o->sel) < 0)
@@ -268,6 +292,8 @@ static int parse_options(struct options *o, char *err, size_t errlen, int *help)
 					c == ':' ? "needs a value" : "no such option (btconsole serve --help)"), -1;
 		}
 	}
+	if (optind < n && file_command && n_overridden < 32)
+		overridden[n_overridden++] = "command";
 	if (optind < n)
 		o->command = args + optind;
 	else if (file_command)
@@ -402,7 +428,7 @@ int daemon_reload(say_fn say, void *ud)
 {
 	struct options old = opt, o;
 	char err[256], a[32], b[32];
-	int help, changes = 0;
+	int help, changes = 0, i;
 
 	if (parse_options(&o, err, sizeof(err), &help) < 0) {
 		say(ud, "error %s: nothing changed", err);
@@ -423,6 +449,8 @@ int daemon_reload(say_fn say, void *ud)
 		o.control = old.control;
 		o.control_group = old.control_group;
 	}
+	for (i = 0; i < n_overridden; i++)
+		say(ud, "ignored (set on command line): %s", overridden[i]);
 	opt = o;
 	apply_session_options();
 
@@ -517,6 +545,8 @@ int serve_main(int argc, char **argv)
 		return 0;
 	}
 	apply_session_options();
+	for (i = 0; i < n_overridden; i++)
+		logmsg("%s: set in %s and on the command line, which wins", overridden[i], "the configuration file");
 
 	/* Block the signals we handle; they're read from a signalfd. Sessions need them blocked. */
 	sigemptyset(&sigs);

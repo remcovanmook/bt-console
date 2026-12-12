@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * btconsole serve's control socket (docs/DESIGN.md, "The control socket"), and the CLI's end of
- * it. One request line; lines in answer; then the daemon closes.
+ * it. The daemon greets with "btconsole VERSION protocol N"; then one request line, lines in
+ * answer, and the daemon closes. A new request is a new word: requests keep their answers, and
+ * PROTOCOL goes up only if one has to change.
  *
  *   version            btconsole vX.Y.Z
  *   status             the transports and the sessions
@@ -33,6 +35,8 @@
 #include "util.h"
 
 #define MAX_CLIENTS	8
+#define PROTOCOL	1	/* PROTOCOL_STR too */
+#define PROTOCOL_STR	"1"
 #define CLIENT_MS	10000	/* a client that sends no whole line in this time is closed */
 
 const char *control_path(const char *given)
@@ -222,6 +226,11 @@ static void on_listen(int fd, short revents, void *ud)
 		clients[i].fd = -1;
 		return;
 	}
+	{
+		static const char greeting[] = "btconsole " VERSION " protocol " PROTOCOL_STR "\n";
+
+		write_all(c, greeting, sizeof(greeting) - 1);
+	}
 	ev_add(c, POLLIN, on_client, &clients[i]);
 	clients[i].timer = ev_after(CLIENT_MS, on_client_timeout, &clients[i]);
 }
@@ -370,9 +379,26 @@ int control_main(int argc, char **argv)
 			errno == EACCES ? " (root only)" : "");
 		return 1;
 	}
-	if (write_all(fd, line, strlen(line)) < 0)
+	f = fdopen(fd, "r+");
+	if (!f || !fgets(buf, sizeof(buf), f)) {
+		fprintf(stderr, "btconsole: %s: no greeting from the server\n", path);
 		return 1;
-	f = fdopen(fd, "r");
+	}
+	if (!strncmp(buf, "error", 5)) {	/* not allowed */
+		fputs(buf, stderr);
+		return 1;
+	}
+	{
+		const char *p = strstr(buf, " protocol ");
+
+		if (!p || atoi(p + 10) != PROTOCOL) {
+			fprintf(stderr, "btconsole: %s: a server that speaks another protocol (%.*s)\n", path,
+				(int)strcspn(buf, "\n"), buf);
+			return 1;
+		}
+	}
+	if (fputs(line, f) == EOF || fflush(f) == EOF)
+		return 1;
 	while (f && fgets(buf, sizeof(buf), f)) {
 		if (first && !strncmp(buf, "error", 5))
 			failed = 1;
