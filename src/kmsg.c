@@ -29,6 +29,13 @@ int kmsg_parse_level(const char *s)
 	return -1;
 }
 
+const char *kmsg_level_name(int level)
+{
+	static const char *const names[] = { "emerg", "alert", "crit", "err", "warn", "notice", "info", "debug" };
+
+	return level >= 0 && level < 8 ? names[level] : "?";
+}
+
 ssize_t kmsg_format(const char *rec, size_t len, int maxlevel, unsigned long long *seq, char *out,
 		    size_t outlen)
 {

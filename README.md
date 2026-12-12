@@ -116,7 +116,7 @@ Options for the server go in:
 | runit | `/etc/sv/btconsole/conf` |
 | OpenWrt | `uci set btconsole.main.opts='--idle-timeout 15m'; uci commit` |
 
-`btconsole --help` lists them. The ones you're most likely to want:
+They can also go in `/etc/btconsole/btconsole.conf`, one a line by its long name without the dashes (`idle-timeout 15m`, `kmsg warn`, `command picocom -b 115200 /dev/ttyUSB0`); options on the command line win over the file. `btconsole serve --help` lists them. The ones you're most likely to want:
 
 | Option | Default | What it does |
 |---|---|---|
@@ -125,6 +125,11 @@ Options for the server go in:
 | `--first-input-timeout T` | `30s` | Drop a connection that sends no key at all within `T` of connecting, without a warning. `0` turns it off. |
 | `--kmsg` or `--kmsg=LEVEL` | off | Put the kernel log on the console, as a serial console with `console=ttyS0` would: at the login prompt, in a session, whoever is logged in. `LEVEL` and more urgent are shown: `emerg`, `alert`, `crit`, `err`, `warn`, `notice`, `info` (the default) or `debug`. A client gets new messages only; `btconsole --dmesg` asks for the buffered log first. **Any paired device sees the kernel log without logging in:** see [Security](#security). `bleconsole serve` takes it too. To watch without typing, set `--first-input-timeout 0` too, or press a key. |
 | `--channel N` | 22 | RFCOMM channel. |
+| `--max-sessions N` | 8 | Sessions open at once. |
+
+**Changing them while it runs:** `sudo btconsole reload` (or `systemctl reload btconsole`, or `SIGHUP`) reads the file again and says what changed. New sessions get the new settings; open ones keep theirs. `--adapter`, `--storage` and the control socket need a restart, and the answer says so.
+
+**Asking the running server:** `sudo btconsole status` lists the sessions open, with each device's address; `sudo btconsole drop NAME` ends a device's sessions. These go through the server's control socket, `/run/btconsole/control` (`/var/run/btconsole/control` where there is no `/run`), which only root can use. `--control-group GROUP` lets that group ask for the status too.
 
 `btconsole pairing` takes `--adapter` too; without it, pairing mode opens on every adapter there is when you press the button.
 

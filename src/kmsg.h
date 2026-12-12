@@ -24,6 +24,8 @@ extern int kmsg_level;
 
 /* "warn", "err", "4", ... -> 0..7; -1: not a level. */
 int kmsg_parse_level(const char *s);
+/* 0..7 -> "emerg" .. "debug" */
+const char *kmsg_level_name(int level);
 
 /*
  * One record as read(2) gives it ("prio,seq,ts_usec,flags;text\n KEY=VAL\n...") -> "[%5lu.%06lu]

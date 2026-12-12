@@ -12,6 +12,7 @@ PartOf=bluetooth.service
 Environment=BTCONSOLE_OPTS=
 EnvironmentFile=-/etc/default/btconsole
 ExecStart=@PREFIX@/bin/btconsole serve $BTCONSOLE_OPTS
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5s
 
