@@ -1222,14 +1222,16 @@ static int scan_main(int argc, char **argv)
 	return 0;
 }
 
-/* btconsole -N -L ... NAME: over LE where its L2CAP channel has worked before, as the console would */
+/* btconsole -N -L ... NAME: over LE where its L2CAP channel won last time, or with --no-rfcomm, or with no
+ * classic address; else classic */
 static int forwards(struct target *t, const char *who, struct extra *x)
 {
-	int r;
+	int r, le;
 
 	if (resolve(t, who) < 0)
 		return 2;
-	if ((r = forward_listen(x->f, x->nf)) || (r = forwards_connect(t, x, !t->no_ble && t->h.l2cap_ms > 0, 0)))
+	le = !t->no_ble && t->le[0] && (t->no_rfcomm || !strcmp(t->h.last, "l2cap") || !t->h.classic[0]);
+	if ((r = forward_listen(x->f, x->nf)) || (r = forwards_connect(t, x, le, 0)))
 		return r;
 	return forward_run();
 }
