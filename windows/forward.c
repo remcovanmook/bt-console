@@ -62,6 +62,9 @@ struct chan {
 static BTH_ADDR box;
 static const char *box_name;
 static int box_channel;
+static int with_console;	/* beside a console: the forwards end without it, and lines end in \r\n */
+static struct fwd_listener *listeners;
+static int nlisteners;
 static struct chan chans[MAX_CHANS];
 static CRITICAL_SECTION pool_lock;	/* each chan's st (C_FREE, C_IDLE: who takes it) and refs */
 
@@ -72,7 +75,7 @@ static void say(const char *fmt, ...)
 	va_start(ap, fmt);
 	fputs("[btconsole] ", stderr);
 	vfprintf(stderr, fmt, ap);
-	fputc('\n', stderr);
+	fputs(with_console ? "\r\n" : "\n", stderr);
 	va_end(ap);
 }
 
@@ -104,7 +107,7 @@ int fwd_parse(const char *s, struct fwd_spec *f)
 		if (!colon[1] || *end)
 			return -1;
 	}
-	if (a < 1 || a > 65535 || b < 1 || b > 65535)
+	if (a < 0 || a > 65535 || b < 1 || b > 65535)	/* LOCAL 0: a port of the system's choosing */
 		return -1;
 	f->local = (int)a;
 	f->remote = (int)b;
@@ -167,11 +170,25 @@ static CRITICAL_SECTION ctl_lock;	/* ctl, and asks[]; taken before a channel's l
 static struct asking *asks[MAX_ASKS];
 static volatile LONG next_id;
 
-/* The control channel went: btconsole ends (the box closes our data channels). */
+/* The control channel went: btconsole -N ends (the box closes our data channels). Beside a console the
+ * listeners close and the console goes on. */
 static void ctl_gone(void)
 {
-	say("control channel to %s: closed", box_name);
-	exit(1);
+	int i;
+
+	if (!with_console) {
+		say("control channel to %s: closed", box_name);
+		exit(1);
+	}
+	EnterCriticalSection(&ctl_lock);
+	if (ctl != INVALID_SOCKET) {
+		say("control channel to %s: closed; forwarding stopped", box_name);
+		for (i = 0; i < nlisteners; i++)
+			closesocket(listeners[i].sock);
+		closesocket(ctl);
+		ctl = INVALID_SOCKET;
+	}
+	LeaveCriticalSection(&ctl_lock);
 }
 
 /* A line to the box (no channel's lock held). */
@@ -186,8 +203,11 @@ static void ctl_send(const char *fmt, ...)
 	va_end(ap);
 	line[n++] = '\n';
 	EnterCriticalSection(&ctl_lock);
-	if (send_all(ctl, line, n) < 0)
+	if (ctl != INVALID_SOCKET && send_all(ctl, line, n) < 0) {
+		LeaveCriticalSection(&ctl_lock);
 		ctl_gone();
+		return;
+	}
 	LeaveCriticalSection(&ctl_lock);
 }
 
@@ -540,8 +560,11 @@ static DWORD WINAPI tcp_listen(void *ud)
 		SOCKET s = accept(l->sock, NULL, NULL);
 		void **arg;
 
-		if (s == INVALID_SOCKET)
+		if (s == INVALID_SOCKET) {
+			if (WSAGetLastError() == WSAENOTSOCK || WSAGetLastError() == WSAEINTR)
+				return 0;	/* closed: forwarding stopped */
 			continue;
+		}
 		arg = malloc(2 * sizeof(void *));
 		if (!arg) {
 			closesocket(s);
@@ -666,6 +689,8 @@ static DWORD WINAPI udp_listen(void *ud)
 		struct pending *p = NULL;
 
 		n = recvfrom(l->sock, (char *)buf, sizeof(buf), 0, (struct sockaddr *)&from, &flen);
+		if (n < 0 && (WSAGetLastError() == WSAENOTSOCK || WSAGetLastError() == WSAEINTR))
+			return 0;	/* closed: forwarding stopped */
 		if (n < 0 || n > 65535)
 			continue;
 		EnterCriticalSection(&table_lock);
@@ -708,13 +733,10 @@ static DWORD WINAPI udp_listen(void *ud)
 	return 0;
 }
 
-int fwd_main(BTH_ADDR address, const char *name, int channel, struct fwd_listener *ls, int n)
+int fwd_listen(struct fwd_listener *ls, int n)
 {
 	int i;
 
-	box = address;
-	box_name = name;
-	box_channel = channel;
 	InitializeCriticalSection(&table_lock);
 	InitializeCriticalSection(&ctl_lock);
 	InitializeCriticalSection(&pool_lock);
@@ -723,8 +745,11 @@ int fwd_main(BTH_ADDR address, const char *name, int channel, struct fwd_listene
 		InitializeCriticalSection(&chans[i].lock);
 		InitializeConditionVariable(&chans[i].cv);
 	}
+	listeners = ls;
+	nlisteners = n;
 	for (i = 0; i < n; i++) {
 		struct sockaddr_in a;
+		int alen = sizeof(a);
 		BOOL one = TRUE;
 
 		ls[i].sock = socket(AF_INET, ls[i].spec.udp ? SOCK_DGRAM : SOCK_STREAM, 0);
@@ -740,22 +765,57 @@ int fwd_main(BTH_ADDR address, const char *name, int channel, struct fwd_listene
 				win_error(WSAGetLastError()));
 			return 1;
 		}
-		if (client_verbose)
-			say("127.0.0.1:%d -> %s port %d/%s", ls[i].spec.local, name, ls[i].spec.remote, proto(&ls[i].spec));
+		if (getsockname(ls[i].sock, (struct sockaddr *)&a, &alen) == 0)
+			ls[i].spec.local = ntohs(a.sin_port);	/* the port taken, for LOCAL 0 */
 	}
-	ctl = bt_connect(box_channel, &i);
+	return 0;
+}
+
+void fwd_announce(const char *name, int ports_to_stdout)
+{
+	int i;
+
+	for (i = 0; i < nlisteners; i++)
+		say("127.0.0.1:%d -> %s port %d/%s", listeners[i].spec.local, name, listeners[i].spec.remote,
+		    proto(&listeners[i].spec));
+	if (ports_to_stdout)
+		for (i = 0; i < nlisteners; i++)
+			printf("%d\n", listeners[i].spec.local);
+	fflush(stdout);
+}
+
+int fwd_start(BTH_ADDR address, const char *name, int channel, int console)
+{
+	int i, e;
+
+	box = address;
+	box_name = name;
+	box_channel = channel;
+	with_console = console;
+	ctl = bt_connect(box_channel, &e);
 	if (ctl == INVALID_SOCKET) {
-		say("can't reach %s on channel %d: %s%s", box_name, box_channel, win_error(i),
-		    i == WSAECONNREFUSED ? " (does it forward? btconsole serve --forward-channel)" : "");
+		say("can't reach %s on channel %d: %s%s%s", box_name, box_channel, win_error(e),
+		    e == WSAECONNREFUSED ? " (does it forward? btconsole serve --forward-channel)" : "",
+		    console ? "; no forwards" : "");
+		for (i = 0; console && i < nlisteners; i++)
+			closesocket(listeners[i].sock);
 		return 1;
 	}
 	if (client_verbose)
-		say("connected to %s", box_name);
+		say("forwards: connected to %s", box_name);
 	CloseHandle(CreateThread(NULL, 0, ctl_reader, (void *)ctl, 0, NULL));
+	for (i = 0; i < nlisteners; i++)
+		CloseHandle(CreateThread(NULL, 0, listeners[i].spec.udp ? udp_listen : tcp_listen, &listeners[i], 0, NULL));
+	return 0;
+}
+
+int fwd_main(BTH_ADDR address, const char *name, int channel, struct fwd_listener *ls, int n)
+{
+	if (fwd_listen(ls, n) || fwd_start(address, name, channel, 0))
+		return 1;
+	fwd_announce(name, 1);
 	if (client_verbose)
 		say("forwarding until interrupted (Ctrl-C); the box's access list says which ports it allows");
-	for (i = 0; i < n; i++)
-		CloseHandle(CreateThread(NULL, 0, ls[i].spec.udp ? udp_listen : tcp_listen, &ls[i], 0, NULL));
 	Sleep(INFINITE);
 	return 0;
 }

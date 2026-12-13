@@ -20,10 +20,20 @@ struct fwd_listener {
 	SOCKET sock;
 };
 
-/* LOCAL:REMOTE, LOCAL:REMOTE/udp (or /tcp), or PORT for both: 0, or -1. */
+/* LOCAL:REMOTE, LOCAL:REMOTE/udp (or /tcp), or PORT for both (LOCAL 0: the system picks): 0, or -1. */
 int fwd_parse(const char *s, struct fwd_spec *f);
 
-/* Listen on 127.0.0.1 for each and forward until the process ends; returns only on an error. */
+/* Listen on 127.0.0.1 for each; a LOCAL of 0 becomes the port taken. 0, or 1 (said why). */
+int fwd_listen(struct fwd_listener *ls, int n);
+
+/* The control channel to the box at ADDRESS, RFCOMM CHANNEL, and the listeners' threads. CONSOLE: beside a
+ * console, which goes on when the forwards stop. 0, or 1 (said why). */
+int fwd_start(BTH_ADDR address, const char *name, int channel, int console);
+
+/* "127.0.0.1:PORT -> NAME port REMOTE/PROTO" on stderr for each; with PORTS_TO_STDOUT the ports on stdout too. */
+void fwd_announce(const char *name, int ports_to_stdout);
+
+/* btconsole -N: fwd_listen, fwd_start and forward until the process ends; returns only on an error. */
 int fwd_main(BTH_ADDR address, const char *name, int channel, struct fwd_listener *ls, int n);
 
 #endif
