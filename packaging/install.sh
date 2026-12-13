@@ -86,7 +86,8 @@ if [ "$(uname -s)" = Darwin ]; then
 		die "cannot install $bin"
 	$as rm -f "$dir/bleconsole"	# a release before btconsole did both
 	say "installed the btconsole $VERSION client as $bin"
-	say "next: pair the Mac with the box (System Settings > Bluetooth), then: btconsole NAME"
+	say "next: open pairing mode on the box (sudo btconsole pairing --now), then run btconsole NAME"
+	say "here and accept the pairing dialog (System Settings doesn't list the box: it pairs over LE)"
 	say "a BLE serial adapter: btconsole scan, then btconsole NAME"
 	say "macOS asks once, per terminal app, to allow Bluetooth access"
 	exit 0
