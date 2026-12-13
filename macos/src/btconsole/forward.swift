@@ -11,6 +11,9 @@
 // word from the box ends btconsole too. (A ^C leaves the channels open: macOS keeps them after the
 // process has gone. The box closes them once its pings go unanswered.)
 // On a data channel TCP's bytes go as they are, and UDP's datagrams each behind a 2-byte length.
+// -R BOX:LOCAL asks "listen ID tcp BOX"; the box answers "ok ID 0" or "no ID why" (and btconsole ends),
+// then says "incoming CH BOX" for each connection there: we connect to 127.0.0.1:LOCAL and open CH, or say
+// "accepted CH" for an idle one of ours, or "refuse CH why". We open every channel, as for -L.
 //
 // IOBluetooth hands over a channel's data as it comes, with no way to hold it back, so what the local
 // program doesn't take yet is queued (up to inLimit, then the connection is given up). Toward the box,
@@ -24,6 +27,16 @@ struct ForwardSpec {
     var local: Int                     // 0: a free port, set by listen()
     let remote: Int, udp: Bool
     var proto: String { udp ? "udp" : "tcp" }
+}
+
+// -R BOX:LOCAL (or /tcp), or PORT for both; BOX 1024 and up. remote is the box's port.
+func parseReverse(_ s: String) -> ForwardSpec? {
+    var body = Substring(s)
+    if body.hasSuffix("/tcp") { body = body.dropLast(4) }
+    let p = body.split(separator: ":", omittingEmptySubsequences: false)
+    guard p.count == 1 || p.count == 2, p.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) }),
+          let a = Int(p[0]), let b = Int(p[p.count - 1]), (1024...65535).contains(a), (1...65535).contains(b) else { return nil }
+    return ForwardSpec(local: b, remote: a, udp: false)
 }
 
 // LOCAL:REMOTE, LOCAL:REMOTE/udp (or /tcp), or PORT for both; LOCAL 0 for a free port
@@ -226,13 +239,21 @@ private final class Chan {
     var netEOF = false, endSent = false, peerEnd = false, shut = false, discard = false
     var last = Date()
     var dropped = 0
+    var rev = false                    // -R: the connection came in at the box
     var label: String { spec.map { "\($0.remote)/\($0.proto)" } ?? "channel \(num)" }
+}
+
+private final class Reverse {           // -R: what the box listens on for us
+    let spec: ForwardSpec
+    var id = 0, up = false
+    init(_ spec: ForwardSpec) { self.spec = spec }
 }
 
 final class Forwarder: NSObject {
     let name: String
     private var opener: PipeOpener?, ctlNum = 0
     private var listeners: [Listener] = []
+    private var reverses: [Reverse] = []
     private var chans: [Chan] = []
     private var buf = [UInt8](repeating: 0, count: 65536)
     private var ctl: Pipe?, ctlUp = false, ctlOpening = false
@@ -289,13 +310,16 @@ final class Forwarder: NSObject {
         }
     }
 
+    // -R: asked for once the control channel is up
+    func reverse(_ specs: [ForwardSpec]) { reverses = specs.map { Reverse($0) } }
+
     // What each listener forwards, on stderr; with -N each local port on stdout too.
     func announce() {
         for l in listeners { say("127.0.0.1:\(l.spec.local) -> \(name) port \(l.spec.remote)/\(l.spec.proto)") }
         if !withConsole {
             for l in listeners { print(l.spec.local) }
             fflush(stdout)
-            if verbose >= 1 { say("forwarding until interrupted (^C); the box's access list says which ports it allows") }
+            if verbose >= 1 { say("forwarding until interrupted (^C)\(listeners.isEmpty ? "" : "; the box's access list says which ports -L may reach")") }
         }
     }
 
@@ -345,6 +369,10 @@ final class Forwarder: NSObject {
     private func controlDown(_ why: String) {
         guard !stopped else { return }
         say("control channel to \(name): \(why)\(withConsole ? "; forwarding stopped" : "")")
+        if reverses.contains(where: { !$0.up }) {   // what -R asked for never came: btconsole fails
+            if ctlUp { say("-R: the box closed it unanswered: it needs btconsole serve 0.6.5 or later") }
+            restoreTerminal(); exit(1)
+        }
         guard withConsole else { exit(1) }
         stopped = true
         for l in listeners { l.source?.cancel(); Darwin.close(l.fd) }
@@ -385,6 +413,11 @@ final class Forwarder: NSObject {
         if verbose >= 1 { say("connected to \(name)") }
         if !withConsole { announce() }   // -N: up now; a console says so when it starts
         for c in chans where c.state == .asked { ask(c) }
+        for r in reverses {
+            nextID += 1
+            r.id = nextID
+            send("listen \(r.id) tcp \(r.spec.remote)")
+        }
     }
 
     private func line(_ text: String) {
@@ -395,6 +428,16 @@ final class Forwarder: NSObject {
         guard f.count >= 2 else { return }
         if f[0] == "end", f.count == 3, let n = number(f[1]), let total = Int(f[2]), let c = chan(n) { peerEnded(c, total); return }
         if f[0] == "reset", let n = number(f[1]), let c = chan(n) { peerReset(c); return }
+        if f[0] == "incoming", f.count == 3, let n = number(f[1]), let port = Int(f[2]) { incoming(n, port); return }
+        if let id = Int(f[1]), let r = reverses.first(where: { $0.id == id && !$0.up }) {
+            if f[0] == "no" {           // what -R asked for isn't there: btconsole fails
+                say("-R \(r.spec.remote):\(r.spec.local): \(name) refused it: \(f.count > 2 ? f[2] : "?")")
+                restoreTerminal(); exit(1)
+            }
+            r.up = true
+            say("\(name) port \(r.spec.remote)/tcp -> 127.0.0.1:\(r.spec.local) here")
+            return
+        }
         guard let id = Int(f[1]), let c = chans.first(where: { $0.id == id && $0.state == .asked }) else { return }
         if f[0] == "no" {
             say("\(c.label): \(name) refused it: \(f.count > 2 ? f[2] : "?")")
@@ -421,6 +464,7 @@ final class Forwarder: NSObject {
                 guard c.state == .connecting else { return }
                 guard let p = pipe else {
                     say("\(c.label): the data channel didn't open: \(why ?? "?")")
+                    if c.rev { send("refuse \(c.num) the data channel didn't open") }
                     forget(c); return
                 }
                 c.channel = p
@@ -453,10 +497,14 @@ final class Forwarder: NSObject {
     private func accept(_ l: Listener) {
         let fd = Darwin.accept(l.fd, nil, nil)
         guard fd >= 0 else { return }
+        attach(newConn(l), fd)
+    }
+
+    // A local TCP connection, for channel c: read once it relays
+    private func attach(_ c: Chan, _ fd: Int32) {
         _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
         var one: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-        let c = newConn(l)
         c.fd = fd
         let rs = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
         rs.setEventHandler { [unowned self, unowned c] in self.netRead(c) }
@@ -464,6 +512,58 @@ final class Forwarder: NSObject {
         let ws = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: .main)
         ws.setEventHandler { [unowned self, unowned c] in self.netWrite(c) }
         c.writeSource = ws
+    }
+
+    // A TCP connection to port on this Mac's localhost: 127.0.0.1, else ::1. The fd, or why not.
+    private func connectLocal(_ port: Int) -> (Int32, String?) {
+        var a4 = sockaddr_in()
+        a4.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        a4.sin_family = sa_family_t(AF_INET)
+        a4.sin_port = in_port_t(UInt16(port).bigEndian)
+        a4.sin_addr.s_addr = in_addr_t(UInt32(0x7f000001).bigEndian)
+        var fd = socket(AF_INET, SOCK_STREAM, 0)
+        if fd >= 0 && withUnsafePointer(to: &a4, { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }) == 0 { return (fd, nil) }
+        let e = errno
+        if fd >= 0 { Darwin.close(fd) }
+        if e == ECONNREFUSED {
+            var a6 = sockaddr_in6()
+            a6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            a6.sin6_family = sa_family_t(AF_INET6)
+            a6.sin6_port = in_port_t(UInt16(port).bigEndian)
+            a6.sin6_addr = in6addr_loopback
+            fd = socket(AF_INET6, SOCK_STREAM, 0)
+            if fd >= 0 && withUnsafePointer(to: &a6, { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size)) } }) == 0 { return (fd, nil) }
+            if fd >= 0 { Darwin.close(fd) }
+        }
+        return (-1, "nothing on localhost port \(port) (\(String(cString: strerror(e))))")
+    }
+
+    // "incoming CH PORT": a connection to the box's -R port; to our localhost, on channel CH
+    private func incoming(_ n: Int, _ port: Int) {
+        guard let r = reverses.first(where: { $0.up && $0.spec.remote == port }) else {
+            send("refuse \(n) port \(port) wasn't asked for"); return
+        }
+        let (fd, why) = connectLocal(r.spec.local)
+        guard fd >= 0 else {
+            say("-R \(port): \(why ?? "?")")
+            send("refuse \(n) \(why ?? "?")"); return
+        }
+        if let c = chans.first(where: { $0.num == n && $0.channel != nil && $0.state != .closed }) {   // one of ours
+            guard c.state == .idle else { Darwin.close(fd); send("refuse \(n) channel \(n) is busy"); return }
+            c.rev = true; c.spec = r.spec; c.last = Date()
+            attach(c, fd)
+            send("accepted \(n)")
+            relay(c)
+            return
+        }
+        let c = Chan()
+        chans.append(c)
+        c.rev = true; c.spec = r.spec; c.num = n; c.last = Date()
+        attach(c, fd)
+        c.state = .connecting
+        openNext()
     }
 
     private func udpIn(_ l: Listener) {
@@ -485,7 +585,18 @@ final class Forwarder: NSObject {
     private func netRead(_ c: Chan) {
         let n = Darwin.read(c.fd, &buf, buf.count)
         if n < 0 && (errno == EAGAIN || errno == EINTR) { return }
-        if n < 0 { reset(c); return }
+        if n < 0 {
+            // The local connection failed (a reset): it ends as at its end, and what came from it before
+            // still goes, as ssh does; what comes for it now has nowhere to go. No "reset": that would have
+            // the box drop what it hasn't passed on yet.
+            trace("\(c.label): the local connection failed: \(String(cString: strerror(errno)))")
+            closeLocal(c)
+            c.toNet = []
+            c.discard = true
+            c.netEOF = true
+            progress(c)
+            return
+        }
         if n == 0 {
             c.netEOF = true
             setReading(c, false)
@@ -604,7 +715,7 @@ final class Forwarder: NSObject {
     private func idle(_ c: Chan) {
         if c.dropped > 0 { say("\(c.label): \(c.dropped) datagram\(c.dropped == 1 ? "" : "s") dropped (the channel was slower than they came)") }
         closeLocal(c)
-        c.spec = nil; c.listener = nil; c.id = 0
+        c.spec = nil; c.listener = nil; c.id = 0; c.rev = false
         c.toBT = []; c.toNet = []
         c.sent = 0; c.rcvd = 0; c.peerTotal = 0
         c.netEOF = false; c.endSent = false; c.peerEnd = false; c.shut = false; c.discard = false

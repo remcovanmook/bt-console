@@ -8,8 +8,12 @@
  * 22 CH" on the idle data channel CH. The box answers "ok ID CH", or "no ID why". Data channels are
  * reused, never closed while this runs: each end says "end CH BYTES" on the control channel when it
  * has sent its last byte (the receiver reads up to that byte), and "reset CH" when its local side
- * failed. The control channel lasts as long as this does: when it closes, btconsole ends. On a data channel TCP's bytes go as they are, and UDP's datagrams each behind its length
- * (2 bytes, big endian).
+ * failed. The control channel lasts as long as this does: when it closes, btconsole ends. On a data
+ * channel TCP's bytes go as they are, and UDP's datagrams each behind its length (2 bytes, big endian).
+ *
+ * -R BOX:LOCAL asks "listen ID tcp BOX"; the box answers "ok ID 0", or "no ID why" and btconsole ends.
+ * Then it says "incoming CH BOX" for each connection there: we connect to 127.0.0.1:LOCAL (or ::1) and
+ * open RFCOMM channel CH, or say "accepted CH" for an idle one of ours, or "refuse CH why".
  *
  * Threads and blocking sockets: RFCOMM has flow control, so a blocking send() is the back-pressure.
  * Each data channel has a reader thread, for as long as it lives; each connection a thread that
@@ -65,6 +69,10 @@ static int box_channel;
 static int with_console;	/* beside a console: the forwards end without it, and lines end in \r\n */
 static struct fwd_listener *listeners;
 static int nlisteners;
+static struct fwd_spec rspecs[FWD_MAX_SPECS];	/* -R: remote is the box's port */
+static unsigned rids[FWD_MAX_SPECS];
+static volatile int rup[FWD_MAX_SPECS];
+static int nrspecs;
 static struct chan chans[MAX_CHANS];
 static CRITICAL_SECTION pool_lock;	/* each chan's st (C_FREE, C_IDLE: who takes it) and refs */
 
@@ -112,6 +120,37 @@ int fwd_parse(const char *s, struct fwd_spec *f)
 	f->local = (int)a;
 	f->remote = (int)b;
 	return 0;
+}
+
+int fwd_parse_reverse(const char *s, struct fwd_spec *f)
+{
+	char *end;
+	long a, b;
+
+	a = b = strtol(s, &end, 10);
+	if (end == s)
+		return -1;
+	if (*end == ':') {
+		const char *p = end + 1;
+
+		b = strtol(p, &end, 10);
+		if (end == p)
+			return -1;
+	}
+	if (strcmp(end, "") && strcmp(end, "/tcp"))
+		return -1;
+	if (a < 1024 || a > 65535 || b < 1 || b > 65535 || strchr(s, '-') || strchr(s, '+') || strchr(s, ' '))
+		return -1;
+	f->remote = (int)a;
+	f->local = (int)b;
+	f->udp = 0;
+	return 0;
+}
+
+void fwd_reverse(const struct fwd_spec *f, int n)
+{
+	memcpy(rspecs, f, n * sizeof(*f));
+	nrspecs = n;
 }
 
 static const char *proto(const struct fwd_spec *s) { return s->udp ? "udp" : "tcp"; }
@@ -176,6 +215,13 @@ static void ctl_gone(void)
 {
 	int i;
 
+	for (i = 0; i < nrspecs; i++)
+		if (!rup[i]) {		/* what -R asked for never came: btconsole fails */
+			say("control channel to %s: closed", box_name);
+			say("-R: the box closed it unanswered: it needs btconsole serve 0.6.5 or later");
+			wincon_restore();
+			exit(1);
+		}
 	if (!with_console) {
 		say("control channel to %s: closed", box_name);
 		exit(1);
@@ -256,6 +302,34 @@ static void peer_says(const char *line)
 	LeaveCriticalSection(&c->lock);
 }
 
+/* The answer to a -R "listen": 1 if it was one. A refusal ends btconsole. */
+static int rev_answer(const char *line)
+{
+	char word[8];
+	unsigned id;
+	int i, off = 0;
+
+	if (sscanf(line, "%7s %u %n", word, &id, &off) < 2)
+		return 0;
+	for (i = 0; i < nrspecs; i++)
+		if (rids[i] == id && !rup[i])
+			break;
+	if (i == nrspecs)
+		return 0;
+	if (!strcmp(word, "no")) {
+		say("-R %d:%d: %s refused it: %s", rspecs[i].remote, rspecs[i].local, box_name, off ? line + off : "?");
+		wincon_restore();
+		exit(1);
+	}
+	if (strcmp(word, "ok"))
+		return 0;
+	rup[i] = 1;
+	say("%s port %d/tcp -> 127.0.0.1:%d here", box_name, rspecs[i].remote, rspecs[i].local);
+	return 1;
+}
+
+static DWORD WINAPI rev_conn(void *ud);
+
 static DWORD WINAPI ctl_reader(void *ud)
 {
 	SOCKET s = (SOCKET)ud;
@@ -282,6 +356,17 @@ static DWORD WINAPI ctl_reader(void *ud)
 			peer_says(line);
 			continue;
 		}
+		if (!strncmp(line, "incoming ", 9)) {	/* -R: a thread connects and opens it */
+			int *arg = malloc(2 * sizeof(int));
+
+			if (arg && sscanf(line, "incoming %d %d", &arg[0], &arg[1]) == 2)
+				CloseHandle(CreateThread(NULL, 0, rev_conn, arg, 0, NULL));
+			else
+				free(arg);
+			continue;
+		}
+		if (rev_answer(line))
+			continue;
 		if (sscanf(line, "%*s %u", &id) != 1)
 			continue;
 		EnterCriticalSection(&ctl_lock);
@@ -380,6 +465,42 @@ static DWORD WINAPI chan_reader(void *ud)
 	return 0;
 }
 
+/* A connection's fields, on channel c. */
+static void conn_init(struct chan *c, const struct fwd_spec *spec, SOCKET net, SOCKET udp, const struct sockaddr_in *src)
+{
+	EnterCriticalSection(&c->lock);
+	c->spec = spec;
+	c->net = net;
+	c->udp = udp;
+	if (src)
+		c->src = *src;
+	c->sent = c->rcvd = c->peer_total = 0;
+	c->end_sent = c->peer_end = c->in_done = c->discard = c->local_end = 0;
+	c->qlen = 0;
+	c->uhave = 0;
+	c->dropped = 0;
+	c->last = GetTickCount();
+	LeaveCriticalSection(&c->lock);
+}
+
+/* A new data channel to RFCOMM channel num, for c (C_OPENING, a ref taken): connected, its reader
+ * started, C_BUSY. 0, or -1 (e). */
+static int chan_open(struct chan *c, int num, int *e)
+{
+	c->bt = bt_connect(num, e);
+	if (c->bt == INVALID_SOCKET)
+		return -1;
+	c->num = num;
+	if (!c->ubuf)
+		c->ubuf = malloc(2 * 65536 + 2);
+	EnterCriticalSection(&pool_lock);
+	c->st = C_BUSY;
+	c->refs++;	/* its reader's */
+	LeaveCriticalSection(&pool_lock);
+	CloseHandle(CreateThread(NULL, 0, chan_reader, c, 0, NULL));
+	return 0;
+}
+
 /* A channel for a new connection, its connection's fields set: an idle one, asked for again, or a
  * new one. 0, or -1. */
 static int get_chan(struct chan **out, const struct fwd_spec *spec, SOCKET net, SOCKET udp, const struct sockaddr_in *src)
@@ -406,19 +527,7 @@ static int get_chan(struct chan **out, const struct fwd_spec *spec, SOCKET net, 
 		say("%d/%s: %d channels open already: refused", spec->remote, proto(spec), MAX_CHANS);
 		return -1;
 	}
-	EnterCriticalSection(&c->lock);
-	c->spec = spec;
-	c->net = net;
-	c->udp = udp;
-	if (src)
-		c->src = *src;
-	c->sent = c->rcvd = c->peer_total = 0;
-	c->end_sent = c->peer_end = c->in_done = c->discard = c->local_end = 0;
-	c->qlen = 0;
-	c->uhave = 0;
-	c->dropped = 0;
-	c->last = GetTickCount();
-	LeaveCriticalSection(&c->lock);
+	conn_init(c, spec, net, udp, src);
 
 	EnterCriticalSection(&ctl_lock);
 	for (i = 0; i < MAX_ASKS && slot < 0; i++)
@@ -448,19 +557,10 @@ static int get_chan(struct chan **out, const struct fwd_spec *spec, SOCKET net, 
 			*out = c;
 			return 0;
 		}
-		c->bt = bt_connect(num, &e);
-		if (c->bt == INVALID_SOCKET) {
+		if (chan_open(c, num, &e) < 0) {
 			say("%d/%s: the data channel didn't open: %s", spec->remote, proto(spec), win_error(e));
 			goto fail;
 		}
-		c->num = num;
-		if (!c->ubuf)
-			c->ubuf = malloc(2 * 65536 + 2);
-		EnterCriticalSection(&pool_lock);
-		c->st = C_BUSY;
-		c->refs++;	/* its reader's */
-		LeaveCriticalSection(&pool_lock);
-		CloseHandle(CreateThread(NULL, 0, chan_reader, c, 0, NULL));
 		*out = c;
 		return 0;
 	}
@@ -520,19 +620,12 @@ static void finish(struct chan *c)
 
 /* ---- TCP ---- */
 
-static DWORD WINAPI tcp_conn(void *ud)	/* a channel, then the local program to the box */
+/* The local program to the box, on c, then our end. */
+static void tcp_relay(struct chan *c, SOCKET net)
 {
-	struct fwd_listener *l = ((void **)ud)[0];
-	SOCKET net = (SOCKET)((void **)ud)[1];
-	struct chan *c;
 	char buf[16384];
 	int n;
 
-	free(ud);
-	if (get_chan(&c, &l->spec, net, INVALID_SOCKET, NULL) < 0) {
-		closesocket(net);
-		return 0;
-	}
 	while ((n = recv(net, buf, sizeof(buf), 0)) > 0) {
 		if (send_all(c->bt, buf, n) < 0)
 			break;		/* the channel failed: its reader ends the connection */
@@ -541,14 +634,124 @@ static DWORD WINAPI tcp_conn(void *ud)	/* a channel, then the local program to t
 		LeaveCriticalSection(&c->lock);
 	}
 	EnterCriticalSection(&c->lock);
-	if (n < 0 && !c->discard && c->st == C_BUSY) {	/* the local connection failed: the box stops */
+	/* The local connection failed (a reset): it ends as at its end, as ssh does; what comes for it
+	 * now has nowhere to go. No "reset": that would have the box drop what it hasn't passed on yet. */
+	if (n < 0)
 		c->discard = 1;
-		LeaveCriticalSection(&c->lock);
-		ctl_send("reset %d", c->num);
-		EnterCriticalSection(&c->lock);
-	}
 	LeaveCriticalSection(&c->lock);
 	finish(c);
+}
+
+static DWORD WINAPI tcp_conn(void *ud)	/* a channel, then the local program to the box */
+{
+	struct fwd_listener *l = ((void **)ud)[0];
+	SOCKET net = (SOCKET)((void **)ud)[1];
+	struct chan *c;
+
+	free(ud);
+	if (get_chan(&c, &l->spec, net, INVALID_SOCKET, NULL) < 0) {
+		closesocket(net);
+		return 0;
+	}
+	tcp_relay(c, net);
+	return 0;
+}
+
+/* A TCP connection to port on this computer's localhost: 127.0.0.1, else ::1. INVALID_SOCKET (e). */
+static SOCKET connect_local(int port, int *e)
+{
+	struct sockaddr_in a4;
+	struct sockaddr_in6 a6;
+	SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
+
+	memset(&a4, 0, sizeof(a4));
+	a4.sin_family = AF_INET;
+	a4.sin_port = htons((u_short)port);
+	a4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (s != INVALID_SOCKET && connect(s, (struct sockaddr *)&a4, sizeof(a4)) == 0)
+		return s;
+	*e = WSAGetLastError();
+	if (s != INVALID_SOCKET)
+		closesocket(s);
+	if (*e != WSAECONNREFUSED)
+		return INVALID_SOCKET;
+	memset(&a6, 0, sizeof(a6));
+	a6.sin6_family = AF_INET6;
+	a6.sin6_port = htons((u_short)port);
+	a6.sin6_addr.s6_addr[15] = 1;
+	s = socket(AF_INET6, SOCK_STREAM, 0);
+	if (s != INVALID_SOCKET && connect(s, (struct sockaddr *)&a6, sizeof(a6)) == 0)
+		return s;
+	if (s != INVALID_SOCKET)
+		closesocket(s);
+	return INVALID_SOCKET;
+}
+
+/* -R: "incoming CH PORT", a connection to the box's PORT: to our localhost, on channel CH. */
+static DWORD WINAPI rev_conn(void *ud)
+{
+	int num = ((int *)ud)[0], port = ((int *)ud)[1], i, e = 0, isnew = 0;
+	const struct fwd_spec *spec = NULL;
+	struct chan *c = NULL;
+	SOCKET net;
+
+	free(ud);
+	for (i = 0; i < nrspecs && !spec; i++)
+		if (rup[i] && rspecs[i].remote == port)
+			spec = &rspecs[i];
+	if (!spec) {
+		ctl_send("refuse %d port %d wasn't asked for", num, port);
+		return 0;
+	}
+	net = connect_local(spec->local, &e);
+	if (net == INVALID_SOCKET) {
+		say("-R %d: nothing on localhost port %d (%s)", port, spec->local, win_error(e));
+		ctl_send("refuse %d nothing on localhost port %d (%s)", num, spec->local, win_error(e));
+		return 0;
+	}
+	EnterCriticalSection(&pool_lock);
+	for (i = 0; i < MAX_CHANS && !c; i++)
+		if ((chans[i].st == C_IDLE || chans[i].st == C_BUSY || chans[i].st == C_OPENING) &&
+		    chans[i].num == num && chans[i].bt != INVALID_SOCKET)
+			c = &chans[i];
+	if (c && c->st != C_IDLE) {
+		LeaveCriticalSection(&pool_lock);
+		closesocket(net);
+		ctl_send("refuse %d channel %d is busy", num, num);
+		return 0;
+	}
+	for (i = 0; i < MAX_CHANS && !c; i++)
+		if (chans[i].st == C_FREE)
+			c = &chans[i], isnew = 1;
+	if (c) {
+		c->st = isnew ? C_OPENING : C_BUSY;
+		c->refs++;
+	}
+	LeaveCriticalSection(&pool_lock);
+	if (!c) {
+		closesocket(net);
+		say("-R %d: %d channels open already: refused", port, MAX_CHANS);
+		ctl_send("refuse %d %d channels open already", num, MAX_CHANS);
+		return 0;
+	}
+	conn_init(c, spec, net, INVALID_SOCKET, NULL);
+	if (!isnew) {
+		ctl_send("accepted %d", num);
+	} else if (chan_open(c, num, &e) < 0) {
+		say("-R %d: the data channel didn't open: %s", port, win_error(e));
+		ctl_send("refuse %d the data channel didn't open", num);
+		EnterCriticalSection(&pool_lock);
+		c->st = C_DEAD;
+		LeaveCriticalSection(&pool_lock);
+		EnterCriticalSection(&c->lock);
+		c->spec = NULL;
+		c->net = INVALID_SOCKET;
+		LeaveCriticalSection(&c->lock);
+		closesocket(net);
+		put(c);
+		return 0;
+	}
+	tcp_relay(c, net);
 	return 0;
 }
 
@@ -804,6 +1007,10 @@ int fwd_start(BTH_ADDR address, const char *name, int channel, int console)
 	if (client_verbose)
 		say("forwards: connected to %s", box_name);
 	CloseHandle(CreateThread(NULL, 0, ctl_reader, (void *)ctl, 0, NULL));
+	for (i = 0; i < nrspecs; i++) {
+		rids[i] = (unsigned)InterlockedIncrement(&next_id);
+		ctl_send("listen %u tcp %d", rids[i], rspecs[i].remote);
+	}
 	for (i = 0; i < nlisteners; i++)
 		CloseHandle(CreateThread(NULL, 0, listeners[i].spec.udp ? udp_listen : tcp_listen, &listeners[i], 0, NULL));
 	return 0;
@@ -815,7 +1022,7 @@ int fwd_main(BTH_ADDR address, const char *name, int channel, struct fwd_listene
 		return 1;
 	fwd_announce(name, 1);
 	if (client_verbose)
-		say("forwarding until interrupted (Ctrl-C); the box's access list says which ports it allows");
+		say("forwarding until interrupted (Ctrl-C)%s", n ? "; the box's access list says which ports -L may reach" : "");
 	Sleep(INFINITE);
 	return 0;
 }

@@ -942,8 +942,9 @@ static void usage(FILE *f)
 {
 	fprintf(f, "usage: btconsole [options] NAME|ADDRESS [channel]   connect (\"~.\" at the start of a line quits)\n"
 		   "       btconsole ping [-c N] [options] NAME|ADDRESS [channel]   is the console there? (no login)\n"
-		   "       btconsole -L LOCAL:REMOTE[/udp] [-L ...] [-N] NAME|ADDRESS   the console, and ports forwarded\n"
-		   "                                          to the box's localhost (-N: the forwards only)\n"
+		   "       btconsole -L LOCAL:REMOTE[/udp] [-R BOX:LOCAL] [...] [-N] NAME|ADDRESS   the console, and\n"
+		   "                                          ports forwarded to the box's localhost (-L) or from it\n"
+		   "                                          to this computer's (-R); -N: the forwards only\n"
 		   "       btconsole scan                     the devices Windows knows, and over what\n"
 		   "       btconsole --list                   the hosts file, and the devices Windows knows\n"
 		   "       btconsole --profiles               the BLE serial adapters it knows\n"
@@ -972,10 +973,13 @@ static void usage(FILE *f)
 		   "sender) to port REMOTE on the box's localhost, as ssh -L does; /udp for UDP; PORT alone\n"
 		   "for the same port at both ends; LOCAL 0 for a free port. Each one's port is on stderr\n"
 		   "(127.0.0.1:PORT -> ...) before the console starts; they end with it. -N, --no-console:\n"
-		   "the forwards only, until interrupted (Ctrl-C), each local port on stdout once they're up.\n"
-		   "Over RFCOMM only. The box's access list must give the port to this computer\n"
-		   "(btconsole devices allow --forward). --forward-channel N: the box's RFCOMM channel for\n"
-		   "it, if it isn't %d.\n", DEFAULT_CHANNEL, DEFAULT_FORWARD_CHANNEL);
+		   "the forwards only, until interrupted (Ctrl-C), each -L's local port on stdout once they're up.\n"
+		   "The box's access list must give -L's port to this computer (btconsole devices allow --forward).\n"
+		   "-R BOX:LOCAL: have the box listen on its localhost port BOX (1024 and up) and carry each\n"
+		   "connection there to port LOCAL on this computer's localhost, as ssh -R does, e.g. a proxy for\n"
+		   "the box's package manager; TCP only; PORT alone for the same port at both ends. If BOX is in\n"
+		   "use on the box, btconsole stops and says so. Forwards go over RFCOMM only.\n"
+		   "--forward-channel N: the box's RFCOMM channel for them, if it isn't %d.\n", DEFAULT_CHANNEL, DEFAULT_FORWARD_CHANNEL);
 }
 
 int main(int argc, char **argv)
@@ -983,6 +987,8 @@ int main(int argc, char **argv)
 	struct opts o;
 	struct target t;
 	struct fwd_listener fl[FWD_MAX_SPECS];
+	struct fwd_spec rf[FWD_MAX_SPECS];
+	int nrf = 0;
 	const char *who = NULL, *chan = NULL, *s = NULL, *w = NULL, *n = NULL;
 	int i = 1, do_ping = 0, all = 0, count = 1, nfl = 0, no_console = 0, fchannel = DEFAULT_FORWARD_CHANNEL, received = 0, mask, tr;
 	char buf[4096];
@@ -1068,6 +1074,12 @@ int main(int argc, char **argv)
 					FWD_MAX_SPECS);
 				return 2;
 			}
+		} else if (!do_ping && (!strcmp(a, "-R") || !strcmp(a, "--reverse")) && i + 1 < argc) {
+			if (nrf == FWD_MAX_SPECS || fwd_parse_reverse(argv[++i], &rf[nrf++]) < 0) {
+				fprintf(stderr, "btconsole: -R %s: BOX:LOCAL or PORT, TCP, BOX 1024 and up (%d at most)\n", argv[i],
+					FWD_MAX_SPECS);
+				return 2;
+			}
 		} else if (!do_ping && (!strcmp(a, "-N") || !strcmp(a, "--no-console"))) {
 			no_console = 1;
 		} else if (!do_ping && !strcmp(a, "--forward-channel") && i + 1 < argc) {
@@ -1134,8 +1146,8 @@ int main(int argc, char **argv)
 		}
 		o.want.custom = 1;
 	}
-	if (no_console && !nfl) {
-		fprintf(stderr, "btconsole: -N is for forwards only: it needs -L\n");
+	if (no_console && !nfl && !nrf) {
+		fprintf(stderr, "btconsole: -N is for forwards only: it needs -L or -R\n");
 		return 2;
 	}
 	if (getenv("BTCONSOLE_DEBUG") || getenv("BLECONSOLE_DEBUG"))
@@ -1150,13 +1162,14 @@ int main(int argc, char **argv)
 	}
 	if (resolve(who, &o, &t) < 0)
 		return 2;
-	if (nfl && !t.classic[0]) {
-		fprintf(stderr, "btconsole: -L forwards over RFCOMM, and no classic address is known for %s\n", who);
+	if ((nfl || nrf) && !t.classic[0]) {
+		fprintf(stderr, "btconsole: -L and -R forward over RFCOMM, and no classic address is known for %s\n", who);
 		return 2;
 	}
+	fwd_reverse(rf, nrf);
 	if (no_console)
 		return fwd_main(parse_address(t.classic), who, fchannel, fl, nfl);
-	if (nfl && fwd_listen(fl, nfl))		/* the ports first: a taken one stops it here */
+	if ((nfl || nrf) && fwd_listen(fl, nfl))		/* the ports first: a taken one stops it here */
 		return 1;
 	mask = candidates(who, &o, &t);
 	if (!mask)
@@ -1185,7 +1198,7 @@ int main(int argc, char **argv)
 	else
 		fprintf(stderr, "[btconsole] connected to %s (%s, GATT %s); ~. to quit\r\n", link_dev->name,
 			link_dev->address, gatt_profile());
-	if (nfl) {	/* beside the console: over RFCOMM, whichever way the console went (Windows has no LE channels) */
+	if (nfl || nrf) {	/* beside the console: over RFCOMM, whichever way the console went (Windows has no LE channels) */
 		fwd_announce(who, 0);
 		fwd_start(parse_address(t.classic), who, fchannel, 1);
 	}

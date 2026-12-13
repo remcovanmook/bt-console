@@ -545,8 +545,9 @@ let usage = """
            btconsole ping [--all] [-c N] NAME|ADDRESS|ID  is the console there? (--all: over each transport
                                                          in turn; -c, --count: N rounds)
            btconsole scan [-a] [-t SECONDS]           what an LE scan finds, and the paired devices (-a: all)
-           btconsole [options] -L LOCAL:REMOTE[/udp] [-L ...] [-N] NAME|ADDRESS
+           btconsole [options] -L LOCAL:REMOTE[/udp] [-R BOX:LOCAL] [...] [-N] NAME|ADDRESS
                                                       the console, and ports forwarded to the box's localhost
+                                                      (-L), or from it to this Mac's (-R)
            btconsole --probe NAME|ADDRESS [channel]   send one CR, print what comes back for 8 s
            btconsole -l, --list                       ~/.btconsole/hosts and the Mac's paired devices
            btconsole --profiles                       the BLE serial adapters it knows
@@ -572,13 +573,18 @@ let usage = """
       -b, --baud N         Airconsole: set the serial line to N baud, 8N1
       --raw                Airconsole: plain bytes, no Telnet
       --pace MS            wait MS after each packet sent, for an adapter that drops pasted text
-    port forwarding, over RFCOMM:
+    port forwarding:
       -L LOCAL:REMOTE      listen on 127.0.0.1 port LOCAL and carry each connection (or each UDP sender)
                            to port REMOTE on the box's localhost, as ssh -L does, for as long as the console
                            session lasts; /udp for UDP; PORT alone for the same port at both ends; LOCAL 0
                            for a free port, which it says once the session starts. The box's access list
                            must give the port to this Mac (btconsole devices allow --forward).
-      -N, --no-console     forwards only, until interrupted (^C); each local port on stdout once they're up
+      -R BOX:LOCAL         have the box listen on its localhost port BOX (1024 and up) and carry each
+                           connection there to port LOCAL on this Mac's localhost, as ssh -R does, e.g. a
+                           proxy for the box's package manager; TCP only; PORT alone for the same port at
+                           both ends. If BOX is in use on the box, btconsole stops and says so
+      -N, --no-console     forwards only, until interrupted (^C); each -L's local port on stdout once
+                           they're up
       --forward-channel N  the box's RFCOMM channel for it, if it isn't 23
     """
 
@@ -587,7 +593,7 @@ var mode = Mode.connect
 var noRFCOMM = false, noBLE = false, noChannel = false, leOnly = false
 var leOpts = LEOptions()
 var sendCR = true, dmesg = false, scanAll = false, scanSeconds = 8.0, pingCount = 1, pingAll = false
-var forwardSpecs: [ForwardSpec] = [], forwardChannel = 23, noConsole = false
+var forwardSpecs: [ForwardSpec] = [], reverseSpecs: [ForwardSpec] = [], forwardChannel = 23, noConsole = false
 var positional: [String] = []
 
 var args = Array(CommandLine.arguments.dropFirst())
@@ -640,6 +646,12 @@ while i < args.count {
             fail("btconsole: -L \(v): LOCAL:REMOTE, LOCAL:REMOTE/udp or PORT (16 at most)")
         }
         forwardSpecs.append(f)
+    case "-R", "--reverse":
+        let v = value()
+        guard let f = parseReverse(v), reverseSpecs.count < 16 else {
+            fail("btconsole: -R \(v): BOX:LOCAL or PORT, TCP, BOX 1024 and up (16 at most)")
+        }
+        reverseSpecs.append(f)
     case "-N", "--no-console": noConsole = true
     case "--forward-channel":
         let v = value()
@@ -661,10 +673,10 @@ while i < args.count {
 }
 if verbose >= 2 { setenv("BTCONSOLE_DEBUG", "1", 1) }   // for forward.swift
 if noConsole {
-    guard !forwardSpecs.isEmpty else { fail("btconsole: -N is for forwards only: it needs -L\n" + usage) }
+    guard !forwardSpecs.isEmpty || !reverseSpecs.isEmpty else { fail("btconsole: -N is for forwards only: it needs -L or -R\n" + usage) }
     guard mode == .connect, !dmesg else { fail(usage) }
     mode = .forward
-} else if !forwardSpecs.isEmpty && mode != .connect {
+} else if (!forwardSpecs.isEmpty || !reverseSpecs.isEmpty) && mode != .connect {
     fail(usage)
 }
 if leOpts.service != nil || leOpts.write != nil || leOpts.notify != nil {
@@ -675,7 +687,7 @@ if leOpts.service != nil || leOpts.write != nil || leOpts.notify != nil {
     leOpts.notify = leOpts.notify ?? leOpts.write
 }
 if noBLE && (noRFCOMM || leOnly) { fail("btconsole: --no-ble with --no-rfcomm, or with an option for a BLE adapter, leaves nothing") }
-if (mode == .probe || !forwardSpecs.isEmpty) && leOnly { fail("btconsole: --probe and -L need a btconsole server, not a BLE serial adapter") }
+if (mode == .probe || !forwardSpecs.isEmpty || !reverseSpecs.isEmpty) && leOnly { fail("btconsole: --probe, -L and -R need a btconsole server, not a BLE serial adapter") }
 if mode == .probe && noRFCOMM { fail("btconsole: --probe goes over RFCOMM") }
 
 if mode == .scan {
@@ -704,11 +716,12 @@ let forwardLEPSM = 0xc5
 // -N: over LE where the box's L2CAP channel has worked before (or --no-rfcomm), as the console's race would go
 let forwardOverLE = mode == .forward && !noBLE && !leOnly && (target.le != nil || !target.scanNames.isEmpty) &&
     (noRFCOMM || target.last == .l2cap || target.classic == nil)
-if !forwardSpecs.isEmpty {
+if !forwardSpecs.isEmpty || !reverseSpecs.isEmpty {
     if mode == .forward && !forwardOverLE && target.classic == nil { fail("btconsole: -N: no Bluetooth address known for \"\(who)\" (btconsole --list)") }
     forwarder = Forwarder(name: who, withConsole: mode != .forward)
     signal(SIGPIPE, SIG_IGN)
     forwarder!.listen(forwardSpecs)
+    forwarder!.reverse(reverseSpecs)
 }
 // The forwards' channels over the console's link: LE if it won the race, else RFCOMM
 func startForwards(over link: Link?) {
