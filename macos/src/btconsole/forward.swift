@@ -5,7 +5,8 @@
 // the box answers "ok ID CH" or "no ID why". Each end says "end CH BYTES" on the control channel when it
 // has sent its last byte, and "reset CH" when its local side failed. Data channels are reused and never
 // closed: on macOS (26), closing one channel to a device, at either end, takes another one down too.
-// The control channel lasts as long as this does: when it closes, btconsole ends. The box sends "ping"
+// The control channel lasts as long as this does: when it closes, btconsole -N ends (next to a console, only
+// the forwards do; the console's own channel is left alone). The box sends "ping"
 // every 15 s and we answer "pong"; macOS doesn't always say a channel has closed, so 40 s without a
 // word from the box ends btconsole too. (A ^C leaves the channels open: macOS keeps them after the
 // process has gone. The box closes them once its pings go unanswered.)
@@ -19,23 +20,25 @@ import Foundation
 import IOBluetooth
 
 struct ForwardSpec {
-    let local: Int, remote: Int, udp: Bool
+    var local: Int                     // 0: a free port, set by listen()
+    let remote: Int, udp: Bool
     var proto: String { udp ? "udp" : "tcp" }
 }
 
-// LOCAL:REMOTE, LOCAL:REMOTE/udp (or /tcp), or PORT for both
+// LOCAL:REMOTE, LOCAL:REMOTE/udp (or /tcp), or PORT for both; LOCAL 0 for a free port
 func parseForward(_ s: String) -> ForwardSpec? {
     var body = Substring(s), udp = false
     if body.hasSuffix("/udp") { udp = true; body = body.dropLast(4) } else if body.hasSuffix("/tcp") { body = body.dropLast(4) }
     let p = body.split(separator: ":", omittingEmptySubsequences: false)
     guard p.count == 1 || p.count == 2, let a = Int(p[0]), let b = Int(p[p.count - 1]),
-          (1...65535).contains(a), (1...65535).contains(b), p.allSatisfy({ $0.allSatisfy(\.isNumber) }) else { return nil }
+          (0...65535).contains(a), (1...65535).contains(b), p.allSatisfy({ $0.allSatisfy(\.isNumber) }) else { return nil }
     return ForwardSpec(local: a, remote: b, udp: udp)
 }
 
 private let fwdDebug = ProcessInfo.processInfo.environment["BTCONSOLE_DEBUG"] != nil
-private func trace(_ m: @autoclosure () -> String) { if fwdDebug { FileHandle.standardError.write("[btconsole] debug: \(m())\n".data(using: .utf8)!) } }
-private func say(_ m: String) { FileHandle.standardError.write("[btconsole] \(m)\n".data(using: .utf8)!) }
+private var eol = "\n"                 // "\r\n" next to a console, whose terminal is raw
+private func trace(_ m: @autoclosure () -> String) { if fwdDebug { FileHandle.standardError.write("[btconsole] debug: \(m())\(eol)".data(using: .utf8)!) } }
+private func say(_ m: String) { FileHandle.standardError.write("[btconsole] \(m)\(eol)".data(using: .utf8)!) }
 
 private let outLimit = 256 * 1024     // toward the box: stop reading the local socket
 private let inLimit = 4 << 20         // from the box: give up past this
@@ -84,14 +87,18 @@ final class Forwarder: NSObject, IOBluetoothRFCOMMChannelDelegate {
     // channel, and the first is lost. So the others wait (state .connecting) until it completes.
     private var opening: Chan?
     private var heard = Date()         // the last line from the box
+    private let withConsole: Bool      // not -N: losing the box ends the forwards, not btconsole
+    private var stopped = false
 
-    init(device: IOBluetoothDevice, name: String, channel: Int) {
+    init(device: IOBluetoothDevice, name: String, channel: Int, withConsole: Bool) {
         self.device = device; self.name = name; self.ctlNum = BluetoothRFCOMMChannelID(channel)
+        self.withConsole = withConsole
+        if withConsole { eol = "\r\n" }
     }
 
-    // Bind every -L on 127.0.0.1; exits if one can't be had.
+    // Bind every -L on 127.0.0.1 (LOCAL 0: a free one); exits if one can't be had.
     func listen(_ specs: [ForwardSpec]) {
-        for s in specs {
+        for var s in specs {
             let fd = socket(AF_INET, s.udp ? SOCK_DGRAM : SOCK_STREAM, 0)
             var one: Int32 = 1
             setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
@@ -102,10 +109,13 @@ final class Forwarder: NSObject, IOBluetoothRFCOMMChannelDelegate {
             a.sin_addr.s_addr = in_addr_t(UInt32(0x7f000001).bigEndian)
             let ok = withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } } == 0
-            if fd < 0 || !ok || (!s.udp && Darwin.listen(fd, 16) < 0) {
-                FileHandle.standardError.write("btconsole: -L \(s.local): 127.0.0.1 port \(s.local): \(String(cString: strerror(errno)))\n".data(using: .utf8)!)
+            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            if fd < 0 || !ok || (!s.udp && Darwin.listen(fd, 16) < 0) || withUnsafeMutablePointer(to: &a, {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &len) } }) < 0 {
+                FileHandle.standardError.write("btconsole: -L \(s.local):\(s.remote): 127.0.0.1 port \(s.local): \(String(cString: strerror(errno)))\n".data(using: .utf8)!)
                 exit(1)
             }
+            s.local = Int(UInt16(bigEndian: a.sin_port))   // the one the system picked, for LOCAL 0
             _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
             let l = Listener(s, fd)
             let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
@@ -113,14 +123,22 @@ final class Forwarder: NSObject, IOBluetoothRFCOMMChannelDelegate {
             src.resume()
             l.source = src
             listeners.append(l)
-            if verbose >= 1 { say("127.0.0.1:\(s.local) -> \(name) port \(s.remote)/\(s.proto)") }
         }
-        if verbose >= 1 { say("forwarding until interrupted (^C); the box's access list says which ports it allows") }
         Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [unowned self] _ in
-            for c in self.chans where c.state == .relay && c.spec?.udp == true && !c.netEOF &&
+            for c in self.chans where !self.stopped && c.state == .relay && c.spec?.udp == true && !c.netEOF &&
                 Date().timeIntervalSince(c.last) >= udpIdle {
                 c.netEOF = true; self.progress(c)   // our end; the box answers with its own
             }
+        }
+    }
+
+    // What each listener forwards, on stderr; with -N each local port on stdout too.
+    func announce() {
+        for l in listeners { say("127.0.0.1:\(l.spec.local) -> \(name) port \(l.spec.remote)/\(l.spec.proto)") }
+        if !withConsole {
+            for l in listeners { print(l.spec.local) }
+            fflush(stdout)
+            if verbose >= 1 { say("forwarding until interrupted (^C); the box's access list says which ports it allows") }
         }
     }
 
@@ -145,10 +163,18 @@ final class Forwarder: NSObject, IOBluetoothRFCOMMChannelDelegate {
         if st != kIOReturnSuccess { controlDown(String(format: "can't open it: 0x%08x", st)) }
     }
 
-    // The control channel went, or never came: btconsole ends (the box closes our data channels).
+    // The control channel went, or never came: btconsole -N ends (the box closes our data channels). Next to a
+    // console the forwards stop: the listeners and local connections close, the Bluetooth channels are left be
+    // (closing one can take the console's down too).
     private func controlDown(_ why: String) {
-        say("control channel to \(name): \(why)")
-        exit(1)
+        guard !stopped else { return }
+        say("control channel to \(name): \(why)\(withConsole ? "; forwarding stopped" : "")")
+        guard withConsole else { exit(1) }
+        stopped = true
+        for l in listeners { l.source?.cancel(); Darwin.close(l.fd) }
+        listeners = []
+        for c in chans { closeLocal(c); c.state = .closed }
+        chans = []
     }
 
     // A line to the box (before the control channel is up, requests wait: controlUp asks them)
@@ -178,11 +204,13 @@ final class Forwarder: NSObject, IOBluetoothRFCOMMChannelDelegate {
     private func controlUp() {
         ctlUp = true
         heard = Date()
-        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [unowned self] _ in
+        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [unowned self] t in
+            if stopped { t.invalidate(); return }
             if let ch = ctl, !ch.isOpen() { controlDown("closed") }
             if Date().timeIntervalSince(heard) > 40 { controlDown("nothing from \(name) for 40 s") }
         }
         if verbose >= 1 { say("connected to \(name)") }
+        if !withConsole { announce() }   // -N: up now; a console says so when it starts
         for c in chans where c.state == .asked { ask(c) }
     }
 
