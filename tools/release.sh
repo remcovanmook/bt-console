@@ -17,11 +17,14 @@
 #   btconsole-macos.sh             the macOS client, as a self-installer (with --macos)
 #   btconsole-windows-ARCH.exe     the Windows client (x64, arm64), and
 #   btconsole-windows-install.ps1  what installs it for the user
-#   btconsole_*.deb, *.rpm, *.apk  packages
+#   btconsole_*.deb, *.rpm, *.apk  packages, and for OpenWrt on mips and mipsel *_24kc.ipk (opkg,
+#                                  to 24.10) and *_24kc.apk (apk-tools 3, 25.12 on)
 #   btconsole-VERSION-src.tar.gz, basu-TAG-src.tar.gz, SHA256SUMS
 #
 #   ZIG, BASU_SRC, BASU_TAG, BASU_URL   as for tools/cross-build.sh
 #   NFPM                      nfpm command (default: nfpm)
+#   APK                       apk-tools 3's apk, for OpenWrt's packages (default: apk), run
+#                             under fakeroot
 #   HEXEC_SRC                 hexec checkout (default: build/hexec-src, fetched at HEXEC_REF)
 #   BASE_URL                  where the files are downloaded from (default: this repository's
 #                             GitHub release for the tag); for testing
@@ -29,6 +32,7 @@
 set -eu
 
 NFPM=${NFPM:-nfpm}
+APK=${APK:-apk}
 HEXEC_URL=${HEXEC_URL:-https://github.com/remcovanmook/hexec}
 HEXEC_REF=${HEXEC_REF:-ae37eb3}
 BASU_TAG=${BASU_TAG:-v0.2.1}
@@ -55,6 +59,9 @@ export BASU_SRC BASU_TAG BASU_URL
 
 [ -z "$(git status --porcelain)" ] || [ -n "${ALLOW_DIRTY:-}" ] || die "uncommitted changes (ALLOW_DIRTY=1 to build anyway)"
 command -v "$NFPM" >/dev/null || die "nfpm not found (NFPM=...)"
+"$APK" --version 2>/dev/null | grep -q '^apk-tools 3\.' || die "apk-tools 3 not found (APK=...)"
+command -v fakeroot >/dev/null || die "fakeroot not found"
+umask 022	# the packages and tarballs take their modes from the files staged here
 VERSION=$(git describe --tags --always --dirty)
 tag=$(git describe --tags --exact-match 2>/dev/null || true)
 case $tag in
@@ -123,8 +130,46 @@ pkg_arch() {
 	armv6) echo "arm6 deb apk" ;;	# Debian armhf and Raspberry Pi OS (armv6) alike
 	riscv64) echo "riscv64 deb rpm apk" ;;
 	ppc64le) echo "ppc64le deb rpm apk" ;;
-	*) echo "" ;;			# mips, mipsel: OpenWrt, through the self-installer
+	# OpenWrt's opkg (to 24.10): mips32r2 routers, ath79 and lantiq, ramips (MT7621, MT76x8)
+	mips) echo "mips_24kc ipk apk3" ;;
+	mipsel) echo "mipsel_24kc ipk apk3" ;;
+	*) echo "" ;;
 	esac
+}
+
+# OpenWrt 25.12's apk-tools 3 package, laid out as OpenWrt's own: the files, the lists sysupgrade
+# keeps the configuration by in lib/apk/packages, and the scripts, post-upgrade with PKG_UPGRADE=1.
+openwrt_apk() {	# openwrt_apk STAGE ARCH OUT
+	r=$1/apk-root
+	l=$r/lib/apk/packages
+	mkdir -p "$r/usr/bin" "$r/etc/btconsole" "$r/etc/init.d" "$r/etc/config" "$r/usr/share/btconsole" \
+		"$r/usr/share/doc" "$l"
+	install -m 755 "$1/btconsole" "$r/usr/bin/btconsole"
+	install -m 644 "$1/conf/btconsole.conf" "$r/etc/btconsole/btconsole.conf"
+	install -m 755 "$1/openwrt/btconsole.init" "$r/etc/init.d/btconsole"
+	install -m 644 "$1/openwrt/btconsole.config" "$r/etc/config/btconsole"
+	install -m 755 "$1/openwrt/btconsole.button" "$r/usr/share/btconsole/btconsole.button"
+	cp -R "$1/doc" "$r/usr/share/doc/btconsole"
+	printf '%s\n' /etc/btconsole/btconsole.conf /etc/config/btconsole > "$l/btconsole.conffiles"
+	for f in $(cat "$l/btconsole.conffiles"); do
+		echo "$f $(sha256sum "$r$f" | cut -d' ' -f1)"
+	done > "$l/btconsole.conffiles_static"
+	(cd "$r" && find . ! -type d ! -path './lib/apk/*' | sed 's|^\.||' | sort) > "$l/btconsole.list"
+	{ echo '#!/bin/sh'; echo 'export PKG_UPGRADE=1'; sed 1d "$TOP/packaging/postinstall.sh"; } > "$1/post-upgrade"
+	case $tag in
+	v[0-9]*.*) apkver=$pkgver-r1 ;;
+	*) apkver=0.0.0_git$(git log -1 --format=%cd --date=format:%Y%m%d%H%M%S)-r1 ;;
+	esac
+	fakeroot sh -c 'chown -R 0:0 "$1" && exec "$2" mkpkg --files "$1" --output "$3" \
+		--info name:btconsole --info "version:$4" --info "arch:$5" \
+		--info "description:Login console over Bluetooth RFCOMM and Bluetooth Low Energy, server and client" \
+		--info license:GPL-2.0-or-later --info origin:btconsole \
+		--info url:https://github.com/remcovanmook/bt-console \
+		--info "maintainer:bt-console <noreply@users.noreply.github.com>" \
+		--info depends:kmod-bluetooth \
+		--script "post-install:$7" --script "post-upgrade:$6" \
+		--script "pre-deinstall:$8"' \
+		- "$r" "$APK" "$3" "$apkver" "$2" "$1/post-upgrade" "$TOP/packaging/postinstall.sh" "$TOP/packaging/preremove.sh"
 }
 
 # ---- Linux: a self-installer and packages per architecture ------------------------------------
@@ -148,6 +193,10 @@ for bin in dist/btconsole-linux-*; do
 	mkdir -p "$p/scripts"
 	cp packaging/postinstall.sh packaging/preremove.sh "$p/scripts/"
 	for fmt; do
+		if [ "$fmt" = apk3 ]; then
+			openwrt_apk "$p" "$goarch" "$out/btconsole_${pkgver}${pkgmeta:++$pkgmeta}_$goarch.apk"
+			continue
+		fi
 		(cd "$p" && ARCH=$goarch VERSION=$pkgver${pkgmeta:++$pkgmeta} \
 			"$NFPM" package -f "$TOP/packaging/nfpm.yaml" -p "$fmt" -t "$out/" >/dev/null)
 	done

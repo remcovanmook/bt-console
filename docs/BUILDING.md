@@ -58,7 +58,7 @@ ZIG="python3 -m ziglang" tools/cross-build.sh            # all of them, or name 
 
 1. **Tag it:** `git tag -a vX.Y.Z` and push the tag.
 2. **On a Mac,** at the tag: `tools/build-macos.sh` makes `dist/btconsole-vX.Y.Z-macos.tar.gz`. Copy it to the build host.
-3. **On a Linux build host** (zig, meson, ninja, gperf and [nfpm](https://nfpm.goreleaser.com)), at the tag: `tools/release.sh --macos btconsole-vX.Y.Z-macos.tar.gz` builds everything into `release/vX.Y.Z/`. The header of `tools/release.sh` lists what a release holds.
+3. **On a Linux build host** (zig, meson, ninja, gperf, [nfpm](https://nfpm.goreleaser.com), fakeroot, and [apk-tools 3](https://gitlab.alpinelinux.org/alpine/apk-tools) for OpenWrt's packages: `APK=` if it isn't `apk` on the PATH), at the tag: `tools/release.sh --macos btconsole-vX.Y.Z-macos.tar.gz` builds everything into `release/vX.Y.Z/`. The header of `tools/release.sh` lists what a release holds.
 4. **Upload:** `--draft` also uploads it as a draft GitHub release; gh needs write access to the repository. Otherwise: `gh release create vX.Y.Z --draft --verify-tag --notes-file release/vX.Y.Z.notes release/vX.Y.Z/*`. Check the draft and publish it.
 
 **How the installer works:** `btconsole-install.ps1` is [hexec](https://github.com/remcovanmook/hexec) with its default filled in: a `uname` case that maps each platform to that release's installer and its SHA-256. `.../releases/latest/download/btconsole-install.ps1` always serves the newest release's copy, so that link never changes, while each copy installs only the files it was built with. On Linux and macOS it runs a self-installer (`packaging/install.sh` with the files appended, which needs only a POSIX shell); on Windows, `packaging/windows-install.ps1`.

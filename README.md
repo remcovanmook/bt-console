@@ -63,6 +63,9 @@ It installs `btconsole`, sets it up as one service for the box's init system (sy
 - **The installer needs bash and openssl.** On OpenWrt: `opkg install bash openssl-util`; on Alpine: `apk add bash openssl`. Without `curl`, use `wget` for the first line.
 - **Windows** installs for your user only, no administrator needed. The client isn't code-signed, so Smart App Control blocks it.
 - **Packages:** each [release](https://github.com/remcovanmook/bt-console/releases) also has `.deb`, `.rpm` and Alpine `.apk` packages.
+- **OpenWrt on MIPS** (ath79, lantiq, ramips: `mips_24kc` and `mipsel_24kc`) has packages that need neither bash nor openssl. They bring `kmod-bluetooth` with them, and enable and start the service. Download the one for the router's architecture from the release, then:
+  - OpenWrt 25.12 and later: `apk update && apk add --allow-untrusted ./btconsole_*_mipsel_24kc.apk` (it isn't signed with OpenWrt's key). `cat /etc/apk/arch` shows the architecture.
+  - OpenWrt 24.10 and earlier: `opkg update && opkg install ./btconsole_*_mipsel_24kc.ipk`. `opkg print-architecture` shows the architecture.
 - **Uninstall:** run the installer again with `-- --uninstall`. Your settings are kept.
 
 ## Pair

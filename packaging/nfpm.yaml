@@ -1,6 +1,7 @@
-# nfpm config for the .deb, .rpm and Alpine .apk packages. tools/release.sh runs it once per
-# architecture and format, with:
-#   ARCH       Go-style architecture (amd64, 386, arm64, arm7, arm6, riscv64, ppc64le)
+# nfpm config for the .deb, .rpm and Alpine .apk packages, and OpenWrt's .ipk. tools/release.sh
+# runs it once per architecture and format, with:
+#   ARCH       Go-style architecture (amd64, 386, arm64, arm7, arm6, riscv64, ppc64le), or for
+#              .ipk OpenWrt's (mips_24kc, mipsel_24kc)
 #   VERSION    e.g. 0.1.0, or 0.0.0+git88de489 for an untagged build
 # It runs in a staging directory: btconsole, the service files with /usr/bin paths,
 # conf/, scripts/.
@@ -23,6 +24,12 @@ license: GPL-2.0-or-later
 # controller itself, with no D-Bus.
 suggests:
   - bluez
+overrides:
+  ipk:	# OpenWrt: the kernel's Bluetooth is a package of its own
+    depends:
+      - kmod-bluetooth
+    suggests:
+      - bluez-daemon
 
 contents:
   - src: btconsole
@@ -59,6 +66,20 @@ contents:
     dst: /etc/init.d/btconsole
     file_info: { mode: 0755 }
     packager: apk
+
+  # procd (ipk: OpenWrt). /etc/config/btconsole says whether it runs
+  - src: openwrt/btconsole.init
+    dst: /etc/init.d/btconsole
+    file_info: { mode: 0755 }
+    packager: ipk
+  - src: openwrt/btconsole.config
+    dst: /etc/config/btconsole
+    type: config|noreplace
+    packager: ipk
+  - src: openwrt/btconsole.button
+    dst: /usr/share/btconsole/btconsole.button
+    file_info: { mode: 0755 }
+    packager: ipk
 
   - src: doc/
     dst: /usr/share/doc/btconsole/

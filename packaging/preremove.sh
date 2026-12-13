@@ -1,11 +1,16 @@
 #!/bin/sh
 # Before removing the package (not on an upgrade): stop and disable the console.
 #   deb: remove|upgrade|...   rpm: 0 (erase) or 1 (upgrade)   apk: only on removal
+#   ipk (OpenWrt): remove, with PKG_UPGRADE=1 on an upgrade
 case "${1:-remove}" in
 remove | purge | 0) ;;
 *) exit 0 ;;
 esac
-if [ -d /run/systemd/system ]; then
+if [ -f /etc/rc.common ]; then	# OpenWrt (procd)
+	[ -z "${IPKG_INSTROOT:-}" ] && [ "${PKG_UPGRADE:-}" != 1 ] || exit 0
+	/etc/init.d/btconsole stop 2>/dev/null; /etc/init.d/btconsole disable 2>/dev/null
+	true
+elif [ -d /run/systemd/system ]; then
 	systemctl disable --now btconsole.service 2>/dev/null || true
 elif [ -x /sbin/openrc-run ]; then
 	rc-service btconsole stop 2>/dev/null; rc-update del btconsole default 2>/dev/null
