@@ -713,9 +713,13 @@ var race: Race?
 var forwarder: Forwarder?
 var forwardSDP: RFCOMMLink?
 let forwardLEPSM = 0xc5
-// -N: over LE where the box's L2CAP channel has worked before (or --no-rfcomm), as the console's race would go
+// -N: over LE where the box's L2CAP channel has worked before (or --no-rfcomm), as the console's race would go.
+// Not while a classic link to the box is up (a console, or one macOS kept): CoreBluetooth then runs GATT over
+// that link instead of making an LE one, and the L2CAP channel can't open ("No such L2CAP connection").
+let classicUp = mode == .forward && !noRFCOMM && target.classic.map { device($0).isConnected() } == true
+if classicUp { dbg("forward: a classic link to \(target.classic!) is up already: RFCOMM") }
 let forwardOverLE = mode == .forward && !noBLE && !leOnly && (target.le != nil || !target.scanNames.isEmpty) &&
-    (noRFCOMM || target.last == .l2cap || target.classic == nil)
+    !classicUp && (noRFCOMM || target.last == .l2cap || target.classic == nil)
 if !forwardSpecs.isEmpty || !reverseSpecs.isEmpty {
     if mode == .forward && !forwardOverLE && target.classic == nil { fail("btconsole: -N: no Bluetooth address known for \"\(who)\" (btconsole --list)") }
     forwarder = Forwarder(name: who, withConsole: mode != .forward)
