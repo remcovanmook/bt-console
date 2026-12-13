@@ -63,7 +63,7 @@ btconsole --dmesg nanopi        # a server run with --kmsg: the buffered kernel 
 
 **macOS.** macOS asks once per terminal app for Bluetooth access, and shows its own pairing dialog where a device wants one. Connecting takes 2 to 5 s through a service, well under a second over the channel. With a classic link to the box already up, the client takes RFCOMM: CoreBluetooth would reach the service over that link, where there is no L2CAP channel. A box with no `le=` yet is looked for by name in a scan when the LE attempt starts.
 
-**Windows.** The functions used only reach devices Windows has added (Settings → Bluetooth & devices → Add device), so there is no scan. They don't tell the packet size either, so writes are 20 bytes: fine for typing, slow for pasting. Windows doesn't say when a device disconnects; `btconsole` asks every 2 seconds. Against a btconsole box this doesn't work yet: Windows pairs with it over Classic and gets no LE key, the service wants an encrypted link, and Windows doesn't pair over LE when it's refused, so on Windows the console goes over RFCOMM. Worse, when such an LE link drops, bluetoothd on the box forgets the PC, classic key and all; so the Windows client never falls back from RFCOMM to the service, and `btconsole scan` reads only what Windows has cached. A serial adapter hasn't been tried.
+**Windows.** The functions used only reach devices Windows has added (Settings → Bluetooth & devices → Add device), so there is no scan. They don't tell the packet size either, so writes are 20 bytes: fine for typing, slow for pasting. Windows doesn't say when a device disconnects; `btconsole` asks every 2 seconds. Windows can't pair from these functions: the box is added in Settings (Show all devices) during pairing mode, which pairs over LE and gives both keys ([PAIRING.md](PAIRING.md#windows)). Against a btconsole box the client uses RFCOMM, and the service only with `--no-rfcomm`; `btconsole scan` reads only what Windows has cached. A PC paired over Classic only would lose its pairing on the box after its first LE link. A serial adapter hasn't been tried.
 
 ## The server
 
@@ -79,7 +79,7 @@ btconsole --dmesg nanopi        # a server run with --kmsg: the buffered kernel 
 - **iOS:** connect during pairing mode; the system asks.
 - **Windows:** add the box in Settings during pairing mode (Add device → Bluetooth → Show all devices).
 
-One pairing covers both: a device that paired over BLE also has the key for RFCOMM on that adapter (both sides derive it). That is why pairing mode makes the box discoverable over BLE only: a computer that found it over classic would pair over classic, and Windows then gets no BLE key.
+One pairing covers both: a device that paired over BLE also has the key for RFCOMM on that adapter (both sides derive it). That is why pairing mode makes the box discoverable over BLE only: a computer that found it over classic would pair over classic, get no BLE key, and lose its pairing on the box after its first BLE connection. [PAIRING.md](PAIRING.md) has the details.
 
 **How the link is protected:** every session starts with a line such as `[btconsole] link encrypted: Secure Connections, 16-byte key, Just Works pairing`, from the server's report (and, on Linux, what the client's kernel says). LE legacy pairing, a short key or an unencrypted link get a red warning before the login prompt. A serial adapter sends no report; the Linux client then judges the link from its own kernel, and the macOS and Windows clients, which can't, warn that the link may not be encrypted. See [the README](../README.md#encryption).
 
@@ -125,7 +125,8 @@ Throughput through the service is a few kB/s at best: enough for a console, slow
 ## Troubleshooting
 
 - **`Encryption is insufficient` when pairing:** the box still has keys for this device, and bluetoothd doesn't pair again with a device it knows (`JustWorksRepairing = never`). Remove it on the box (`btconsole devices remove NAME`), then pair during pairing mode. Pairing mode's log says so too.
-- **A Mac paired over classic won't pair over LE** (`Peer removed pairing information`): macOS derives a Low Energy key from the classic pairing, which the box doesn't have. Forget the box in the Mac's Bluetooth settings, then connect during pairing mode.
+- **Pairing problems,** a device the box forgot, or RFCOMM working but LE refused: [PAIRING.md](PAIRING.md#troubleshooting).
+- **A Mac paired over classic won't pair over LE** (`Peer removed pairing information`): macOS derives a Low Energy key from the classic pairing, which the box doesn't have. Forget the box in the Mac's Bluetooth settings, then `btconsole NAME` during pairing mode.
 - **RFCOMM refused after pairing over LE:** the adapter has to be connectable, which `btconsole serve` sees to on the adapters it serves. On an adapter it doesn't serve, the kernel only takes classic connections from devices that paired over classic Bluetooth.
 - **Paired clients suddenly locked out** after an interactive `bluetoothctl` ran on the box: it registers an agent with a keyboard and display, and the box then asks for an authenticated pairing that the key from pairing mode isn't. Open pairing mode once to put it back, then remove the client on the box and pair again. A desktop's Bluetooth settings can do the same.
 - **A phone that isn't paired is dropped** when it connects outside pairing mode; Android apps report that as GATT status 19.
