@@ -134,6 +134,8 @@ int link_verdict(const struct link_info *li, char *what, size_t wlen, char *why,
 	return LINK_GOOD;
 }
 
+int client_verbose;
+
 void link_news(const char *prog, const struct link_info *local, const char *report, int *shown)
 {
 	struct link_info li = *local, theirs;
@@ -146,7 +148,7 @@ void link_news(const char *prog, const struct link_info *local, const char *repo
 	}
 	v = link_verdict(&li, what, sizeof(what), why, sizeof(why));
 	if (v == LINK_GOOD) {
-		if (report)
+		if (report && client_verbose)
 			fprintf(stderr, "[%s] link %s\r\n", prog, what);
 	} else if (v != *shown) {
 		link_warn(v, why);

@@ -709,6 +709,28 @@ static void advertise(int discoverable)
 	adv_add(discoverable);
 }
 
+/*
+ * Add Advertising (BUF, as for 0x003e) as Add Extended Advertising Parameters and Data, which
+ * take an interval: every ADV_MIN_MS to ADV_MAX_MS, not the kernel's 1.28 s, since a client's LE
+ * connection waits for an advertisement. -1 where the kernel has no such commands (before 5.11).
+ */
+static int adv_ext(const uint8_t *buf, size_t len)
+{
+	uint32_t flags = (buf[1] | buf[2] << 8 | buf[3] << 16 | (uint32_t)buf[4] << 24) | 1u << 14;	/* INTERVALS */
+	uint32_t lo = ADV_MIN_MS * 8 / 5, hi = ADV_MAX_MS * 8 / 5;	/* in 0.625 ms */
+	uint8_t p[18] = { buf[0], flags, flags >> 8, flags >> 16, flags >> 24, 0, 0, 0, 0,
+			  lo, lo >> 8, lo >> 16, lo >> 24, hi, hi >> 8, hi >> 16, hi >> 24, 127 };	/* tx power: no preference */
+	uint8_t d[3 + 18 + 31];
+
+	if (mgmt_cmd(0x0054, p, sizeof(p), NULL) != 0)
+		return -1;
+	d[0] = buf[0];
+	d[1] = buf[9];
+	d[2] = buf[10];
+	memcpy(d + 3, buf + 11, len - 11);
+	return mgmt_cmd(0x0055, d, 3 + len - 11, "advertising");
+}
+
 static void adv_add(int discoverable)
 {
 	uint8_t buf[11 + 18 + 31] = { 1, 0x01 | (discoverable ? 0x02 : 0) | 0x40, 0, 0, 0, 0, 0, 0, 0, 18, 0,
@@ -737,7 +759,7 @@ static void adv_add(int discoverable)
 		memcpy(buf + len, opt.name, nl);
 		len += nl;
 	}
-	if (mgmt_cmd(0x003e, buf, len, "advertising") == 0) {
+	if (adv_ext(buf, len) == 0 || mgmt_cmd(0x003e, buf, len, "advertising") == 0) {
 		if (adv_tries == 1)
 			logmsg("hci%u: advertising as %s%s", hci_index, opt.name ? opt.name : own_name,
 			       discoverable ? ", discoverable" : "");
@@ -792,6 +814,12 @@ int own_pair_open(unsigned secs, int ble, char *why, size_t len)
 		return snprintf(why, len, "pairing mode is open already"), -1;
 	if (mgmt < 0)
 		return snprintf(why, len, "no adapter"), -1;
+	/* discoverable over BLE only needs the advertisement: a controller without LE refuses it */
+	if (ble && (adv_state == ADV_OFF || adv_state == ADV_REFUSED)) {
+		logmsg("pairing mode: discoverable over classic too: hci%u isn't advertising the console "
+		       "(no BLE on the controller?)", hci_index);
+		ble = 0;
+	}
 	pair_until = now_ms() + secs * 1000L;
 	pair_timer = ev_after(secs * 1000L, pair_timeout, NULL);
 	mgmt_cmd(0x0009, &on, 1, "bondable");

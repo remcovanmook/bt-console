@@ -108,7 +108,7 @@ func saveHost(_ name: String, comment: String = "", _ change: (inout Host) -> Vo
     do {
         try (lines.joined(separator: "\n") + "\n").write(to: hostsFile, atomically: true, encoding: .utf8)   // a temp file, renamed
     } catch {
-        err("[btconsole] \(hostsFile.path): \(error.localizedDescription)\r\n"); return
+        err("btconsole: \(hostsFile.path): \(error.localizedDescription)\r\n"); return
     }
     if i == nil { err("[btconsole] saved as \"\(h.name)\" in \(hostsFile.path)\r\n") } else { dbg("hosts: \(h.line)") }
 }

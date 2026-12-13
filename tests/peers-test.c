@@ -175,12 +175,12 @@ int main(int argc, char **argv)
 
 	verbose = argc > 1 && !strcmp(argv[1], "-v");
 
-	begin("a classic session ends: its link is dropped after the grace period");
+	begin("a classic session ends: its link is dropped after the idle period");
 	EV(peers_link_up(1, A, BEARER_CLASSIC, -1));
 	EV(peers_session_started(A, T_RFCOMM, 100));
 	EV(peers_session_ended(100));
-	pass(CLASSIC_GRACE_MS - 1);
-	check(!strstr(log_, "disconnect"), "not dropped before the grace period");
+	pass(CLASSIC_IDLE_MS - 1);
+	check(!strstr(log_, "disconnect"), "not dropped before the idle period");
 	pass(1);
 	check(strstr(log_, "disconnect 1 AA:BB:CC:DD:EE:01 classic;") != NULL, "dropped after it");
 	check(peers_may_start(A, T_RFCOMM, why, sizeof(why)) < 0, "no new session on a link being dropped");
@@ -189,17 +189,45 @@ int main(int argc, char **argv)
 	check(pending_timers() == 0, "no timer left");
 	end();
 
-	begin("a quick reconnect within the grace period keeps the link");
+	begin("a reconnect within the idle period keeps the link");
 	EV(peers_link_up(1, A, BEARER_CLASSIC, -1));
 	EV(peers_session_started(A, T_RFCOMM, 100));
 	EV(peers_session_ended(100));
 	pass(1000);
 	EV(peers_session_started(A, T_RFCOMM, 101));
-	pass(10 * CLASSIC_GRACE_MS);
+	pass(10 * CLASSIC_IDLE_MS);
 	check(!strstr(log_, "disconnect"), "not dropped while a session runs");
 	EV(peers_session_ended(101));
-	pass(CLASSIC_GRACE_MS);
+	pass(CLASSIC_IDLE_MS);
 	check(strstr(log_, "disconnect") != NULL, "dropped after the second session");
+	end();
+
+	begin("an LE connection drops the classic link a session used and left idle");
+	EV(peers_link_up(1, A, BEARER_CLASSIC, -1));
+	EV(peers_session_started(A, T_RFCOMM, 100));
+	EV(peers_session_ended(100));
+	pass(5000);
+	check(!strstr(log_, "disconnect"), "not dropped 5 s after the session");
+	EV(peers_link_up(1, A, BEARER_LE, 0));
+	check(strstr(log_, "disconnect 1 AA:BB:CC:DD:EE:01 classic;") && !strstr(log_, " le;"), "dropped when LE came up");
+	EV(peers_link_down(A, BEARER_CLASSIC));
+	check(pending_timers() == 0, "no timer left");
+	end();
+
+	begin("an LE connection leaves a classic link alone that is new, or in use");
+	EV(peers_link_up(1, A, BEARER_CLASSIC, -1));	/* the race's RFCOMM attempt */
+	EV(peers_link_up(1, A, BEARER_LE, 0));
+	check(!strstr(log_, "disconnect"), "a new link kept");
+	EV(peers_link_down(A, BEARER_LE));
+	EV(peers_session_started(A, T_RFCOMM, 100));
+	EV(peers_link_up(1, A, BEARER_LE, 0));
+	check(!strstr(log_, "disconnect"), "a link with a session kept");
+	EV(peers_session_ended(100));
+	check(peers_forward_open(A, why, sizeof(why)) == 0, "a forward opens");
+	EV(peers_link_down(A, BEARER_LE));
+	EV(peers_link_up(1, A, BEARER_LE, 0));
+	check(!strstr(log_, "disconnect"), "a link with a forward kept");
+	EV(peers_forward_closed(A));
 	end();
 
 	begin("a link no session used is left alone (pairing, someone else's profile)");
@@ -224,7 +252,7 @@ int main(int argc, char **argv)
 	EV(peers_session_started(A, T_RFCOMM, 100));
 	EV(peers_session_started(A, T_CHANNEL, 101));
 	EV(peers_session_ended(100));
-	pass(CLASSIC_GRACE_MS);
+	pass(CLASSIC_IDLE_MS);
 	check(strstr(log_, "disconnect 1 AA:BB:CC:DD:EE:01 classic;") && !strstr(log_, " le;"),
 	      "classic dropped, LE kept");
 	end();
@@ -233,24 +261,24 @@ int main(int argc, char **argv)
 	EV(peers_session_started(A, T_RFCOMM, 100));
 	EV(peers_link_up(2, A, BEARER_CLASSIC, -1));	/* late, and it says which adapter */
 	EV(peers_session_ended(100));
-	pass(CLASSIC_GRACE_MS);
+	pass(CLASSIC_IDLE_MS);
 	check(strstr(log_, "disconnect 2 ") != NULL, "dropped on the adapter the event named");
 	end();
 
-	begin("forwards keep a classic link, as sessions do; the last one closing starts the grace period");
+	begin("forwards keep a classic link, as sessions do; the last one closing starts the idle period");
 	EV(peers_link_up(1, A, BEARER_CLASSIC, -1));
 	check(peers_forward_open(A, why, sizeof(why)) == 0, "a forward opens");
 	EV((void)0);
 	EV(peers_session_started(A, T_RFCOMM, 100));
 	EV(peers_session_ended(100));
-	pass(10 * CLASSIC_GRACE_MS);
+	pass(10 * CLASSIC_IDLE_MS);
 	check(!strstr(log_, "disconnect"), "not dropped while a forward is open");
 	check(peers_forward_open(A, why, sizeof(why)) == 0, "a second forward");
 	EV(peers_forward_closed(A));
-	pass(10 * CLASSIC_GRACE_MS);
+	pass(10 * CLASSIC_IDLE_MS);
 	check(!strstr(log_, "disconnect"), "not dropped while one is left");
 	EV(peers_forward_closed(A));
-	pass(CLASSIC_GRACE_MS);
+	pass(CLASSIC_IDLE_MS);
 	check(strstr(log_, "disconnect 1 AA:BB:CC:DD:EE:01 classic;") != NULL, "dropped after the last one");
 	check(peers_forward_open(A, why, sizeof(why)) < 0, "no new forward on a link being dropped");
 	EV(peers_link_down(A, BEARER_CLASSIC));
@@ -322,7 +350,7 @@ int main(int argc, char **argv)
 	log_[0] = 0;
 	EV(peers_session_ended(100));
 	EV(peers_session_ended(101));
-	pass(CLASSIC_GRACE_MS * 2);
+	pass(CLASSIC_IDLE_MS * 2);
 	check(!strstr(log_, "disconnect"), "not asked twice");
 	EV(peers_link_down(A, BEARER_CLASSIC));
 	EV(peers_link_down(A, BEARER_LE));
@@ -335,7 +363,7 @@ int main(int argc, char **argv)
 	EV(peers_session_started(A, T_RFCOMM, 100));
 	EV(peers_adapter_gone(1));
 	EV(peers_session_ended(100));
-	pass(CLASSIC_GRACE_MS);
+	pass(CLASSIC_IDLE_MS);
 	check(!strstr(log_, "disconnect"), "nothing dropped on a gone adapter");
 	end();
 
@@ -343,7 +371,7 @@ int main(int argc, char **argv)
 	EV(peers_link_up(1, "aa:bb:cc:dd:ee:01", BEARER_CLASSIC, -1));
 	EV(peers_session_started(A, T_RFCOMM, 100));
 	EV(peers_session_ended(100));
-	pass(CLASSIC_GRACE_MS);
+	pass(CLASSIC_IDLE_MS);
 	check(strstr(log_, "disconnect 1 AA:BB:CC:DD:EE:01 classic;") != NULL, "one device");
 	end();
 

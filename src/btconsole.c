@@ -64,7 +64,9 @@
 #include "daemon.h"
 
 #define SCAN_SECONDS	8
-#define HEAD_START_MS	1200	/* before the second transport starts, with no history */
+#define HEAD_START_MS	500	/* before the second transport starts, with no history */
+#define HEAD_MIN_MS		250	/* the least head start, after a fast connection */
+#define HEAD_MAX_MS		750	/* the most, however slow the first was before */
 
 static void usage(FILE *f)
 {
@@ -101,7 +103,8 @@ static void usage(FILE *f)
 		"      --no-ble           RFCOMM only\n"
 		"      --no-channel       LE through the GATT service, not the box's L2CAP channel\n"
 		"      --no-cr            don't send a CR on connecting\n"
-		"  -v, --verbose          say which connection started when, which won and why the other lost\n"
+		"  -v, --verbose          say what it connected to and how (-vv: which connection started\n"
+		"                         when, which won and why the other lost; also BTCONSOLE_DEBUG=1)\n"
 		"BLE serial adapters (these imply --no-rfcomm):\n"
 		"  -r, --random           ADDRESS is a random address (default: what bluetoothd saw, else public)\n"
 		"  -p, --profile NAME     the adapter's kind (default: found by its services)\n"
@@ -206,7 +209,7 @@ static const char *const transport[] = { "rfcomm", "l2cap", "gatt" };
 struct target {
 	/* options */
 	const char *adapter;
-	int channel_arg, random, encrypt, no_cr, pace_ms, dmesg, verbose;
+	int channel_arg, random, encrypt, no_cr, pace_ms, dmesg;
 	int no_rfcomm, no_ble;
 	struct gatt_want want;
 	/* resolved */
@@ -265,7 +268,7 @@ static int parse_client(int argc, char **argv, int ping, struct target *t, struc
 	memset(x, 0, sizeof(*x));
 	t->random = -1;
 	t->channel_arg = -1;
-	t->verbose = getenv("BTCONSOLE_DEBUG") != NULL;
+	client_verbose = getenv("BTCONSOLE_DEBUG") ? 2 : 0;
 	x->psm = DEFAULT_FORWARD_PSM;
 	x->count = 1;
 	while ((c = getopt_long(argc, argv, "+i:kL:vrp:b:c:h", client_opts, NULL)) != -1) {
@@ -276,7 +279,7 @@ static int parse_client(int argc, char **argv, int ping, struct target *t, struc
 		case '5': t->no_ble = 1; break;
 		case '6': t->want.no_channel = 1; break;
 		case 'C': t->no_cr = 1; break;
-		case 'v': t->verbose = 1; break;
+		case 'v': client_verbose++; break;
 		case 'r': t->random = 1; le_only = 1; break;
 		case 'p':
 			if (!ble_profile_named(optarg)) {
@@ -374,7 +377,8 @@ static int resolve(struct target *t, const char *who)
 	} else if (hosts_lookup(path, old, who, &t->h)) {
 		t->by_name = 1;
 	} else if ((r = dbus_find_paired(who, address, name, sizeof(name))) == 0) {
-		fprintf(stderr, "[btconsole] %s: %s (%s)\r\n", who, name, address);
+		if (client_verbose)
+			fprintf(stderr, "[btconsole] %s: %s (%s)\r\n", who, name, address);
 		t->by_name = t->found = 1;
 		if (ble_known(address, &d) == 0 && d.random == 1) {
 			snprintf(t->h.le, sizeof(t->h.le), "%s", address);
@@ -385,12 +389,14 @@ static int resolve(struct target *t, const char *who)
 	} else if (r == -2) {
 		return -1;
 	} else if (!t->no_ble) {
-		fprintf(stderr, "[btconsole] looking for \"%s\"...\r\n", who);
+		if (client_verbose)
+			fprintf(stderr, "[btconsole] looking for \"%s\"...\r\n", who);
 		r = ble_find(t->adapter, who, SCAN_SECONDS, &d);
 		if (r == -2)
 			return -1;
 		if (r == 0) {
-			fprintf(stderr, "[btconsole] %s: %s (%s)\r\n", who, d.name, d.address);
+			if (client_verbose)
+				fprintf(stderr, "[btconsole] %s: %s (%s)\r\n", who, d.name, d.address);
 			snprintf(t->h.le, sizeof(t->h.le), "%s", d.address);
 			t->h.le_random = d.random;
 			t->by_name = t->found = 1;
@@ -469,7 +475,7 @@ static void __attribute__((format(printf, 2, 3))) trace(const struct target *t, 
 {
 	va_list ap;
 
-	if (!t->verbose)
+	if (client_verbose < 2)
 		return;
 	fprintf(stderr, "[btconsole] +%ld ms ", now_ms() - t0);
 	va_start(ap, fmt);
@@ -524,8 +530,9 @@ static int rf_done(const struct target *t, struct rf *r, int e)
 		return 0;
 	}
 	if ((e == EHOSTDOWN || e == ETIMEDOUT) && r->src + 1 < t->nfrom) {
-		fprintf(stderr, "[btconsole] %s: not reachable from %s, trying %s\r\n", t->h.classic, t->from[r->src],
-			t->from[r->src + 1]);
+		if (client_verbose)
+			fprintf(stderr, "[btconsole] %s: not reachable from %s, trying %s\r\n", t->h.classic,
+				t->from[r->src], t->from[r->src + 1]);
 		r->src++;
 		rf_start(t, r);
 		if (r->fd >= 0)
@@ -609,7 +616,7 @@ static int le_done(const struct target *t, struct le *l, int e, int probe, int m
 	l->phase = LE_CHANNEL;
 	trace(t, "le: connected, reading its services");
 	if (t->encrypt && gatt_encrypt(&l->g) < 0)
-		fprintf(stderr, "[btconsole] --encrypt: %s\r\n", strerror(errno));
+		fprintf(stderr, "btconsole: --encrypt: %s\r\n", strerror(errno));
 	if (!(modes & ONLY(L2CAP)))
 		w.no_channel = 1;
 	w.probe = probe || !(modes & ONLY(GATT));
@@ -668,13 +675,24 @@ static int race(const struct target *t, struct conn *c, int modes)
 	if (!r.on && !l.on)
 		return -1;
 
-	/* the expected winner first: the last one, else the L2CAP channel where the box is known over LE */
+	/*
+	 * The L2CAP channel first, the quicker one, where it has won before or, with no history, where
+	 * the box is known over LE; RFCOMM first only where it alone has won. Not the last winner:
+	 * the one started first nearly always wins, so that would keep whichever happened to.
+	 */
 	if (r.on && l.on)
-		first = !strcmp(t->h.last, "rfcomm") ? RFCOMM : t->h.last[0] || t->h.le[0] ? L2CAP : RFCOMM;
+		first = t->h.l2cap_ms > 0 || (!t->h.last[0] && t->h.le[0]) ? L2CAP : RFCOMM;
 	else
 		first = r.on ? RFCOMM : L2CAP;
+	/*
+	 * The head start: half as long again as the first's smoothed time to connect, between
+	 * HEAD_MIN_MS and HEAD_MAX_MS. It only keeps the second off the radio while a quick first
+	 * finishes; a slow first is no reason to wait longer for the other.
+	 */
 	head = first == RFCOMM ? t->h.rfcomm_ms : t->h.l2cap_ms;
-	second_at = t0 + (head > 0 ? head : HEAD_START_MS);
+	head = head > 0 ? head * 3 / 2 : HEAD_START_MS;
+	head = head < HEAD_MIN_MS ? HEAD_MIN_MS : head > HEAD_MAX_MS ? HEAD_MAX_MS : head;
+	second_at = t0 + head;
 	if (r.on && l.on)
 		trace(t, "%s first, the other after %ld ms", first == RFCOMM ? "rfcomm" : "le", second_at - t0);
 	if (first == RFCOMM)
@@ -787,6 +805,14 @@ static void remember(struct target *t, const struct conn *c)
 		snprintf(h->le, sizeof(h->le), "%s", t->le);
 		h->le_random = t->le_random;
 	}
+	/*
+	 * A btconsole box found over LE, at a public address: that is its classic address too, so the
+	 * next connection races RFCOMM as well. Its L2CAP channel or its service say it is one; a
+	 * serial adapter has neither.
+	 */
+	if (!h->classic[0] && !t->le_random && is_address(t->le) &&
+	    (c->how == L2CAP || (c->how == GATT && !strcmp(c->g.profile, BLE_SERVE_PROFILE))))
+		snprintf(h->classic, sizeof(h->classic), "%.17s", t->le);
 	if (c->how == GATT && !h->profile[0] && strcmp(c->g.profile, BLE_SERVE_PROFILE) &&
 	    ble_profile_named(c->g.profile))
 		snprintf(h->profile, sizeof(h->profile), "%s", c->g.profile);
@@ -795,8 +821,8 @@ static void remember(struct target *t, const struct conn *c)
 		*ms = *ms > 0 ? (3 * *ms + c->ms) / 4 : c->ms;
 	hosts_files(path, old);
 	if (hosts_save(path, h) < 0)
-		fprintf(stderr, "[btconsole] %s: %s\r\n", path, strerror(errno));
-	else if (t->found)
+		fprintf(stderr, "btconsole: %s: %s\r\n", path, strerror(errno));
+	else if (t->found && client_verbose)
 		fprintf(stderr, "[btconsole] saved as \"%s\" in %s\r\n", h->name, path);
 	t->found = 0;
 }
@@ -870,10 +896,11 @@ static int client(struct target *t)
 		return 1;
 	}
 	remember(t, &c);
-	if (c.how == RFCOMM && (t->nfrom > 1 || t->adapter))
+	if (c.how == RFCOMM && (t->nfrom > 1 || t->adapter) && client_verbose)
 		fprintf(stderr, "[btconsole] from adapter %s\r\n", t->from[c.from]);
 	describe(t, &c, desc, sizeof(desc));
-	fprintf(stderr, "[btconsole] connected to %s; ~. to quit\r\n", desc);
+	if (client_verbose)
+		fprintf(stderr, "[btconsole] connected to %s; ~. to quit\r\n", desc);
 
 	link_local(c.g.fd, &console_link);
 	if (c.how != RFCOMM && console_link.le < 0)

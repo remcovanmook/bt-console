@@ -245,7 +245,7 @@ final class LELink: NSObject, CBPeripheralDelegate, StreamDelegate, Link {
     private func scan() {
         let what = id?.uuidString ?? names.first ?? ""
         dbg("ble: scanning for \(what)")
-        if announce { err("[btconsole] looking for \"\(what)\"...\r\n") }
+        if announce { info("[btconsole] looking for \"\(what)\"...\r\n") }
         scanning = true
         let want = names.map { $0.lowercased() }
         central.discovered = { [unowned self] p, name, _, _ in
@@ -327,8 +327,9 @@ final class LELink: NSObject, CBPeripheralDelegate, StreamDelegate, Link {
         for s in services { p.discoverCharacteristics(nil, for: s) }
     }
 
+    // Counted only for a service of the current list: one from before didModifyServices is stale.
     func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
-        guard !over, pendingServices > 0 else { return }
+        guard !over, pendingServices > 0, p.services?.contains(where: { $0 === service }) == true else { return }
         pendingServices -= 1
         if pendingServices == 0 { choose(p) }
     }
@@ -338,6 +339,7 @@ final class LELink: NSObject, CBPeripheralDelegate, StreamDelegate, Link {
     func peripheral(_ p: CBPeripheral, didModifyServices invalidated: [CBService]) {
         guard !over, !ready else { return }
         dbg("ble: its services changed: looking again")
+        pendingServices = 0
         p.discoverServices(nil)
     }
 
@@ -368,7 +370,7 @@ final class LELink: NSObject, CBPeripheralDelegate, StreamDelegate, Link {
                 for s in services where s.uuid.data.count == 16 || !["1800", "1801"].contains(s.uuid.uuidString) {
                     let ws = chars(s).filter(writable), ns = chars(s).filter(notifies)
                     if ws.count == 1 && ns.count == 1 {
-                        err("[btconsole] an adapter it doesn't know: trying its service \(s.uuid.uuidString)\r\n")
+                        info("[btconsole] an adapter it doesn't know: trying its service \(s.uuid.uuidString)\r\n")
                         w = ws[0]; n = ns[0]; profileName = "guessed"; break
                     }
                 }
