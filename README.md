@@ -94,7 +94,7 @@ btconsole ping nanopi      # is the console there? -c 5 repeats, --all tries eac
 
 Type `~.` at the start of a line to quit. A name is looked up in `~/.btconsole/hosts` (`%USERPROFILE%\.btconsole\hosts` on Windows), among the computer's paired devices, and in an LE scan; one found that way is saved in the hosts file, so it keeps working if the box is renamed.
 
-**Which transport:** the client tries RFCOMM (Classic Bluetooth) and the box's L2CAP channel (Bluetooth LE) at once, Bluetooth LE first where it has worked before and RFCOMM after a head start of at most 0.75 s, and keeps whichever opens first; the other is closed before anything is sent. The box's GATT service is used only when neither opens. Windows uses RFCOMM, and the service only with `--no-rfcomm` or when it knows no classic address. `--no-rfcomm` and `--no-ble` take one of them out, Without options the client prints only the session and what went wrong; `-v` says what it connected to and over what, `-vv` which attempt started when and why one lost. The hosts file remembers the winner and how long it took, a line per box:
+**Which transport:** the client tries RFCOMM (Classic Bluetooth) and the box's L2CAP channel (Bluetooth LE) at once, Bluetooth LE first where it has worked before and RFCOMM after a head start of at most 0.75 s, and keeps whichever opens first; the other is closed before anything is sent. The box's GATT service is used only when neither opens. Windows uses RFCOMM, and the service only with `--no-rfcomm` or when it knows no classic address. `--no-rfcomm` and `--no-ble` take one of them out. Without options the client prints only the session and what went wrong; `-v` says what it connected to and over what, `-vv` which attempt started when and why one lost. The hosts file remembers the winner and how long it took, a line per box:
 
 ```
 nanopi   classic=AA:BB:CC:DD:EE:FF channel=22 le=AA:BB:CC:DD:EE:FF/public last=l2cap l2cap_ms=310 rfcomm_ms=1150
@@ -118,7 +118,7 @@ If the console doesn't answer, an SDP query says whether the box itself is there
 
 ## Bluetooth Low Energy
 
-The box offers the same console over BLE, for clients without RFCOMM such as iPhones, and `btconsole` uses it where RFCOMM doesn't answer. `btconsole` is also a terminal on BLE serial adapters (Airconsole LE, HM-10, anything with a Nordic UART Service).
+The box offers the same console over BLE, for clients without RFCOMM such as iPhones, and `btconsole` prefers it where it has worked before (see [Connect](#connect)). `btconsole` is also a terminal on BLE serial adapters (Airconsole LE, HM-10, anything with a Nordic UART Service).
 
 **A BLE serial adapter** on a switch's or router's console port:
 
@@ -132,8 +132,8 @@ btconsole --profiles               # the adapters it knows
 **The box's console over BLE** is on by default, next to RFCOMM (with BlueZ, 5.62 or later; `no-ble` in the [settings](#settings) turns it off):
 
 ```bash
-sudo btconsole pairing --now                 # the same pairing, devices and passkey
-laptop$ btconsole --encrypt nanopi           # Linux, the first time over LE only, to pair
+sudo btconsole pairing --now                 # the same pairing, devices and passkey (see Pair)
+laptop$ btconsole --no-rfcomm nanopi         # over BLE only
 ```
 
 A phone connects with any BLE terminal app that knows the Nordic UART Service, one session at a time. `btconsole` itself, on Linux and macOS, uses an L2CAP channel the server offers next to it: quicker to connect, and several sessions at once. [docs/BLE.md](docs/BLE.md) has the adapters, the differences between the three clients, how the server works, and troubleshooting.
@@ -234,13 +234,13 @@ Two more things matter:
 
 btconsole and bluetoothd turn Secure Connections on. A device that paired the legacy way stays that way until it pairs again: remove it on both sides (`btconsole devices remove NAME`, and "Forget" on the other device), open pairing mode and pair once more.
 
-**The client tells you.** The server knows how each device paired, from the keys it stored, and reports it at the start of each session and in `ping`. The client adds what it can see itself. A good link gets one line:
+**The client tells you.** The server knows how each device paired, from the keys it stored, and reports it at the start of each session and in `ping`. The client adds what it can see itself. With `-v`, a good link gets one line:
 
 ```
 [btconsole] link encrypted: Secure Connections, 16-byte key, Just Works pairing
 ```
 
-A link that isn't encrypted, or only weakly, gets a warning in red that is hard to miss, before the login prompt:
+A link that isn't encrypted, or only weakly, gets a warning in red that is hard to miss, before the login prompt, `-v` or not:
 
 ```
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!

@@ -69,5 +69,7 @@ try {
 $changed = Set-UserPath $true
 Say "installed btconsole $Version ($arch) in $dir"
 if ($changed) { Say 'added to your PATH: open a new terminal to use it' }
-Say 'next: pair this computer with the box, or add the BLE serial adapter (Settings > Bluetooth & devices), then: btconsole NAME'
+Say 'next: open pairing mode on the box (sudo btconsole pairing --now), then add the box here:'
+Say 'Settings > Bluetooth & devices > Add device > Bluetooth > Show all devices; then: btconsole NAME'
+Say 'a BLE serial adapter: add it the same way, then: btconsole NAME'
 exit 0

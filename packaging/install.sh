@@ -226,7 +226,8 @@ if [ $upgrade = 1 ]; then
 	exit 0
 fi
 if [ $client = 1 ]; then
-	say "installed the client: pair this computer with the box, then: btconsole NAME"
+	say "next: open pairing mode on the box (sudo btconsole pairing --now), then pair it here in"
+	say "bluetoothctl (scan on, pair ADDRESS); then: btconsole NAME"
 	say "a BLE serial adapter: btconsole scan, then btconsole NAME"
 	exit 0
 fi

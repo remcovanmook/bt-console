@@ -488,7 +488,8 @@ static int scan(void)
 		shown++;
 	}
 	if (!shown)
-		printf("  (none: pair the device, or add it, in Settings > Bluetooth & devices)\n");
+		printf("  (none: add it in Settings > Bluetooth & devices > Add device > Bluetooth > Show all devices;\n"
+		       "   a btconsole box while it is in pairing mode)\n");
 	return 0;
 }
 
@@ -563,7 +564,8 @@ static int resolve(const char *who, const struct opts *o, struct target *t)
 		}
 		if (c < 0 && l < 0) {
 			fprintf(stderr, "btconsole: don't know \"%s\": not an address, not in the hosts file, not a device Windows knows\n"
-				"  (pair it, or add it, in Settings > Bluetooth & devices; btconsole --list shows what is known)\n", who);
+				"  (add it in Settings > Bluetooth & devices > Add device > Bluetooth > Show all devices, a btconsole box while it\n"
+				"   is in pairing mode; btconsole --list shows what is known)\n", who);
 			return -1;
 		}
 		for (i = 0; who[i] && i < (int)sizeof(t->h.name) - 1; i++)
@@ -625,7 +627,8 @@ static int candidates(const char *who, const struct opts *o, const struct target
 			t->h.profile[0] ? ", and it is a BLE serial adapter (profile= in the hosts file)" : "");
 	else
 		fprintf(stderr, "btconsole: Windows doesn't know %s as a Bluetooth LE device\n"
-			"  (add it in Settings > Bluetooth & devices; btconsole --list shows what is known)\n",
+			"  (add it in Settings > Bluetooth & devices > Add device > Bluetooth > Show all devices, a btconsole box while it\n"
+			"   is in pairing mode; btconsole --list shows what is known)\n",
 			t->h.le[0] ? t->h.le : t->h.classic[0] ? t->h.classic : who);
 	return 0;
 }
@@ -944,7 +947,8 @@ static void usage(FILE *f)
 		   "       btconsole --list                   the hosts file, and the devices Windows knows\n"
 		   "       btconsole --profiles               the BLE serial adapters it knows\n"
 		   "       btconsole --version\n"
-		   "Pair the device in Settings > Bluetooth & devices first. It connects over RFCOMM (channel %d unless\n"
+		   "Add the device first: Settings > Bluetooth & devices > Add device > Bluetooth > Show all devices\n"
+		   "(a btconsole box while it is in pairing mode). It connects over RFCOMM (channel %d unless\n"
 		   "given), or the GATT service when no classic address is known or with --no-rfcomm.\n"
 		   "options:\n"
 		   "  -k, --dmesg          a server run with --kmsg: start with the kernel log it has buffered\n"
