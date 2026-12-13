@@ -353,6 +353,9 @@ static void get_options(struct fwd *c)
 		c->omtu = 672;
 }
 
+/* The MTU to receive. Over LE, BT_RCVMTU, once the socket is bound as an LE one (before that the kernel
+ * refuses it, and the channel keeps 672 bytes and 3 credits: one SDU in flight). It sets the credits we
+ * give too, about one per MPS-sized piece of it. */
 static void ask_imtu(int fd, int le)
 {
 	struct l2cap_options o;
@@ -804,10 +807,12 @@ static int data_listener(int rfcomm, int le, int *num)
 			if (le)
 				a.l2.l2_bdaddr_type = BDADDR_LE_PUBLIC;
 			a.l2.l2_psm = htole16(n);
-			ask_imtu(fd, le);
+			if (!le)
+				ask_imtu(fd, 0);
 		}
 		if (setsockopt(fd, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec)) == 0 &&
-		    bind(fd, (struct sockaddr *)&a, rfcomm ? sizeof(a.rc) : sizeof(a.l2)) == 0 && listen(fd, 1) == 0) {
+		    bind(fd, (struct sockaddr *)&a, rfcomm ? sizeof(a.rc) : sizeof(a.l2)) == 0 &&
+		    (!le || (ask_imtu(fd, 1), 1)) && listen(fd, 1) == 0) {	/* accepted channels take it from here */
 			*num = n;
 			return fd;
 		}
@@ -1360,10 +1365,12 @@ static int bt_connect(unsigned psm, int imtu)
 	if (fd < 0)
 		return -1;
 	setsockopt(fd, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec));
-	if (imtu)
-		ask_imtu(fd, client_le);
+	if (imtu && !client_le)
+		ask_imtu(fd, 0);
 	to.l2_psm = htole16(psm);
-	if ((bacmp(&client_src, &bt_addr_any) && bind(fd, (struct sockaddr *)&local, sizeof(local)) < 0) ||
+	/* over LE always bound (to any adapter, if none was named): the MTU is set only on an LE socket */
+	if (((client_le || bacmp(&client_src, &bt_addr_any)) && bind(fd, (struct sockaddr *)&local, sizeof(local)) < 0) ||
+	    (imtu && client_le && (ask_imtu(fd, 1), 0)) ||
 	    (connect(fd, (struct sockaddr *)&to, sizeof(to)) < 0 && errno != EINPROGRESS)) {
 		int e = errno;
 
