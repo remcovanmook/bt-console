@@ -31,8 +31,12 @@
 #include "enrol.h"
 #include "sha512crypt.h"
 
+/* make SYSCONFDIR=... passes it, for the binary to look where make install puts the files */
+#ifndef SYSCONFDIR
+#define SYSCONFDIR	"/etc"
+#endif
 #ifndef CONF_DIR
-#define CONF_DIR	"/etc/btconsole"
+#define CONF_DIR	SYSCONFDIR "/btconsole"
 #endif
 #ifndef STATE_DIR
 #define STATE_DIR	"/var/lib/btconsole"

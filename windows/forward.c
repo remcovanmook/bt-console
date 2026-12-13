@@ -1015,6 +1015,10 @@ int fwd_start(BTH_ADDR address, const char *name, int channel, int console)
 		say("can't reach %s on channel %d: %s%s%s", box_name, box_channel, win_error(e),
 		    e == WSAECONNREFUSED ? " (does it forward? btconsole serve --forward-channel)" : "",
 		    console ? "; no forwards" : "");
+		if (nrspecs) {		/* -R can't be had: btconsole fails, console or not (as on Linux and macOS) */
+			say("-R: no control channel to %s", box_name);
+			exit(1);
+		}
 		for (i = 0; console && i < nlisteners; i++)
 			closesocket(listeners[i].sock);
 		return 1;

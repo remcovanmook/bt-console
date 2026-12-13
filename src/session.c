@@ -548,6 +548,13 @@ void session(int sk, const char *peer, const char *link, char **command, int ses
 	static char *own_argv[64];
 	ssize_t npre = 0;
 	uint8_t fbuf[sizeof(buf) + CSI_SCAN_SLACK];
+	/*
+	 * The client's input, on its way to the pty: written as the pty takes it, never waited on (a
+	 * program that stops reading must not stop the session from being hung up). The client is
+	 * read while a read's worth fits.
+	 */
+	static uint8_t inq[64 * 1024];
+	size_t inq_len = 0;
 	long probe_end = 0, last_input = now_ms(), first_end = first_input_ms ? last_input + first_input_ms : 0;
 	int master, hold, sfd, first_input = 1, warned = 0, replay = 0;
 	struct sockaddr_storage ss;
@@ -556,6 +563,17 @@ void session(int sk, const char *peer, const char *link, char **command, int ses
 	struct kmsg km;
 	sigset_t sigs;
 	pid_t pid;
+
+	/*
+	 * Until there is a pty and a command, nothing needs hanging up: a SIGTERM (btconsole drop, the
+	 * daemon stopping) ends the process at once, also at the ping or the passkey prompt, which
+	 * wait on the client. The daemon blocks them; they are blocked again for the signalfd.
+	 */
+	sigemptyset(&sigs);
+	sigaddset(&sigs, SIGTERM);
+	sigaddset(&sigs, SIGHUP);
+	sigaddset(&sigs, SIGINT);
+	sigprocmask(SIG_UNBLOCK, &sigs, NULL);
 
 	if (ping_check(sk, peer, link, sessions, pre, sizeof(pre), &npre, &replay)) {
 		shutdown(sk, SHUT_RDWR);
@@ -610,7 +628,8 @@ void session(int sk, const char *peer, const char *link, char **command, int ses
 		last_input = now_ms();	/* the idle timeout counts from here, not from connecting */
 	}
 
-	master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+	sigprocmask(SIG_BLOCK, &sigs, NULL);	/* the signalfd's, below */
+	master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC | O_NONBLOCK);
 	if (master < 0 || grantpt(master) < 0 || unlockpt(master) < 0 ||
 	    ptsname_r(master, pts, sizeof(pts))) {
 		logmsg("%s: no pty: %s", peer, strerror(errno));
@@ -672,9 +691,10 @@ void session(int sk, const char *peer, const char *link, char **command, int ses
 	for (;;) {
 		/* first: the queue's room decides whether kmsg is read this time */
 		int kmsg_waiting = kmsg_flush(&out);
+		int room = sizeof(inq) - inq_len >= sizeof(fbuf);
 		struct pollfd p[4] = {
-			{ .fd = sk, .events = POLLIN },
-			{ .fd = master, .events = POLLIN },
+			{ .fd = sk, .events = room ? POLLIN : 0 },
+			{ .fd = master, .events = POLLIN | (inq_len ? POLLOUT : 0) },
 			{ .fd = sfd, .events = POLLIN },
 			{ .fd = out.km && kmsg_want_read(out.km) ? out.km->fd : -1, .events = POLLIN },
 		};
@@ -764,7 +784,11 @@ void session(int sk, const char *peer, const char *link, char **command, int ses
 			}
 		}
 
-		if (p[0].revents || npre) {
+		if (!room && (p[0].revents & (POLLHUP | POLLERR))) {
+			logmsg("%s: disconnected", peer);
+			break;
+		}
+		if ((room && p[0].revents) || npre) {
 			if (npre) {
 				memcpy(buf, pre, npre);
 				n = npre;
@@ -815,14 +839,27 @@ void session(int sk, const char *peer, const char *link, char **command, int ses
 				if (fbuf[0] == '\r')
 					memmove(fbuf, fbuf + 1, --n);
 			}
-			if (n)
+			if (n) {
 				first_end = 0;	/* a key: someone is there */
-			if (n && write_all(master, fbuf, n) < 0)
+				memcpy(inq + inq_len, fbuf, n);
+				inq_len += n;
+			}
+		}
+
+		if (inq_len) {		/* to the pty, as much as it takes now */
+			n = write(master, inq, inq_len);
+			if (n > 0) {
+				memmove(inq, inq + n, inq_len - n);
+				inq_len -= n;
+			} else if (n < 0 && errno != EAGAIN && errno != EINTR && errno != EIO) {
 				break;
+			}
 		}
 
 		if (p[1].revents & POLLIN) {
 			n = read(master, buf, sizeof(buf));
+			if (n < 0 && (errno == EAGAIN || errno == EINTR))
+				continue;
 			if (n > 0) {
 				if (winsize_enabled)
 					csi_feed(&out_scan, (uint8_t *)buf, n, fbuf, output_csi, &st);

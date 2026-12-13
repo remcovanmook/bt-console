@@ -952,6 +952,8 @@ static struct ctl *ctl_of(struct fwd *c)
 	return c->server ? c->ctl : &cc;
 }
 
+static void rl_offer(struct ctl *k, int port, int sk, int idle_ok);
+
 /* "open ID tcp|udp PORT [CH]": a connection, on a new channel or the idle channel CH. */
 static void open_request(struct ctl *k, unsigned id, int udp, int port, int num)
 {
@@ -960,6 +962,20 @@ static void open_request(struct ctl *k, unsigned id, int udp, int port, int num)
 
 	if (num) {
 		c = find_chan(k, num);
+		if (c && c->st == S_ASKED && c->rev) {
+			/*
+			 * We offered CH to a -R connection just as the client asked for it: it will refuse
+			 * ours ("busy"), and the open came first. The open has CH; the -R connection goes
+			 * on a new channel, and the client's refusal finds nothing to refuse.
+			 */
+			int sk = c->net, rport = c->port;
+
+			ev_del(sk);
+			c->net = -1;
+			conn_clear(c);
+			c->st = S_IDLE;
+			rl_offer(k, rport, sk, 0);
+		}
 		if (!c || c->st != S_IDLE) {
 			ctl_send(k, "no %u channel %d %s", id, num, c ? "is busy" : "isn't there");
 			return;
@@ -1051,34 +1067,30 @@ static void incoming_timeout(void *ud)
 	}
 }
 
-/* A connection to a -R port: on to the client, on one of its idle channels or a new one. */
-static void on_rl_accept(int fd, short revents, void *ud)
+/* Connection SK to -R port PORT: on to the client, on one of its idle channels (IDLE_OK) or a new one. */
+static void rl_offer(struct ctl *k, int port, int sk, int idle_ok)
 {
-	struct rlisten *rl = ud;
-	struct ctl *k = rl->k;
 	struct fwd *c = NULL;
 	char why[200];
-	int i, sk = accept4(fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+	int i;
 
-	if (sk < 0)
-		return;
-	for (i = 0; i < FWD_MAX && !c; i++)
+	for (i = 0; i < FWD_MAX && !c && idle_ok; i++)
 		if (fw[i].used && fw[i].ctl == k && fw[i].st == S_IDLE)
 			c = &fw[i];
 	if (c) {
 		c->rev = 1;
 		c->udp = 0;
-		c->port = rl->port;
+		c->port = port;
 		c->net = sk;
 		c->st = S_ASKED;	/* the channel isn't read until the client says "accepted" */
 		ev_add(sk, 0, on_net, c);
 		c->timer = ev_after(REQ_MS, incoming_timeout, c);
-		ctl_send(k, "incoming %d %d", c->num, rl->port);
+		ctl_send(k, "incoming %d %d", c->num, port);
 		update(c);
 		return;
 	}
 	if (!(c = fwd_new())) {
-		logmsg("%s: forward: -R port %d: a connection refused: %d channels open", k->peer, rl->port, FWD_MAX);
+		logmsg("%s: forward: -R port %d: a connection refused: %d channels open", k->peer, port, FWD_MAX);
 		close(sk);
 		return;
 	}
@@ -1088,7 +1100,7 @@ static void on_rl_accept(int fd, short revents, void *ud)
 	c->rfcomm = k->rfcomm;
 	c->le = k->le;
 	c->ra = k->ra;
-	c->port = rl->port;
+	c->port = port;
 	c->net = sk;
 	c->st = S_ACCEPT;
 	snprintf(c->peer, sizeof(c->peer), "%s", k->peer);
@@ -1109,9 +1121,18 @@ static void on_rl_accept(int fd, short revents, void *ud)
 	ev_add(c->net, 0, on_net, c);
 	c->timer = ev_after(REQ_MS, incoming_timeout, c);
 	if (c->rfcomm)
-		ctl_send(k, "incoming %d %d", c->num, rl->port);
+		ctl_send(k, "incoming %d %d", c->num, port);
 	else
-		ctl_send(k, "incoming 0x%04x %d", c->num, rl->port);
+		ctl_send(k, "incoming 0x%04x %d", c->num, port);
+}
+
+static void on_rl_accept(int fd, short revents, void *ud)
+{
+	struct rlisten *rl = ud;
+	int sk = accept4(fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+
+	if (sk >= 0)
+		rl_offer(rl->k, rl->port, sk, 1);
 }
 
 static void rl_close(struct rlisten *rl)
@@ -1204,6 +1225,18 @@ static void incoming_answer(struct ctl *k, int num, const char *why)
 	if (!c || !c->rev || (c->st != S_ASKED && c->st != S_ACCEPT))
 		return;
 	if (why) {
+		if (c->st == S_ASKED && strstr(why, "is busy")) {
+			/* idle here, not yet there (its end of the last connection still going): a new channel */
+			int sk = c->net, port = c->port;
+
+			ev_del(sk);
+			c->net = -1;
+			conn_clear(c);
+			c->st = S_IDLE;
+			update(c);
+			rl_offer(k, port, sk, 0);
+			return;
+		}
 		note(c, "the client refused it: %.120s", why);
 		if (c->st == S_ACCEPT) {
 			fwd_close(c);
