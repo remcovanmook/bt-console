@@ -39,7 +39,7 @@ contents:
   - src: systemd/btconsole.service
     dst: /usr/lib/systemd/system/btconsole.service
     packager: rpm
-  # bluetoothd --compat, for the SDP record macOS clients need under bluetoothd: opt-in, see the README
+  # bluetoothd --compat, for the SDP record under bluetoothd (RFCOMM apps that look the channel up): opt-in
   - src: systemd/bluetooth-compat.conf
     dst: /usr/share/btconsole/bluetooth-compat.conf
     packager: deb

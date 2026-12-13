@@ -35,7 +35,7 @@ sudo make install
 
 The options are in `/etc/btconsole/btconsole.conf` on all of them.
 
-**`make install-sdp`** (systemd) adds a `bluetooth.service` drop-in that runs `bluetoothd --compat`, so btconsole can publish its Serial Port record, which macOS clients need. It assumes `bluetoothd` is in `/usr/libexec/bluetooth/` (Arch: `/usr/lib/bluetooth/`). Restart `bluetooth` after it.
+**`make install-sdp`** (systemd) adds a `bluetooth.service` drop-in that runs `bluetoothd --compat`, so btconsole can publish its Serial Port record, for RFCOMM apps that look the channel up; btconsole's own clients connect by channel number. It assumes `bluetoothd` is in `/usr/libexec/bluetooth/` (Arch: `/usr/lib/bluetooth/`). Restart `bluetooth` after it.
 
 **Check it:** `sudo btconsole status` names the backend; the log should show `listening on RFCOMM channel 22` and `hci0: connectable`.
 

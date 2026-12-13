@@ -22,7 +22,7 @@ curl -fsSLO https://github.com/remcovanmook/bt-console/releases/latest/download/
 sudo bash btconsole-install.ps1
 ```
 
-**2. On your computer:** the same two lines, with `bash btconsole-install.ps1` on macOS (add `-- --sdp` to the box's install above, if it runs BlueZ) or `sudo bash btconsole-install.ps1 -- --client` on Linux. Windows: see [Install](#install).
+**2. On your computer:** the same two lines, with `bash btconsole-install.ps1` on macOS, or `sudo bash btconsole-install.ps1 -- --client` on Linux. Windows: see [Install](#install).
 
 **3. Pair,** once: open pairing mode on the box, then, within 2 minutes, pair from your computer (see [Pair](#pair)).
 
@@ -61,7 +61,6 @@ It installs `btconsole`, sets it up as one service for the box's init system (sy
 
 **Notes:**
 - **The installer needs bash and openssl.** On OpenWrt: `opkg install bash openssl-util`; on Alpine: `apk add bash openssl`. Without `curl`, use `wget` for the first line.
-- **Connecting from a Mac:** macOS also needs the box to publish its Serial Port record. With BlueZ, install the server with `sudo bash btconsole-install.ps1 -- --sdp` (on systemd); without BlueZ btconsole always publishes it.
 - **Windows** installs for your user only, no administrator needed. The client isn't code-signed, so Smart App Control blocks it.
 - **Packages:** each [release](https://github.com/remcovanmook/bt-console/releases) also has `.deb`, `.rpm` and Alpine `.apk` packages.
 - **Uninstall:** run the installer again with `-- --uninstall`. Your settings are kept.
@@ -340,7 +339,7 @@ AB:CD:EF:01:23:45   kim,ops
 On a box that is only a console, BlueZ's `bluetoothd` and the D-Bus it needs are most of the Bluetooth stack's size. `btconsole serve` doesn't need them: where nothing owns `org.bluez` on the system bus (no bluetoothd, or no D-Bus at all), it owns the controller itself, through the kernel's management socket. That is its **own backend**; `btconsole status` says which one runs.
 
 - **Pairing:** the kernel pairs, while pairing mode is open. The keys are kept where bluetoothd keeps them (`/var/lib/bluetooth`), in the same format.
-- **SDP:** its own SDP server, with the Serial Port record macOS needs.
+- **SDP:** its own SDP server, with the console's Serial Port record.
 - **GATT:** a GATT server laid out as bluetoothd lays it out for btconsole, handle for handle, so a device that caches handles finds the console at the same ones on either backend.
 - **The same commands:** `btconsole pairing`, `btconsole devices` and the passkey work on both backends.
 

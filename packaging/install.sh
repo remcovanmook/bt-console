@@ -11,7 +11,7 @@
 #   --client         only the client (btconsole NAME), for a laptop: no service files
 #   --no-start       install, but don't enable or start the console
 #   --sdp            also make bluetoothd publish SDP records (bluetoothd --compat; systemd
-#                    only), which macOS clients need
+#                    only), for RFCOMM apps that look the channel up; btconsole's clients don't
 #   --uninstall      stop the console and remove what this installed (not its settings)
 #
 # One service, btconsole serve, with its options in /etc/btconsole/btconsole.conf. Where bluetoothd
