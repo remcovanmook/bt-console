@@ -10,5 +10,10 @@ int links_start(void);
 void links_stop(void);
 /* Disconnect a device's link (peers_env.disconnect). */
 void links_disconnect(int index, const char *addr, enum bearer b);
+/*
+ * Take a device off the kernel's list of LE devices to connect to when they advertise
+ * (bluetoothd's auto-connect); nothing if it was never seen over LE.
+ */
+void links_no_autoconnect(const char *addr);
 
 #endif

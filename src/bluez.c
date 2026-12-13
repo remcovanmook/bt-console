@@ -18,6 +18,7 @@
  * disconnected. Input is taken per write, with the writing device checked.
  */
 #define _GNU_SOURCE
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -351,12 +352,44 @@ static void finish(int drop_link);
  * The session's device went away. bluetoothd keeps a bonded device's subscription when it
  * disconnects, so it doesn't hang up the notification socket: the link going down is the end.
  */
+/*
+ * bluetoothd's policy for a device's bearer is the last one used: after an LE connection from a
+ * paired device it puts the device on the kernel's auto-connect list, and the box then connects
+ * to it over LE whenever it advertises, every few seconds for a Mac, until it next connects over
+ * classic. A computer that paired for the console wants none of that: its LE link held by the
+ * box keeps its radio busy, and a client can't open its own. So when the LE link of a paired
+ * device that isn't trusted goes down, it comes off the list. A trusted one (a keyboard someone
+ * trusted on the box) stays: pairing mode never marks a device trusted.
+ */
+static void no_autoconnect(const char *addr)
+{
+	char path[96], a[18];
+	int i, j, paired, trusted;
+
+	for (j = 0; j < 17 && addr[j]; j++)
+		a[j] = addr[j] == ':' ? '_' : toupper((unsigned char)addr[j]);
+	a[j] = 0;
+	for (i = 0; i < n_ad; i++) {
+		paired = trusted = 0;
+		snprintf(path, sizeof(path), "%.63s/dev_%.17s", ad[i].path, a);
+		if (sd_bus_get_property_trivial(bus, "org.bluez", path, "org.bluez.Device1", "Paired", NULL, 'b',
+						&paired) < 0 || !paired)
+			continue;
+		sd_bus_get_property_trivial(bus, "org.bluez", path, "org.bluez.Device1", "Trusted", NULL, 'b', &trusted);
+		if (!trusted)
+			links_no_autoconnect(addr);
+		return;
+	}
+}
+
 void bluez_link_down(const char *addr, enum bearer b)
 {
 	if (bus && busy() && b == BEARER_LE && !strcasecmp(addr, ss.peer)) {
 		logmsg("%s: gone: ending its session on the service", ss.peer);
 		finish(0);
 	}
+	if (bus && b == BEARER_LE)
+		no_autoconnect(addr);
 }
 
 static void finish(int drop_link)

@@ -24,6 +24,7 @@
 #define MGMT_OP_READ_INDEX_LIST		0x0003
 #define MGMT_OP_DISCONNECT		0x0014
 #define MGMT_OP_GET_CONNECTIONS		0x0015
+#define MGMT_OP_REMOVE_DEVICE		0x0034
 #define MGMT_EV_CMD_COMPLETE		0x0001
 #define MGMT_EV_INDEX_ADDED		0x0004
 #define MGMT_EV_INDEX_REMOVED		0x0005
@@ -93,6 +94,22 @@ void links_disconnect(int index, const char *addr, enum bearer b)
 	memcpy(cp, &ba, 6);
 	cp[6] = b == BEARER_CLASSIC ? 0 : i < n_seen ? seen[i].type : 1;
 	send_cmd(MGMT_OP_DISCONNECT, index, cp, sizeof(cp));
+}
+
+void links_no_autoconnect(const char *addr)
+{
+	uint8_t cp[7];
+	bdaddr_t ba;
+	int i;
+
+	for (i = 0; i < n_seen; i++)
+		if (!strcasecmp(seen[i].addr, addr))
+			break;
+	if (i == n_seen || !seen[i].type || str2ba(addr, &ba) < 0)
+		return;	/* never seen over LE */
+	memcpy(cp, &ba, 6);
+	cp[6] = seen[i].type;
+	send_cmd(MGMT_OP_REMOVE_DEVICE, seen[i].index, cp, sizeof(cp));
 }
 
 /* An address, its type and the bearer, from mgmt's 7 bytes. */
