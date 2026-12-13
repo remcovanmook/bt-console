@@ -1,6 +1,6 @@
 # bt-console
 
-A login console over Bluetooth for small Linux boxes: single-board computers, routers and other headless devices that have Bluetooth but no easy serial console. Pair your laptop with the box once; after that you get a `login:` prompt over Bluetooth, even when the network is down.
+A Bluetooth console for headless Linux boxes, in one static binary with no dependencies: a `login:` prompt, the kernel log and port forwarding, from a laptop paired with the box once. It works when the network doesn't: a router that lost its configuration, a single-board computer without a serial header, a box whose userspace is in trouble.
 
 ```
 laptop$ btconsole nanopi
@@ -9,7 +9,11 @@ laptop$ btconsole nanopi
 nanopi login:
 ```
 
-The server runs on Linux, over Classic Bluetooth and [Bluetooth Low Energy](#bluetooth-low-energy). The clients run on Linux, macOS and Windows.
+- **It brings the Bluetooth stack it needs.** With BlueZ running, it works through `bluetoothd`. Without it, with no bluetoothd and no D-Bus, it [owns the controller itself](#without-bluez) through the kernel: pairing, SDP and a GATT server of its own. The kernel's Bluetooth support is all the box needs.
+- **Console, kernel log, ports.** A login session on a pty; [the kernel log](#connect) as a serial console with `console=ttyS0` shows it, before anyone logs in; and [forwards](#port-forwarding) to ports on the box's localhost, `ssh -L` style, for ssh, a web UI or WireGuard.
+- **Classic and Low Energy.** Over RFCOMM and [BLE](#bluetooth-low-energy); the client takes whichever answers first.
+- **Most shapes and sizes.** 480 to 700 KB, statically linked with musl, for x86_64, i386, aarch64, armv7, armv6, riscv64, mips, mipsel and ppc64le. It sets itself up for systemd, OpenWrt's procd, OpenRC, runit or sysvinit, and comes as `.deb`, `.rpm`, Alpine and OpenWrt packages too.
+- **Clients** for Linux (the same binary), macOS and Windows. The client is also a terminal for BLE serial adapters on a switch's or router's console port.
 
 Only devices you've paired get a prompt, and the link is encrypted. The client tells you how well, and warns you loudly when it isn't. [Security](#security) says what that covers and what it doesn't.
 
