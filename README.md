@@ -10,7 +10,7 @@ nanopi login:
 ```
 
 - **It brings the Bluetooth stack it needs.** With BlueZ running, it works through `bluetoothd`. Without it, with no bluetoothd and no D-Bus, it [owns the controller itself](#without-bluez) through the kernel: pairing, SDP and a GATT server of its own. The kernel's Bluetooth support is all the box needs.
-- **Console, kernel log, ports.** A login session on a pty; [the kernel log](#connect) as a serial console with `console=ttyS0` shows it, before anyone logs in; and [forwards](#port-forwarding) to ports on the box's localhost, `ssh -L` style, for ssh, a web UI or WireGuard.
+- **Console, kernel log, ports.** A login session on a pty; [the kernel log](#connect) as a serial console with `console=ttyS0` shows it, before anyone logs in; and [forwards](#port-forwarding) to ports on the box's localhost, `ssh -L` style, for ssh, a web UI or WireGuard, and from it, `ssh -R` style, for a package manager to fetch through a proxy on the laptop.
 - **Classic and Low Energy.** Over RFCOMM and [BLE](#bluetooth-low-energy); the client takes whichever answers first.
 - **Most shapes and sizes.** 480 to 700 KB, statically linked with musl, for x86_64, i386, aarch64, armv7, armv6, riscv64, mips, mipsel and ppc64le. It sets itself up for systemd, OpenWrt's procd, OpenRC, runit or sysvinit, and comes as `.deb`, `.rpm`, Alpine and OpenWrt packages too.
 - **Clients** for Linux (the same binary), macOS and Windows. The client is also a terminal for BLE serial adapters on a switch's or router's console port.
@@ -155,6 +155,8 @@ laptop$ ssh -p 2222 kim@localhost                                 # in another t
 ```
 
 The forwards end with the console (`~.`, or logging out). `-N` gives the forwards without a console, until `^C`. `-L 0:22` takes a free local port, and says which.
+
+`btconsole -R 3128 nanopi` is the other way round: port 3128 on the box's localhost reaches port 3128 on the laptop's, so that a package manager on a box without a network can fetch through a proxy on the laptop (`http_proxy=http://127.0.0.1:3128`). TCP only, ports 1024 and up, and if the port is in use on the box, `btconsole` says so and exits.
 
 About 1.2 Mbit/s over Classic Bluetooth from Linux, 0.5 from a Mac. [docs/FORWARDING.md](docs/FORWARDING.md) has the rules, WireGuard, and how it works.
 
@@ -363,7 +365,7 @@ The own backend runs on one adapter: `hci0`, unless `adapter` says otherwise. It
 
 - **[docs/PAIRING.md](docs/PAIRING.md):** pairing so that RFCOMM and LE both work, each platform's quirks, and what to do when a device lost its pairing.
 - **[docs/BLE.md](docs/BLE.md):** the console over BLE: the adapters the client knows, the client on each platform, and the server.
-- **[docs/FORWARDING.md](docs/FORWARDING.md):** port forwarding, `btconsole -L`.
+- **[docs/FORWARDING.md](docs/FORWARDING.md):** port forwarding, `btconsole -L` and `-R`.
 - **[docs/DESIGN.md](docs/DESIGN.md):** how it works, why not BlueZ's `rfcomm`, and the hardware it runs on.
 - **[docs/BUILDING.md](docs/BUILDING.md):** building from source, and making a release.
 

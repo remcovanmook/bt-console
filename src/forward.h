@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
  * Port forwarding (forward.c): btconsole -L on a laptop reaches ports on the box's localhost, as
- * the access list's forward= allows (docs/FORWARDING.md). A control channel on a fixed PSM (or
+ * the access list's forward= allows, and btconsole -R lets the box reach ports on the laptop's
+ * (docs/FORWARDING.md). A control channel on a fixed PSM (or
  * RFCOMM channel); each forwarded connection on a data channel the box opens for it.
  */
 #ifndef BTCONSOLE_FORWARD_H
@@ -32,6 +33,10 @@ struct forward_spec {
 
 /* LOCAL:REMOTE, LOCAL:REMOTE/udp, or PORT for both: 0, or -1. */
 int forward_parse(const char *s, struct forward_spec *f);
+/* -R BOX:LOCAL or PORT for both, TCP, BOX 1024 and up: 0, or -1. remote is the box's port. */
+int forward_parse_reverse(const char *s, struct forward_spec *f);
+/* What -R asks the box for, once the control channel is up (before forward_connect). */
+void forward_reverse(const struct forward_spec *f, int n);
 
 /*
  * Listen on 127.0.0.1 for each of the N specs; a LOCAL of 0 becomes the port the kernel picked.

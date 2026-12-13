@@ -23,6 +23,12 @@ struct fwd_listener {
 /* LOCAL:REMOTE, LOCAL:REMOTE/udp (or /tcp), or PORT for both (LOCAL 0: the system picks): 0, or -1. */
 int fwd_parse(const char *s, struct fwd_spec *f);
 
+/* -R BOX:LOCAL (or /tcp), or PORT for both, BOX 1024 and up; f->remote is the box's port: 0, or -1. */
+int fwd_parse_reverse(const char *s, struct fwd_spec *f);
+
+/* What -R asks the box for, once the control channel is up (call before fwd_start). */
+void fwd_reverse(const struct fwd_spec *f, int n);
+
 /* Listen on 127.0.0.1 for each; a LOCAL of 0 becomes the port taken. 0, or 1 (said why). */
 int fwd_listen(struct fwd_listener *ls, int n);
 
