@@ -75,10 +75,11 @@ btconsole --dmesg nanopi        # a server run with --kmsg: the buffered kernel 
 **Pairing:** `sudo btconsole pairing --now` opens pairing mode, `btconsole devices` lists and removes devices. Both characteristics need an encrypted link, and a device that isn't bonded is refused. Pair from the client:
 
 - **Linux:** `btconsole --encrypt NAME` during pairing mode (over LE), or pair in bluetoothctl.
-- **macOS, iOS:** connect during pairing mode; the system asks.
-- **Windows:** add the box in Settings during pairing mode.
+- **macOS:** `btconsole NAME` during pairing mode; the system asks. A box the Mac hasn't paired with is reached through the GATT service alone: that is where macOS pairs over LE. Over RFCOMM it would pair over classic only, and over the L2CAP channel it doesn't pair at all.
+- **iOS:** connect during pairing mode; the system asks.
+- **Windows:** add the box in Settings during pairing mode (Add device → Bluetooth → Show all devices).
 
-One pairing covers both: a device that paired over BLE also has the key for `btconsole` on that adapter (the box derives it).
+One pairing covers both: a device that paired over BLE also has the key for RFCOMM on that adapter (both sides derive it). That is why pairing mode makes the box discoverable over BLE only: a computer that found it over classic would pair over classic, and Windows then gets no BLE key.
 
 **How the link is protected:** every session starts with a line such as `[btconsole] link encrypted: Secure Connections, 16-byte key, Just Works pairing`, from the server's report (and, on Linux, what the client's kernel says). LE legacy pairing, a short key or an unencrypted link get a red warning before the login prompt. A serial adapter sends no report; the Linux client then judges the link from its own kernel, and the macOS and Windows clients, which can't, warn that the link may not be encrypted. See [the README](../README.md#encryption).
 

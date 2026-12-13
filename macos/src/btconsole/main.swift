@@ -225,11 +225,23 @@ final class Race {
     }
 }
 
+// Whether this Mac has paired with the box: by its classic address, or, where that isn't known, by name.
+func pairedHere() -> Bool {
+    if let c = target.classic { return device(c).isPaired() }
+    let names = Set(target.scanNames.map { $0.lowercased() })
+    return pairedDevices().contains { names.contains(($0.name ?? "").lowercased()) }
+}
+
 // The race for the box: RFCOMM where a classic address is known, LE where an ID is or a name to scan for.
 // ONLY: that transport alone (ping --all).
+// A box this Mac hasn't paired with: its GATT service alone. That is where macOS pairs over LE, during the
+// box's pairing mode, and gets the classic key with it; over RFCOMM it would pair over classic only, with
+// no key for LE, and over the L2CAP channel it doesn't pair at all.
 func newRace(only: Transport? = nil, announce: Bool) -> Race {
     var rf: RFCOMMLink?, lel: LELink?
-    if (only.map { $0 == .rfcomm } ?? (!noRFCOMM && !leOnly)), let c = target.classic {
+    let pairing = only == nil && !noRFCOMM && !leOnly && !noBLE && !pairedHere()
+    if pairing { dbg("race: not paired with this Mac: the GATT service alone, so that macOS pairs over LE") }
+    if !pairing, (only.map { $0 == .rfcomm } ?? (!noRFCOMM && !leOnly)), let c = target.classic {
         rf = RFCOMMLink(device(c), channel: target.channel, strictSDP: mode == .ping)
     }
     if (only.map { $0 != .rfcomm } ?? !noBLE) && (target.le != nil || !target.scanNames.isEmpty) {
@@ -237,7 +249,7 @@ func newRace(only: Transport? = nil, announce: Bool) -> Race {
             dbg("race: a classic link to \(target.classic!) is up already: RFCOMM only")
         } else {
             let l = LELink(id: target.le, names: target.scanNames, opts: leOpts,
-                           useChannel: only.map { $0 == .l2cap } ?? !noChannel, useService: false)
+                           useChannel: only.map { $0 == .l2cap } ?? (!noChannel && !pairing), useService: false)
             l.announce = announce && rf == nil
             l.found = { id, name in
                 target.le = id
@@ -516,7 +528,8 @@ let usage = """
     LE; what is found is added to the hosts file. ADDRESS is a Bluetooth address (RFCOMM, channel 22 unless
     given), ID the UUID macOS gives an LE device (btconsole scan).
     It tries RFCOMM and the box's L2CAP channel over LE, the one that won the last time first, and uses the
-    first that opens; the box's GATT service only if RFCOMM doesn't.
+    first that opens; the box's GATT service only if RFCOMM doesn't. A box not paired with this Mac: the GATT
+    service alone, so that macOS pairs over LE during the box's pairing mode, which covers RFCOMM too.
     options:
       --no-rfcomm, --no-ble  only the other
       --no-channel         over LE, the GATT service, not the L2CAP channel

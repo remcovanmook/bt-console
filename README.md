@@ -24,7 +24,7 @@ sudo bash btconsole-install.ps1
 
 **2. On your computer:** the same two lines, with `bash btconsole-install.ps1` on macOS (add `-- --sdp` to the box's install above, if it runs BlueZ) or `sudo bash btconsole-install.ps1 -- --client` on Linux. Windows: see [Install](#install).
 
-**3. Pair,** once: open pairing mode on the box, then pair from your computer's Bluetooth settings within 2 minutes.
+**3. Pair,** once: open pairing mode on the box, then, within 2 minutes, pair from your computer (see [Pair](#pair)).
 
 ```bash
 sudo btconsole pairing --now
@@ -68,18 +68,18 @@ It installs `btconsole`, sets it up as one service for the box's init system (sy
 
 ## Pair
 
-Only paired devices get a console. Open **pairing mode** on the box. It stays open for 2 minutes and accepts the first device that pairs:
+Only paired devices get a console. Open **pairing mode** on the box. It stays open for 2 minutes and accepts the first device that pairs. The box shows up over Bluetooth LE only: your computer pairs over LE and gets the classic key from the same pairing, so both RFCOMM and LE work afterwards.
 
 ```bash
 sudo btconsole pairing --now
 ```
 
 Then pair from your computer:
-- **macOS:** System Settings → Bluetooth → the box's name → Connect.
-- **Windows:** Settings → Bluetooth & devices → Add device → Bluetooth → the box's name.
+- **macOS:** `btconsole NAME`; macOS pairs as it connects. System Settings doesn't list a box that is discoverable over LE only.
+- **Windows:** Settings → Bluetooth & devices → Add device → Bluetooth → **Show all devices** → the box's name. Without "Show all devices", Windows doesn't list an LE device it can't tell the kind of.
 - **Linux:** `bluetoothctl`, then `scan on`, and `pair` with the address shown next to the box's name.
 
-A box without a shell at hand can open pairing mode by [a button](#pairing-by-button).
+A device without Bluetooth LE (an old laptop, a classic-only serial app) can't see the box this way: `sudo btconsole pairing --now --classic` makes it discoverable over classic too. A box without a shell at hand can open pairing mode by [a button](#pairing-by-button).
 
 ## Connect
 
@@ -181,7 +181,7 @@ Physical access to the box then proves you may pair.
    led blue:wps
    ```
 
-   Hold the button 3 s (`hold`); the LED (`ls /sys/class/leds`) blinks while pairing mode is open, which is 2 minutes (`pairing-window`).
+   Hold the button 3 s (`hold`); the LED (`ls /sys/class/leds`) blinks while pairing mode is open, which is 2 minutes (`pairing-window`). With `pairing-classic`, the button makes the box discoverable over classic too.
 3. **Load it:** `sudo btconsole reload`.
 
 **Check which button it is.** The server takes the button for itself, so nothing else acts on it, but many boards also have a reset button that Linux never sees and that resets the board at once. On the Banana Pi BPI-R4 the button labelled WPS is the right one. OpenWrt routers usually report buttons through `/etc/rc.button/` instead: `init/openwrt/btconsole.button` handles that.

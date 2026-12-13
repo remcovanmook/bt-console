@@ -6,11 +6,15 @@
  * button (--button, --hold) or over the control socket, with an LED blinking while it is open
  * (--led). The window makes the adapter discoverable and pairable for --pairing-window seconds,
  * accepts the first device that pairs ("just works": the box has no display or keyboard to
- * confirm a passkey), and closes again. Paired devices are not marked trusted.
+ * confirm a passkey), and closes again. Paired devices are not marked trusted. It is
+ * discoverable over BLE only, classic staying connectable: a computer that does both pairs over
+ * BLE then and derives the classic key with it, where Windows, finding the box over classic,
+ * pairs over classic only and has no key for BLE. --classic (the daemon's --pairing-classic for
+ * the button) makes it discoverable over classic too, for devices without BLE.
  *
  * The CLI, a client of the control socket:
  *
- *   btconsole pairing --now [--window SECONDS] [--detach]   open pairing mode now
+ *   btconsole pairing --now [--window SECONDS] [--classic] [--detach]   open pairing mode now
  *   btconsole pairing --stop                                close it
  *   btconsole pairing --list-buttons                        input devices and their keys
  */
@@ -167,9 +171,15 @@ void pairing_closed(void)
 
 /* ---- in the daemon: the window, on either backend ---- */
 
-int pairing_open(unsigned secs, char *why, size_t len)
+int pairing_open(unsigned secs, int classic, char *why, size_t len)
 {
-	int r = backend == BACKEND_OWN ? own_pair_open(secs, why, len) : bluez_pair_open(secs, why, len);
+	int ble = !classic, r;
+
+	if (ble && !opt.ble) {
+		logmsg("pairing mode: discoverable over classic too: BLE is off (--no-ble)");
+		ble = 0;
+	}
+	r = backend == BACKEND_OWN ? own_pair_open(secs, ble, why, len) : bluez_pair_open(secs, ble, why, len);
 
 	if (r == 0)
 		led_blink();
@@ -217,7 +227,7 @@ static void held(void *ud)
 	logmsg("button held for %.1f s", opt.hold_ms / 1000.0);
 	if (pairing_left())
 		logmsg("pairing mode is open already");
-	else if (pairing_open(opt.pairing_window, why, sizeof(why)) < 0)
+	else if (pairing_open(opt.pairing_window, opt.pairing_classic, why, sizeof(why)) < 0)
 		logmsg("pairing mode: %s", why);
 }
 
@@ -322,6 +332,8 @@ void pairing_reload(const struct options *old, say_fn say, void *ud)
 		say(ud, "hold: %.1f s", opt.hold_ms / 1000.0);
 	if (opt.pairing_window != old->pairing_window)
 		say(ud, "pairing-window: %u s, from the next time it opens", opt.pairing_window);
+	if (opt.pairing_classic != old->pairing_classic)
+		say(ud, "pairing-classic: %s, from the next time the button opens it", opt.pairing_classic ? "on" : "off");
 	if (!same(opt.led, old->led))
 		say(ud, "led: %s, from the next time pairing mode opens", opt.led ? opt.led : "none");
 }
@@ -398,14 +410,17 @@ static void pairing_usage(FILE *f)
 		"       btconsole pairing --stop\n"
 		"       btconsole pairing --list-buttons\n"
 		"\n"
-		"Asks btconsole serve to open pairing mode: the adapter is discoverable and pairable\n"
-		"until the first device pairs, or for the window. A button that opens it is set in\n"
-		"btconsole serve's configuration (button, hold, led; see btconsole serve --help).\n"
+		"Asks btconsole serve to open pairing mode: the box is discoverable over BLE and\n"
+		"pairable until the first device pairs, or for the window. A computer that does both\n"
+		"pairs over BLE and gets the classic key with it (in Windows' Add device, choose\n"
+		"Show all devices). A button that opens it is set in btconsole serve's\n"
+		"configuration (button, hold, led; see btconsole serve --help).\n"
 		"\n"
 		"      --now               open pairing mode now; at a terminal, wait until it\n"
 		"                          closes (Ctrl-C closes it)\n"
 		"  -w, --window SECONDS    how long it stays open (default: the daemon's\n"
 		"                          pairing-window, 120 s)\n"
+		"      --classic           discoverable over classic too, for a device without BLE\n"
 		"      --detach            return as soon as it is open (as without a terminal)\n"
 		"      --stop              close it\n"
 		"      --control PATH      the daemon's control socket\n"
@@ -431,6 +446,7 @@ int pairing_main(int argc, char **argv)
 		{ "now", no_argument, NULL, 'N' },
 		{ "window", required_argument, NULL, 'w' },
 		{ "detach", no_argument, NULL, 'D' },
+		{ "classic", no_argument, NULL, 'C' },
 		{ "stop", no_argument, NULL, 'S' },
 		{ "control", required_argument, NULL, 'X' },
 		{ "list-buttons", no_argument, NULL, 'L' },
@@ -438,7 +454,7 @@ int pairing_main(int argc, char **argv)
 		{ NULL, 0, NULL, 0 }
 	};
 	const char *control = NULL;
-	int now = 0, stop = 0, detach = 0, c, fd, sfd, closed = 0;
+	int now = 0, stop = 0, detach = 0, classic = 0, c, fd, sfd, closed = 0;
 	unsigned window = 0;
 	char line[64], answer[256] = "";
 	sigset_t sigs;
@@ -454,6 +470,7 @@ int pairing_main(int argc, char **argv)
 			}
 			break;
 		case 'D': detach = 1; break;
+		case 'C': classic = 1; break;
 		case 'S': stop = 1; break;
 		case 'X': control = optarg; break;
 		case 'L': return list_buttons();
@@ -461,16 +478,16 @@ int pairing_main(int argc, char **argv)
 		default: pairing_usage(stderr); return 2;
 		}
 	}
-	if (now == stop || optind < argc) {
+	if (now == stop || optind < argc || (stop && classic)) {
 		pairing_usage(stderr);
 		return 2;
 	}
 	if (stop)
 		snprintf(line, sizeof(line), "pair stop\n");
 	else if (window)
-		snprintf(line, sizeof(line), "pair %u\n", window);
+		snprintf(line, sizeof(line), "%s %u\n", classic ? "pair-classic" : "pair", window);
 	else
-		snprintf(line, sizeof(line), "pair\n");
+		snprintf(line, sizeof(line), "%s\n", classic ? "pair-classic" : "pair");
 	fd = control_request(control, line, answer, sizeof(answer));
 	if (fd < 0) {
 		fprintf(stderr, "btconsole pairing: %s\n", errno == ENOENT ? "btconsole serve isn't running" : answer);

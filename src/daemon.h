@@ -41,6 +41,7 @@ struct options {
 	int grab;
 	long hold_ms;
 	unsigned pairing_window;
+	int pairing_classic;	/* the button opens it discoverable over classic too */
 	/* the control socket */
 	const char *control, *control_group;
 	/* forwarding: the classic L2CAP PSM and the RFCOMM channel (0: none) */
@@ -100,7 +101,7 @@ void bluez_ble(int on, unsigned psm);
 void bluez_readvertise(void);
 int bluez_service_on(void);
 void bluez_status(say_fn say, void *ud);
-int bluez_pair_open(unsigned secs, char *why, size_t len);
+int bluez_pair_open(unsigned secs, int ble, char *why, size_t len);
 void bluez_pair_stop(void);
 long bluez_pair_left(void);
 int bluez_remove(const char *peer);
@@ -115,8 +116,8 @@ int own_start(void);
 void own_stop(void);
 void own_reload(void);
 void own_status(say_fn say, void *ud);
-/* Pairing mode: open for secs (0, or -1 and why), stop, seconds left (0: closed). */
-int own_pair_open(unsigned secs, char *why, size_t len);
+/* Pairing mode: open for secs, BLE: discoverable over BLE only (0, or -1 and why); stop; seconds left (0: closed). */
+int own_pair_open(unsigned secs, int ble, char *why, size_t len);
 void own_pair_stop(void);
 long own_pair_left(void);
 /* Unpair a device, ending its sessions and links: 1, or 0 if it isn't known. */
@@ -131,8 +132,13 @@ void pairing_start(void);
 void pairing_end(void);
 void pairing_reload(const struct options *old, say_fn say, void *ud);
 void pairing_status(say_fn say, void *ud);
-/* The window: open for secs (0, or -1 and why), stop, seconds left (0: closed). */
-int pairing_open(unsigned secs, char *why, size_t len);
+/*
+ * The window: open for secs (0, or -1 and why), stop, seconds left (0: closed). Discoverable over
+ * BLE only, classic staying connectable: a computer that does both (Windows) then pairs over BLE
+ * and derives the classic key from that pairing, and has both. CLASSIC, or without BLE:
+ * discoverable over classic too, for devices without BLE.
+ */
+int pairing_open(unsigned secs, int classic, char *why, size_t len);
 void pairing_stop(void);
 long pairing_left(void);
 /* The backend closed the window (control_pair_event): the LED as it was. */
