@@ -264,8 +264,9 @@ static struct chan *chan_by_num(int num)
 {
 	int i;
 
+	/* opening too: a connection's "end" or "reset" can come before its channel's connect returns */
 	for (i = 0; i < MAX_CHANS; i++)
-		if ((chans[i].st == C_IDLE || chans[i].st == C_BUSY) && chans[i].num == num)
+		if ((chans[i].st == C_IDLE || chans[i].st == C_BUSY || chans[i].st == C_OPENING) && chans[i].num == num)
 			return &chans[i];
 	return NULL;
 }
@@ -286,7 +287,7 @@ static void peer_says(const char *line)
 	if (!c)
 		return;
 	EnterCriticalSection(&c->lock);
-	if (c->st == C_BUSY && c->spec) {
+	if ((c->st == C_BUSY || c->st == C_OPENING) && c->spec) {
 		if (end && !c->peer_end) {
 			c->peer_end = 1;
 			c->peer_total = n;
@@ -490,10 +491,12 @@ static void conn_init(struct chan *c, const struct fwd_spec *spec, SOCKET net, S
  * started, C_BUSY. 0, or -1 (e). */
 static int chan_open(struct chan *c, int num, int *e)
 {
+	EnterCriticalSection(&pool_lock);
+	c->num = num;		/* before the connect: what the box says of it meanwhile finds it */
+	LeaveCriticalSection(&pool_lock);
 	c->bt = bt_connect(num, e);
 	if (c->bt == INVALID_SOCKET)
 		return -1;
-	c->num = num;
 	if (!c->ubuf)
 		c->ubuf = malloc(2 * 65536 + 2);
 	EnterCriticalSection(&pool_lock);
@@ -522,6 +525,8 @@ static int get_chan(struct chan **out, const struct fwd_spec *spec, SOCKET net, 
 		if (chans[i].st == C_FREE)
 			c = &chans[i];
 	if (c) {
+		if (!reuse)
+			c->num = 0;	/* none until the box names one */
 		c->st = reuse ? C_BUSY : C_OPENING;
 		c->refs++;
 	}
@@ -727,6 +732,8 @@ static DWORD WINAPI rev_conn(void *ud)
 		if (chans[i].st == C_FREE)
 			c = &chans[i], isnew = 1;
 	if (c) {
+		if (isnew)
+			c->num = 0;	/* chan_open() sets it */
 		c->st = isnew ? C_OPENING : C_BUSY;
 		c->refs++;
 	}

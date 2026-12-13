@@ -156,6 +156,7 @@ struct fwd {
 	unsigned long long sent, rcvd, peer_total;
 	int net_eof;		/* nothing more from the local side: our end is due once to_bt is out */
 	int end_sent, peer_end, shut, discard;
+	int peer_reset;		/* the other end said "reset": it needn't hear one back */
 	unsigned timer;
 	long since, last;
 	unsigned long dropped;
@@ -313,7 +314,7 @@ static void conn_clear(struct fwd *c)
 	c->id = 0;
 	c->rev = 0;
 	c->sent = c->rcvd = c->peer_total = 0;
-	c->net_eof = c->end_sent = c->peer_end = c->shut = c->discard = 0;
+	c->net_eof = c->end_sent = c->peer_end = c->shut = c->discard = c->peer_reset = 0;
 	c->dropped = 0;
 	c->since = c->last = now_ms();
 }
@@ -666,10 +667,15 @@ static void on_net(int fd, short revents, void *ud)
 	update(c);
 }
 
-/* "end CH BYTES" and "reset CH", from the other end. */
+/*
+ * "end CH BYTES" and "reset CH", from the other end. They can come before the data channel is
+ * ours: the control channel is another socket, and its line can be read first (the box's service
+ * closed as soon as it was reached). They count then too, and relay_start() acts on them. Only an
+ * idle channel has no connection for them to be about.
+ */
 static void peer_end(struct fwd *c, unsigned long long total)
 {
-	if (c->st != S_RELAY || c->peer_end)
+	if (c->st == S_IDLE || c->peer_end)
 		return;
 	if (total < c->rcvd) {
 		note(c, "the other end counts %llu bytes, %llu came: closed", total, c->rcvd);
@@ -683,8 +689,9 @@ static void peer_end(struct fwd *c, unsigned long long total)
 
 static void peer_reset(struct fwd *c)
 {
-	if (c->st != S_RELAY)
+	if (c->st == S_IDLE)
 		return;
+	c->peer_reset = 1;
 	if (c->net >= 0) {
 		ev_del(c->net);
 		close(c->net);
@@ -862,7 +869,7 @@ static void relay_start(struct fwd *c)
 	c->since = c->last = now_ms();
 	if (c->net >= 0)
 		ev_add(c->net, 0, on_net, c);
-	if (c->discard)		/* the local side went while the channel came: the other end stops */
+	if (c->discard && !c->peer_reset)	/* the local side went while the channel came: the other end stops */
 		ctl_send(ctl_of(c), "reset %d", c->num);
 	if (c->udp)
 		udp_out(c);
@@ -1251,13 +1258,13 @@ static void ctl_request(struct ctl *k, const char *line)
 		incoming_answer(k, num, why ? why + 1 : "");
 		return;
 	} else if (sscanf(line, "end %i %llu %c", &num, &n, &extra) == 2) {
-		if ((c = find_chan(k, num)))
+		if ((c = find_any(k, num)))
 			peer_end(c, n);
 		return;
 	} else if (!strcmp(line, "pong")) {	/* the answer to our "ping": heard is all it's for */
 		return;
 	} else if (sscanf(line, "reset %i %c", &num, &extra) == 1) {
-		if ((c = find_chan(k, num)))
+		if ((c = find_any(k, num)))
 			peer_reset(c);
 		return;
 	}
