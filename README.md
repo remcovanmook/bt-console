@@ -81,6 +81,8 @@ Then pair from your computer:
 
 A device without Bluetooth LE (an old laptop, a classic-only serial app) can't see the box this way: `sudo btconsole pairing --now --classic` makes it discoverable over classic too. A box without a shell at hand can open pairing mode by [a button](#pairing-by-button).
 
+**Pair over LE, as above.** A computer that pairs over classic gets no LE key, and when an LE link from it drops, bluetoothd on the box forgets it, classic key and all. [docs/PAIRING.md](docs/PAIRING.md) explains, and has the fixes.
+
 ## Connect
 
 ```bash
@@ -350,6 +352,7 @@ The own backend runs on one adapter: `hci0`, unless `adapter` says otherwise. It
 
 ## More
 
+- **[docs/PAIRING.md](docs/PAIRING.md):** pairing so that RFCOMM and LE both work, each platform's quirks, and what to do when a device lost its pairing.
 - **[docs/BLE.md](docs/BLE.md):** the console over BLE: the adapters the client knows, the client on each platform, and the server.
 - **[docs/FORWARDING.md](docs/FORWARDING.md):** port forwarding, `btconsole -L`.
 - **[docs/DESIGN.md](docs/DESIGN.md):** how it works, why not BlueZ's `rfcomm`, and the hardware it runs on.
