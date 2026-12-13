@@ -79,6 +79,10 @@ final class Forwarder: NSObject, IOBluetoothRFCOMMChannelDelegate {
     private var ctl: IOBluetoothRFCOMMChannel?, ctlUp = false, ctlOpening = false
     private var ctlLine = [UInt8](), ctlWrites: [UnsafeMutableRawPointer] = []
     private var nextID = 0
+    // The data channel being opened. IOBluetooth opens one RFCOMM channel to a device at a time: a second
+    // openRFCOMMChannelAsync while the first is pending gets both completions reported for the second
+    // channel, and the first is lost. So the others wait (state .connecting) until it completes.
+    private var opening: Chan?
     private var heard = Date()         // the last line from the box
 
     init(device: IOBluetoothDevice, name: String, channel: Int) {
@@ -163,9 +167,11 @@ final class Forwarder: NSObject, IOBluetoothRFCOMMChannelDelegate {
         send(c.num != 0 ? "open \(c.id) \(s.proto) \(s.remote) \(c.num)" : "open \(c.id) \(s.proto) \(s.remote)")
         let id = c.id
         DispatchQueue.main.asyncAfter(deadline: .now() + answerTime) { [weak self] in
-            guard let self = self, c.id == id, c.state == .asked || c.state == .connecting else { return }
+            // the box's answer only: a channel it named and that waits to open, or is opening, is IOBluetooth's
+            // to complete or fail
+            guard let self = self, c.id == id, c.state == .asked else { return }
             say("\(c.label): no answer from \(self.name) within \(Int(answerTime)) s")
-            if c.state == .asked && c.channel != nil { self.idle(c) } else { self.forget(c) }
+            if c.channel != nil { self.idle(c) } else { self.forget(c) }
         }
     }
 
@@ -198,13 +204,19 @@ final class Forwarder: NSObject, IOBluetoothRFCOMMChannelDelegate {
         if c.channel != nil { relay(c); return }
         c.num = BluetoothRFCOMMChannelID(n)
         c.state = .connecting
-        // from the run loop, not inside this callback: an RFCOMM open issued there may never be sent
+        openNext()
+    }
+
+    // Open the next data channel that waits for it, if none is being opened: from the run loop, not inside a
+    // callback, where an RFCOMM open may never be sent.
+    private func openNext() {
         DispatchQueue.main.async { [self] in
-            guard c.state == .connecting else { return }
+            guard opening == nil, let c = chans.first(where: { $0.state == .connecting && $0.channel == nil }) else { return }
+            opening = c
             var ch: IOBluetoothRFCOMMChannel?
             let st = device.openRFCOMMChannelAsync(&ch, withChannelID: c.num, delegate: self)
-            trace(String(format: "%@: data channel: open RFCOMM channel %d: 0x%08x", c.label, n, st))
-            if c.channel == nil { c.channel = ch }   // a strong reference while it opens
+            trace(String(format: "%@: data channel: open RFCOMM channel %d: 0x%08x", c.label, Int(c.num), st))
+            c.channel = ch   // a strong reference while it opens
             if st != kIOReturnSuccess {
                 say(String(format: "%@: the data channel didn't open: 0x%08x", c.label, st))
                 forget(c)
@@ -391,6 +403,7 @@ final class Forwarder: NSObject, IOBluetoothRFCOMMChannelDelegate {
 
     // A channel that never came, or went: gone from the pool (never closed by us: see the top).
     private func forget(_ c: Chan) {
+        if opening === c { opening = nil; openNext() }
         idle(c)
         c.state = .closed
         chans.removeAll { $0 === c }
@@ -417,6 +430,7 @@ final class Forwarder: NSObject, IOBluetoothRFCOMMChannelDelegate {
             return
         }
         guard let c = data(channel), c.state == .connecting else { return }
+        if opening === c { opening = nil; openNext() }
         c.channel = channel
         guard error == kIOReturnSuccess else {
             say(String(format: "%@: the data channel didn't open: 0x%08x", c.label, error))

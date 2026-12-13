@@ -57,7 +57,7 @@ It installs `btconsole`, sets it up as one service for the box's init system (sy
 |---|---|
 | **macOS** | the same two lines, with `bash btconsole-install.ps1` (no sudo needed) |
 | **Linux** | the same two lines, with `sudo bash btconsole-install.ps1 -- --client` |
-| **Windows** (PowerShell 7) | `iwr https://github.com/remcovanmook/bt-console/releases/latest/download/btconsole-install.ps1 -OutFile btconsole-install.ps1`<br>`pwsh ./btconsole-install.ps1` |
+| **Windows** (PowerShell) | `iwr https://github.com/remcovanmook/bt-console/releases/latest/download/btconsole-install.ps1 -OutFile btconsole-install.ps1`<br>`powershell -ExecutionPolicy Bypass -File btconsole-install.ps1` |
 
 **Notes:**
 - **The installer needs bash and openssl.** On OpenWrt: `opkg install bash openssl-util`; on Alpine: `apk add bash openssl`. Without `curl`, use `wget` for the first line.
