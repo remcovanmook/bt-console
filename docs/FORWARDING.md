@@ -62,7 +62,9 @@ Measured between two Linux adapters on one host, a CSR-clone USB dongle and an I
 
 From a MacBook (macOS 26) over RFCOMM to the Intel controller, 5 MB through TCP, checked with SHA-256, took 75 to 82 seconds: about 0.5 Mbit/s. All of a device's RFCOMM channels share one link, so a datagram waits behind a running copy: 2 to 5 seconds during a download, against well under a second over L2CAP.
 
-The radio sets the ceiling, about 1.2 Mbit/s with this dongle; the forward adds nothing measurable. Throughput is shared with whatever else uses the radio: other forwards, a console session on the same link, and on combo chips (Wi-Fi and Bluetooth in one) the Wi-Fi side's coexistence scheduling.
+Over LE, from an Intel controller (Linux) to a BPI-R4 (MediaTek, the server's own backend), 672-byte packets, 1 MB through TCP each way, checked with SHA-256: about 0.7 Mbit/s toward the box and 0.23 Mbit/s from it.
+
+The radio sets the ceiling, about 1.2 Mbit/s over classic with this dongle; the forward adds nothing measurable. Throughput is shared with whatever else uses the radio: other forwards, a console session on the same link, and on combo chips (Wi-Fi and Bluetooth in one) the Wi-Fi side's coexistence scheduling.
 
 ## Clients
 

@@ -14,7 +14,7 @@ Work that is designed but not built. [DESIGN.md](DESIGN.md) describes what is.
 **Status:** the box and the Linux, macOS and Windows clients are built ([FORWARDING.md](FORWARDING.md)). Still to come:
 
 - **An SDP record** for the forward channels, and the LE PSM in the GATT service as the console's is, so that a client finds a PSM other than 0x1001 or 0xc5, or an RFCOMM channel other than 23, without being told.
-- **Measure forwarding over LE,** from Linux and from a Mac.
+- **Forwarding over LE from the box is a third of the speed toward it** (0.23 against 0.7 Mbit/s, BPI-R4 to Intel): find out whether it's the box's controller, its connection interval, or the credits it gives; and measure from a Mac.
 - **Measure** between better controllers, to see how close a forward gets to the channel's rate; and from a Mac, whether L2CAP in basic mode beats RFCOMM's 0.5 Mbit/s enough to be worth its missing flow control.
 - **UDP behind a copy over RFCOMM:** a device's RFCOMM channels share one link, and a datagram waits seconds behind a running download. A smaller window for bulk channels, or UDP on an L2CAP channel of its own where the client has one.
 
