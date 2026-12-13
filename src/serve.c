@@ -64,6 +64,7 @@ static const struct option long_opts[] = {
 	{ "pairing-classic", no_argument, NULL, 'E' },
 	{ "forward-psm", required_argument, NULL, 'L' },
 	{ "forward-channel", required_argument, NULL, 'J' },
+	{ "forward-le-psm", required_argument, NULL, 'Q' },
 	{ "help", no_argument, NULL, 'h' },
 	{ NULL, 0, NULL, 0 }
 };
@@ -137,6 +138,9 @@ static void serve_usage(FILE *f)
 		"      --forward-channel N\n"
 		"                        the RFCOMM channel, for clients that have only RFCOMM\n"
 		"                        (Windows; default %d); 0: none\n"
+		"      --forward-le-psm PSM\n"
+		"                        the LE PSM, for clients whose console is over LE: 0x80 to\n"
+		"                        0xff (default 0x%02x); 0: none\n"
 		"\n"
 		"The daemon:\n"
 		"      --config FILE     the configuration file (default %s)\n"
@@ -149,7 +153,7 @@ static void serve_usage(FILE *f)
 		"                        (default: agetty --noissue {pty} 115200 xterm-256color;\n"
 		"                        without agetty: /usr/libexec/login.sh (OpenWrt), busybox\n"
 		"                        getty, or /bin/login)\n",
-		DEFAULT_CONFIG, DEFAULT_MAX_SESSIONS, DEFAULT_CHANNEL, DEFAULT_PSM, DEFAULT_FORWARD_PSM, DEFAULT_FORWARD_CHANNEL, DEFAULT_CONFIG);
+		DEFAULT_CONFIG, DEFAULT_MAX_SESSIONS, DEFAULT_CHANNEL, DEFAULT_PSM, DEFAULT_FORWARD_PSM, DEFAULT_FORWARD_CHANNEL, DEFAULT_FORWARD_LE_PSM, DEFAULT_CONFIG);
 }
 
 /* The command line serve was started with, for each reload. */
@@ -188,6 +192,7 @@ static void defaults(struct options *o)
 	o->hold_ms = 3000;
 	o->pairing_window = 120;
 	o->forward_psm = DEFAULT_FORWARD_PSM;
+	o->forward_le_psm = DEFAULT_FORWARD_LE_PSM;
 	o->forward_channel = DEFAULT_FORWARD_CHANNEL;
 }
 
@@ -338,6 +343,11 @@ static int parse_options(struct options *o, char *err, size_t errlen, int *help)
 			if (o->forward_psm && !forward_psm_valid(o->forward_psm))
 				return snprintf(err, errlen, "--forward-psm %s: odd, its upper byte even, 0x1001 or above "
 						"(0x1001, 0x1003, ...), or 0 for none", a), -1;
+			break;
+		case 'Q':
+			o->forward_le_psm = strtol(a, NULL, 0);
+			if (o->forward_le_psm && (o->forward_le_psm < 0x80 || o->forward_le_psm > 0xff))
+				return snprintf(err, errlen, "--forward-le-psm %s: 0x80 to 0xff, or 0 for none", a), -1;
 			break;
 		case 'J':
 			o->forward_channel = strtol(a, NULL, 10);
@@ -540,7 +550,8 @@ int daemon_reload(say_fn say, void *ud)
 		ble_reload(&old, say, ud);
 		changes++;
 	}
-	if (opt.forward_psm != old.forward_psm || opt.forward_channel != old.forward_channel) {
+	if (opt.forward_psm != old.forward_psm || opt.forward_channel != old.forward_channel ||
+	    opt.forward_le_psm != old.forward_le_psm || opt.ble != old.ble) {
 		forward_reload(&old, say, ud);
 		changes++;
 	}

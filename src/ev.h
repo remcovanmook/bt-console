@@ -31,4 +31,14 @@ void ev_close_all(void);
 int ev_run(void);
 void ev_stop(void);
 
+/*
+ * For a loop of someone else's (the client's console, with forwards next to it): run the timers
+ * that are due, then fill p (room for max) with what to poll; the count. *timeout is lowered to
+ * the next timer or a prepared source's, if sooner. After poll(), ev_dispatch with the same p and
+ * count calls the callbacks.
+ */
+struct pollfd;
+int ev_fill(struct pollfd *p, int max, int *timeout);
+void ev_dispatch(const struct pollfd *p, int n);
+
 #endif

@@ -5,7 +5,8 @@
 // the box answers "ok ID CH" or "no ID why". Each end says "end CH BYTES" on the control channel when it
 // has sent its last byte, and "reset CH" when its local side failed. Data channels are reused and never
 // closed: on macOS (26), closing one channel to a device, at either end, takes another one down too.
-// The control channel lasts as long as this does: when it closes, btconsole ends. The box sends "ping"
+// The control channel lasts as long as this does: when it closes, btconsole -N ends (next to a console, only
+// the forwards do; the console's own channel is left alone). The box sends "ping"
 // every 15 s and we answer "pong"; macOS doesn't always say a channel has closed, so 40 s without a
 // word from the box ends btconsole too. (A ^C leaves the channels open: macOS keeps them after the
 // process has gone. The box closes them once its pings go unanswered.)
@@ -16,32 +17,191 @@
 // reading the local socket stops while outLimit bytes wait; a few writes are in flight at a time.
 // Everything runs on the main run loop: IOBluetooth's callbacks, and dispatch sources for the sockets.
 import Foundation
+import CoreBluetooth
 import IOBluetooth
 
 struct ForwardSpec {
-    let local: Int, remote: Int, udp: Bool
+    var local: Int                     // 0: a free port, set by listen()
+    let remote: Int, udp: Bool
     var proto: String { udp ? "udp" : "tcp" }
 }
 
-// LOCAL:REMOTE, LOCAL:REMOTE/udp (or /tcp), or PORT for both
+// LOCAL:REMOTE, LOCAL:REMOTE/udp (or /tcp), or PORT for both; LOCAL 0 for a free port
 func parseForward(_ s: String) -> ForwardSpec? {
     var body = Substring(s), udp = false
     if body.hasSuffix("/udp") { udp = true; body = body.dropLast(4) } else if body.hasSuffix("/tcp") { body = body.dropLast(4) }
     let p = body.split(separator: ":", omittingEmptySubsequences: false)
     guard p.count == 1 || p.count == 2, let a = Int(p[0]), let b = Int(p[p.count - 1]),
-          (1...65535).contains(a), (1...65535).contains(b), p.allSatisfy({ $0.allSatisfy(\.isNumber) }) else { return nil }
+          (0...65535).contains(a), (1...65535).contains(b), p.allSatisfy({ $0.allSatisfy(\.isNumber) }) else { return nil }
     return ForwardSpec(local: a, remote: b, udp: udp)
 }
 
 private let fwdDebug = ProcessInfo.processInfo.environment["BTCONSOLE_DEBUG"] != nil
-private func trace(_ m: @autoclosure () -> String) { if fwdDebug { FileHandle.standardError.write("[btconsole] debug: \(m())\n".data(using: .utf8)!) } }
-private func say(_ m: String) { FileHandle.standardError.write("[btconsole] \(m)\n".data(using: .utf8)!) }
+private var eol = "\n"                 // "\r\n" next to a console, whose terminal is raw
+private func trace(_ m: @autoclosure () -> String) { if fwdDebug { FileHandle.standardError.write("[btconsole] debug: \(m())\(eol)".data(using: .utf8)!) } }
+private func say(_ m: String) { FileHandle.standardError.write("[btconsole] \(m)\(eol)".data(using: .utf8)!) }
 
 private let outLimit = 256 * 1024     // toward the box: stop reading the local socket
 private let inLimit = 4 << 20         // from the box: give up past this
 private let inFlight = 4              // channel writes at once
 private let udpIdle: TimeInterval = 300
 private let answerTime: TimeInterval = 10
+
+// ---- the channels to the box: RFCOMM (IOBluetooth), or LE L2CAP channels (CoreBluetooth) ----
+
+// One channel to the box. Bytes from the box go to onData; write() takes what it can of a queue, and
+// onWritable says when it can take more; pending is what has been taken but hasn't gone out.
+class Pipe: NSObject {
+    var onData: ([UInt8]) -> Void = { _ in }
+    var onClosed: () -> Void = {}
+    var onWritable: () -> Void = {}
+    var isOpen: Bool { false }
+    var pending: Int { 0 }
+    func write(_ q: inout [UInt8]) -> Int { 0 }
+}
+
+// Opens the channels: one at a time (see Forwarder.opening). DONE: the channel, or why not.
+protocol PipeOpener: AnyObject {
+    var what: String { get }
+    func open(_ num: Int, _ done: @escaping (Pipe?, String?) -> Void)
+}
+
+// RFCOMM: a few writes in flight at a time, each at most the channel's MTU, from buffers of our own
+// (IOBluetooth writes asynchronously from what it's given).
+final class RFCOMMPipe: Pipe, IOBluetoothRFCOMMChannelDelegate {
+    var channel: IOBluetoothRFCOMMChannel?
+    private var writes: [UnsafeMutableRawPointer] = []
+    fileprivate var opened: ((Pipe?, String?) -> Void)?
+    override var isOpen: Bool { channel?.isOpen() ?? false }
+    override var pending: Int { writes.count }
+
+    override func write(_ q: inout [UInt8]) -> Int {
+        guard let ch = channel else { return 0 }
+        let mtu = max(48, Int(ch.getMTU()))
+        var taken = 0
+        while writes.count < inFlight && !q.isEmpty {
+            let n = min(mtu, q.count)
+            let p = malloc(n)!
+            q.withUnsafeBytes { p.copyMemory(from: $0.baseAddress!, byteCount: n) }
+            writes.append(p)
+            if ch.writeAsync(p, length: UInt16(n), refcon: nil) != kIOReturnSuccess {
+                free(writes.removeLast()); say("RFCOMM channel \(ch.getID()): a write didn't go"); break
+            }
+            q.removeFirst(n)
+            taken += n
+        }
+        return taken
+    }
+
+    func rfcommChannelOpenComplete(_ ch: IOBluetoothRFCOMMChannel!, status error: IOReturn) {
+        trace(String(format: "open complete: channel %d, status 0x%08x", Int(ch?.getID() ?? 0), error))
+        guard let done = opened else { return }
+        opened = nil
+        if error == kIOReturnSuccess { channel = ch; done(self, nil) } else { done(nil, String(format: "0x%08x", error)) }
+    }
+
+    func rfcommChannelData(_ ch: IOBluetoothRFCOMMChannel!, data p: UnsafeMutableRawPointer!, length n: Int) {
+        onData(Array(UnsafeRawBufferPointer(start: p, count: n)))
+    }
+
+    func rfcommChannelClosed(_ ch: IOBluetoothRFCOMMChannel!) {
+        trace(String(format: "closed: channel %d", Int(ch?.getID() ?? 0)))
+        if let done = opened { opened = nil; done(nil, "closed while opening") }
+        onClosed()
+    }
+
+    func rfcommChannelWriteComplete(_ ch: IOBluetoothRFCOMMChannel!, refcon: UnsafeMutableRawPointer!, status error: IOReturn) {
+        if !writes.isEmpty { free(writes.removeFirst()) }
+        if error != kIOReturnSuccess { say(String(format: "RFCOMM channel %d: a write failed: 0x%08x", Int(ch.getID()), error)) }
+        onWritable()
+    }
+}
+
+final class RFCOMMOpener: PipeOpener {
+    let device: IOBluetoothDevice
+    let what = "RFCOMM"
+    private var pipes: [RFCOMMPipe] = []   // strong references: IOBluetooth keeps none of its delegates
+    init(_ device: IOBluetoothDevice) { self.device = device }
+
+    func open(_ num: Int, _ done: @escaping (Pipe?, String?) -> Void) {
+        let p = RFCOMMPipe()
+        pipes.append(p)
+        p.opened = done
+        var ch: IOBluetoothRFCOMMChannel?
+        let st = device.openRFCOMMChannelAsync(&ch, withChannelID: BluetoothRFCOMMChannelID(num), delegate: p)
+        trace(String(format: "open RFCOMM channel %d: 0x%08x", num, st))
+        if p.channel == nil { p.channel = ch }   // a strong reference while it opens
+        if st != kIOReturnSuccess, let d = p.opened { p.opened = nil; d(nil, String(format: "0x%08x", st)) }
+    }
+}
+
+// An LE L2CAP channel (credit-based), on the peripheral the console's LE link has connected.
+final class LEPipe: Pipe, StreamDelegate {
+    let channel: CBL2CAPChannel
+    private var open = true
+    override var isOpen: Bool { open }
+
+    init(_ ch: CBL2CAPChannel) {
+        channel = ch
+        super.init()
+        for s in [ch.inputStream!, ch.outputStream!] as [Stream] { s.delegate = self; s.schedule(in: .main, forMode: .default); s.open() }
+    }
+
+    override func write(_ q: inout [UInt8]) -> Int {
+        guard open, let o = channel.outputStream else { return 0 }
+        var taken = 0
+        while !q.isEmpty && o.hasSpaceAvailable {
+            let n = o.write(q, maxLength: q.count)
+            if n <= 0 { break }
+            q.removeFirst(n)
+            taken += n
+        }
+        return taken
+    }
+
+    func stream(_ s: Stream, handle e: Stream.Event) {
+        guard open else { return }
+        if e.contains(.hasBytesAvailable), let i = s as? InputStream {
+            var b = [UInt8](repeating: 0, count: 4096)
+            while i.hasBytesAvailable {
+                let n = i.read(&b, maxLength: b.count)
+                if n <= 0 { break }
+                onData(Array(b[0..<n]))
+            }
+        }
+        if e.contains(.hasSpaceAvailable) { onWritable() }
+        if e.contains(.endEncountered) || e.contains(.errorOccurred) {
+            trace("closed: LE PSM \(channel.psm)")
+            open = false
+            onClosed()
+        }
+    }
+}
+
+final class LEOpener: PipeOpener {
+    let link: LELink
+    let what = "LE"
+    private var waiting: ((Pipe?, String?) -> Void)?
+    private var pipes: [LEPipe] = []      // CoreBluetooth closes a channel nothing holds
+    init(_ link: LELink) {
+        self.link = link
+        link.otherChannel = { [unowned self] ch, error in
+            guard let done = waiting else { return }
+            waiting = nil
+            guard let ch = ch, error == nil else { done(nil, error?.localizedDescription ?? "?"); return }
+            let p = LEPipe(ch)
+            pipes.append(p)
+            done(p, nil)
+        }
+    }
+
+    func open(_ num: Int, _ done: @escaping (Pipe?, String?) -> Void) {
+        guard let p = link.peripheral else { done(nil, "no LE link"); return }
+        waiting = done
+        trace("open LE PSM 0x\(String(num, radix: 16))")
+        p.openL2CAPChannel(CBL2CAPPSM(num))
+    }
+}
 
 private final class Listener {
     let spec: ForwardSpec, fd: Int32
@@ -53,9 +213,8 @@ private final class Listener {
 private final class Chan {
     enum State { case asked, connecting, relay, idle, closed }
     var state = State.asked
-    var num: BluetoothRFCOMMChannelID = 0   // 0 until the box names one
-    var channel: IOBluetoothRFCOMMChannel?
-    var writes: [UnsafeMutableRawPointer] = []
+    var num = 0                        // 0 until the box names one: an RFCOMM channel, or an LE PSM
+    var channel: Pipe?
     // the connection
     var spec: ForwardSpec?, listener: Listener?, id = 0
     var fd: Int32 = -1                 // TCP: the local connection; UDP: -1 (the listener's socket)
@@ -70,28 +229,33 @@ private final class Chan {
     var label: String { spec.map { "\($0.remote)/\($0.proto)" } ?? "channel \(num)" }
 }
 
-final class Forwarder: NSObject, IOBluetoothRFCOMMChannelDelegate {
-    let device: IOBluetoothDevice, name: String, ctlNum: BluetoothRFCOMMChannelID
+final class Forwarder: NSObject {
+    let name: String
+    private var opener: PipeOpener?, ctlNum = 0
     private var listeners: [Listener] = []
     private var chans: [Chan] = []
-    private var ready = false          // the SDP query done (macOS wants one before it opens a channel)
     private var buf = [UInt8](repeating: 0, count: 65536)
-    private var ctl: IOBluetoothRFCOMMChannel?, ctlUp = false, ctlOpening = false
-    private var ctlLine = [UInt8](), ctlWrites: [UnsafeMutableRawPointer] = []
+    private var ctl: Pipe?, ctlUp = false, ctlOpening = false
+    private var ctlLine = [UInt8](), ctlOut = [UInt8]()
     private var nextID = 0
     // The data channel being opened. IOBluetooth opens one RFCOMM channel to a device at a time: a second
     // openRFCOMMChannelAsync while the first is pending gets both completions reported for the second
-    // channel, and the first is lost. So the others wait (state .connecting) until it completes.
+    // channel, and the first is lost. CoreBluetooth's L2CAP opens say only which PSM opened. So the others
+    // wait (state .connecting) until it completes.
     private var opening: Chan?
     private var heard = Date()         // the last line from the box
+    private let withConsole: Bool      // not -N: losing the box ends the forwards, not btconsole
+    private var stopped = false
 
-    init(device: IOBluetoothDevice, name: String, channel: Int) {
-        self.device = device; self.name = name; self.ctlNum = BluetoothRFCOMMChannelID(channel)
+    init(name: String, withConsole: Bool) {
+        self.name = name
+        self.withConsole = withConsole
+        if withConsole { eol = "\r\n" }
     }
 
-    // Bind every -L on 127.0.0.1; exits if one can't be had.
+    // Bind every -L on 127.0.0.1 (LOCAL 0: a free one); exits if one can't be had.
     func listen(_ specs: [ForwardSpec]) {
-        for s in specs {
+        for var s in specs {
             let fd = socket(AF_INET, s.udp ? SOCK_DGRAM : SOCK_STREAM, 0)
             var one: Int32 = 1
             setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
@@ -102,10 +266,13 @@ final class Forwarder: NSObject, IOBluetoothRFCOMMChannelDelegate {
             a.sin_addr.s_addr = in_addr_t(UInt32(0x7f000001).bigEndian)
             let ok = withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } } == 0
-            if fd < 0 || !ok || (!s.udp && Darwin.listen(fd, 16) < 0) {
-                FileHandle.standardError.write("btconsole: -L \(s.local): 127.0.0.1 port \(s.local): \(String(cString: strerror(errno)))\n".data(using: .utf8)!)
+            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            if fd < 0 || !ok || (!s.udp && Darwin.listen(fd, 16) < 0) || withUnsafeMutablePointer(to: &a, {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &len) } }) < 0 {
+                FileHandle.standardError.write("btconsole: -L \(s.local):\(s.remote): 127.0.0.1 port \(s.local): \(String(cString: strerror(errno)))\n".data(using: .utf8)!)
                 exit(1)
             }
+            s.local = Int(UInt16(bigEndian: a.sin_port))   // the one the system picked, for LOCAL 0
             _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
             let l = Listener(s, fd)
             let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
@@ -113,20 +280,29 @@ final class Forwarder: NSObject, IOBluetoothRFCOMMChannelDelegate {
             src.resume()
             l.source = src
             listeners.append(l)
-            if verbose >= 1 { say("127.0.0.1:\(s.local) -> \(name) port \(s.remote)/\(s.proto)") }
         }
-        if verbose >= 1 { say("forwarding until interrupted (^C); the box's access list says which ports it allows") }
         Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [unowned self] _ in
-            for c in self.chans where c.state == .relay && c.spec?.udp == true && !c.netEOF &&
+            for c in self.chans where !self.stopped && c.state == .relay && c.spec?.udp == true && !c.netEOF &&
                 Date().timeIntervalSince(c.last) >= udpIdle {
                 c.netEOF = true; self.progress(c)   // our end; the box answers with its own
             }
         }
     }
 
-    // The SDP query is done (or gave up): the control channel, now.
-    func start() {
-        ready = true
+    // What each listener forwards, on stderr; with -N each local port on stdout too.
+    func announce() {
+        for l in listeners { say("127.0.0.1:\(l.spec.local) -> \(name) port \(l.spec.remote)/\(l.spec.proto)") }
+        if !withConsole {
+            for l in listeners { print(l.spec.local) }
+            fflush(stdout)
+            if verbose >= 1 { say("forwarding until interrupted (^C); the box's access list says which ports it allows") }
+        }
+    }
+
+    // The control channel, now, over the link OPENER opens channels on (for RFCOMM, once the SDP query is done):
+    // its channel or PSM CONTROL.
+    func start(over opener: PipeOpener, control: Int) {
+        self.opener = opener; ctlNum = control
         openControl()
         DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [self] in
             if !ctlUp { controlDown("no answer within 20 s (out of range, or it doesn't forward)") }
@@ -136,30 +312,53 @@ final class Forwarder: NSObject, IOBluetoothRFCOMMChannelDelegate {
     // ---- the control channel ----
 
     private func openControl() {
-        guard ready, ctl == nil, !ctlOpening else { return }
-        var ch: IOBluetoothRFCOMMChannel?
+        guard let o = opener, ctl == nil, !ctlOpening else { return }
         ctlOpening = true
-        let st = device.openRFCOMMChannelAsync(&ch, withChannelID: ctlNum, delegate: self)
-        trace(String(format: "control channel: open RFCOMM channel %d: 0x%08x", Int(ctlNum), st))
-        if ctl == nil { ctl = ch }   // the callback may have come already, and set it
-        if st != kIOReturnSuccess { controlDown(String(format: "can't open it: 0x%08x", st)) }
+        trace("control channel: over \(o.what), \(ctlNum)")
+        o.open(ctlNum) { [unowned self] pipe, why in
+            ctlOpening = false
+            guard let p = pipe else {
+                controlDown("can't reach it: \(why ?? "?") (out of range, not paired, or it doesn't forward)"); return
+            }
+            ctl = p
+            p.onData = { [unowned self] in ctlData($0) }
+            p.onClosed = { [unowned self] in controlDown("closed") }
+            p.onWritable = { [unowned self] in flushControl() }
+            controlUp()
+        }
     }
 
-    // The control channel went, or never came: btconsole ends (the box closes our data channels).
+    private func ctlData(_ bytes: [UInt8]) {
+        for b in bytes {
+            if b == 10 {
+                line(String(decoding: ctlLine, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+                ctlLine = []
+            } else if ctlLine.count < 512 { ctlLine.append(b) }
+        }
+    }
+
+    private func flushControl() { if let p = ctl { _ = p.write(&ctlOut) } }
+
+    // The control channel went, or never came: btconsole -N ends (the box closes our data channels). Next to a
+    // console the forwards stop: the listeners and local connections close, the Bluetooth channels are left be
+    // (closing one can take the console's down too).
     private func controlDown(_ why: String) {
-        say("control channel to \(name): \(why)")
-        exit(1)
+        guard !stopped else { return }
+        say("control channel to \(name): \(why)\(withConsole ? "; forwarding stopped" : "")")
+        guard withConsole else { exit(1) }
+        stopped = true
+        for l in listeners { l.source?.cancel(); Darwin.close(l.fd) }
+        listeners = []
+        for c in chans { closeLocal(c); c.state = .closed }
+        chans = []
     }
 
     // A line to the box (before the control channel is up, requests wait: controlUp asks them)
     private func send(_ text: String) {
-        guard let ch = ctl, ctlUp else { return }
-        let line = Array((text + "\n").utf8)
+        guard ctl != nil, ctlUp else { return }
         if text != "pong" { trace("to the box: \(text)") }
-        let p = malloc(line.count)!
-        line.withUnsafeBytes { p.copyMemory(from: $0.baseAddress!, byteCount: line.count) }
-        ctlWrites.append(p)
-        if ch.writeAsync(p, length: UInt16(line.count), refcon: nil) != kIOReturnSuccess { free(ctlWrites.removeLast()) }
+        ctlOut += Array((text + "\n").utf8)
+        flushControl()
     }
 
     private func ask(_ c: Chan) {
@@ -178,11 +377,13 @@ final class Forwarder: NSObject, IOBluetoothRFCOMMChannelDelegate {
     private func controlUp() {
         ctlUp = true
         heard = Date()
-        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [unowned self] _ in
-            if let ch = ctl, !ch.isOpen() { controlDown("closed") }
+        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [unowned self] t in
+            if stopped { t.invalidate(); return }
+            if let ch = ctl, !ch.isOpen { controlDown("closed") }
             if Date().timeIntervalSince(heard) > 40 { controlDown("nothing from \(name) for 40 s") }
         }
         if verbose >= 1 { say("connected to \(name)") }
+        if !withConsole { announce() }   // -N: up now; a console says so when it starts
         for c in chans where c.state == .asked { ask(c) }
     }
 
@@ -192,17 +393,17 @@ final class Forwarder: NSObject, IOBluetoothRFCOMMChannelDelegate {
         trace("from the box: \(text)")
         let f = text.split(separator: " ", maxSplits: 2).map(String.init)
         guard f.count >= 2 else { return }
-        if f[0] == "end", f.count == 3, let n = Int(f[1]), let total = Int(f[2]), let c = chan(n) { peerEnded(c, total); return }
-        if f[0] == "reset", let n = Int(f[1]), let c = chan(n) { peerReset(c); return }
+        if f[0] == "end", f.count == 3, let n = number(f[1]), let total = Int(f[2]), let c = chan(n) { peerEnded(c, total); return }
+        if f[0] == "reset", let n = number(f[1]), let c = chan(n) { peerReset(c); return }
         guard let id = Int(f[1]), let c = chans.first(where: { $0.id == id && $0.state == .asked }) else { return }
         if f[0] == "no" {
             say("\(c.label): \(name) refused it: \(f.count > 2 ? f[2] : "?")")
             if c.channel != nil { idle(c) } else { forget(c) }
             return
         }
-        guard f[0] == "ok", f.count == 3, let n = Int(f[2]), (1...30).contains(n) else { return }
+        guard f[0] == "ok", f.count == 3, let n = number(f[2]), n > 0 else { return }
         if c.channel != nil { relay(c); return }
-        c.num = BluetoothRFCOMMChannelID(n)
+        c.num = n
         c.state = .connecting
         openNext()
     }
@@ -211,20 +412,30 @@ final class Forwarder: NSObject, IOBluetoothRFCOMMChannelDelegate {
     // callback, where an RFCOMM open may never be sent.
     private func openNext() {
         DispatchQueue.main.async { [self] in
-            guard opening == nil, let c = chans.first(where: { $0.state == .connecting && $0.channel == nil }) else { return }
+            guard let o = opener, opening == nil, !stopped,
+                  let c = chans.first(where: { $0.state == .connecting && $0.channel == nil }) else { return }
             opening = c
-            var ch: IOBluetoothRFCOMMChannel?
-            let st = device.openRFCOMMChannelAsync(&ch, withChannelID: c.num, delegate: self)
-            trace(String(format: "%@: data channel: open RFCOMM channel %d: 0x%08x", c.label, Int(c.num), st))
-            c.channel = ch   // a strong reference while it opens
-            if st != kIOReturnSuccess {
-                say(String(format: "%@: the data channel didn't open: 0x%08x", c.label, st))
-                forget(c)
+            trace("\(c.label): data channel: open \(c.num) over \(o.what)")
+            o.open(c.num) { [unowned self] pipe, why in
+                if opening === c { opening = nil; openNext() }
+                guard c.state == .connecting else { return }
+                guard let p = pipe else {
+                    say("\(c.label): the data channel didn't open: \(why ?? "?")")
+                    forget(c); return
+                }
+                c.channel = p
+                p.onData = { [unowned self, unowned c] in chanData(c, $0) }
+                p.onClosed = { [unowned self, unowned c] in chanClosed(c) }
+                p.onWritable = { [unowned self, unowned c] in pump(c); progress(c) }
+                relay(c)
             }
         }
     }
 
-    private func chan(_ n: Int) -> Chan? { chans.first { Int($0.num) == n && $0.channel != nil && $0.state != .closed } }
+    // A channel or PSM as the box writes it: decimal, or 0x... hex
+    private func number(_ s: String) -> Int? { s.hasPrefix("0x") ? Int(s.dropFirst(2), radix: 16) : Int(s) }
+
+    private func chan(_ n: Int) -> Chan? { chans.first { $0.num == n && $0.channel != nil && $0.state != .closed } }
 
     // ---- local side ----
 
@@ -371,7 +582,7 @@ final class Forwarder: NSObject, IOBluetoothRFCOMMChannelDelegate {
             c.shut = true
             if c.spec?.udp == true { c.netEOF = true }
         }
-        if c.netEOF && c.toBT.isEmpty && c.writes.isEmpty && !c.endSent {
+        if c.netEOF && c.toBT.isEmpty && (c.channel?.pending ?? 0) == 0 && !c.endSent {
             c.endSent = true
             send("end \(c.num) \(c.sent)")
         }
@@ -407,54 +618,15 @@ final class Forwarder: NSObject, IOBluetoothRFCOMMChannelDelegate {
         idle(c)
         c.state = .closed
         chans.removeAll { $0 === c }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { c.writes.forEach { free($0) }; c.writes = [] }
     }
 
-    // ---- the channels' callbacks: the control channel's, or a data channel's, told apart by number ----
+    // ---- a data channel's events ----
 
-    private func isControl(_ ch: IOBluetoothRFCOMMChannel?) -> Bool { ch != nil && ch!.getID() == ctlNum && (ctl != nil || ctlOpening) }
-    private func data(_ ch: IOBluetoothRFCOMMChannel?) -> Chan? {
-        guard let ch = ch else { return nil }
-        return chans.first { $0.num == ch.getID() && $0.num != 0 && $0.state != .closed }
-    }
-
-    func rfcommChannelOpenComplete(_ channel: IOBluetoothRFCOMMChannel!, status error: IOReturn) {
-        trace(String(format: "open complete: channel %d, status 0x%08x", Int(channel?.getID() ?? 0), error))
-        if isControl(channel) {
-            ctl = channel; ctlOpening = false
-            guard error == kIOReturnSuccess else {
-                controlDown(String(format: "can't reach it: 0x%08x (out of range, not paired, or it doesn't forward)", error))
-                return
-            }
-            controlUp()
-            return
-        }
-        guard let c = data(channel), c.state == .connecting else { return }
-        if opening === c { opening = nil; openNext() }
-        c.channel = channel
-        guard error == kIOReturnSuccess else {
-            say(String(format: "%@: the data channel didn't open: 0x%08x", c.label, error))
-            forget(c); return
-        }
-        relay(c)
-    }
-
-    func rfcommChannelData(_ channel: IOBluetoothRFCOMMChannel!, data dataPointer: UnsafeMutableRawPointer!, length dataLength: Int) {
-        let bytes = UnsafeRawBufferPointer(start: dataPointer, count: dataLength)
-        if isControl(channel) {
-            for b in bytes {
-                if b == 10 {
-                    line(String(decoding: ctlLine, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
-                    ctlLine = []
-                } else if ctlLine.count < 512 { ctlLine.append(b) }
-            }
-            return
-        }
-        guard let c = data(channel) else { return }
+    private func chanData(_ c: Chan, _ bytes: [UInt8]) {
         guard c.state == .relay || c.state == .asked || c.state == .connecting else {
-            say("\(c.label): \(dataLength) bytes out of turn on channel \(c.num)"); return
+            say("\(c.label): \(bytes.count) bytes out of turn on channel \(c.num)"); return
         }
-        c.rcvd += dataLength
+        c.rcvd += bytes.count
         c.last = Date()
         if c.discard { progress(c); return }
         c.toNet += bytes
@@ -463,41 +635,16 @@ final class Forwarder: NSObject, IOBluetoothRFCOMMChannelDelegate {
         if c.spec?.udp == true { udpOut(c); progress(c) } else { netWrite(c) }
     }
 
-    func rfcommChannelClosed(_ channel: IOBluetoothRFCOMMChannel!) {
-        trace(String(format: "closed: channel %d", Int(channel?.getID() ?? 0)))
-        if isControl(channel) { controlDown("closed"); return }
-        guard let c = data(channel) else { return }
+    private func chanClosed(_ c: Chan) {
+        guard c.state != .closed else { return }
         if c.state == .relay || c.state == .asked { say("\(c.label): the data channel closed") }
         forget(c)
     }
 
-    func rfcommChannelWriteComplete(_ channel: IOBluetoothRFCOMMChannel!, refcon: UnsafeMutableRawPointer!, status error: IOReturn) {
-        if isControl(channel) {
-            if !ctlWrites.isEmpty { free(ctlWrites.removeFirst()) }
-            return
-        }
-        guard let c = data(channel) else { return }
-        if !c.writes.isEmpty { free(c.writes.removeFirst()) }
-        if error != kIOReturnSuccess { say(String(format: "%@: a write failed: 0x%08x", c.label, error)); return }
-        pump(c)
-        progress(c)
-    }
-
-    // Writes toward the box, a few at a time, each at most the channel's MTU
+    // Toward the box: what the channel takes now; the rest when it says it can take more
     private func pump(_ c: Chan) {
         guard let ch = c.channel, c.state == .relay else { return }
-        let mtu = max(48, Int(ch.getMTU()))
-        while c.writes.count < inFlight && !c.toBT.isEmpty {
-            let n = min(mtu, c.toBT.count)
-            let p = malloc(n)!
-            c.toBT.withUnsafeBytes { p.copyMemory(from: $0.baseAddress!, byteCount: n) }
-            c.toBT.removeFirst(n)
-            c.writes.append(p)
-            if ch.writeAsync(p, length: UInt16(n), refcon: nil) != kIOReturnSuccess {
-                free(c.writes.removeLast()); say("\(c.label): a write didn't go"); return
-            }
-            c.sent += n
-        }
+        c.sent += ch.write(&c.toBT)
         if c.fd >= 0 && !c.netEOF && c.toBT.count < outLimit { setReading(c, true) }
     }
 }

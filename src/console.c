@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include "console.h"
+#include "ev.h"
 #include "link.h"
 #include "term.h"
 #include "util.h"
@@ -99,6 +100,8 @@ static int client_csi(void *ud, const struct csi *c)
 	return 0;
 }
 
+#define CONSOLE_EV_MAX	384	/* the forwards' descriptors: as many as the event loop holds */
+
 struct link_info console_link = LINK_UNKNOWN;
 
 int console_loop(const struct console_io *io, const char *no_output_hint)
@@ -139,21 +142,27 @@ int console_loop(const struct console_io *io, const char *no_output_hint)
 		link_news(prog, &console_link, NULL, &link_shown);
 
 	for (;;) {
-		struct pollfd p[3] = {
+		/* after the console's own three: the forwards' (-L), whose event loop this runs */
+		struct pollfd p[3 + CONSOLE_EV_MAX] = {
 			{ .fd = STDIN_FILENO, .events = POLLIN },
 			{ .fd = io->fd, .events = POLLIN },
 			{ .fd = wfd, .events = POLLIN },
 		};
 		int more = io->pending && io->pending(io->ud);
+		int wait = more ? 0 : scan.len || (ls.have && !ls.in_report) ? FLUSH_MS : -1, timeout = wait;
+		int nev = ev_fill(p + 3, CONSOLE_EV_MAX, &timeout);
+		long t0 = now_ms();
 		ssize_t n;
-		int r = poll(p, wfd >= 0 ? 3 : 2, more ? 0 : scan.len || (ls.have && !ls.in_report) ? FLUSH_MS : -1);
+		int r = poll(p, 3 + nev, timeout);
 
 		if (r < 0) {
 			if (errno == EINTR)
 				continue;
 			break;
 		}
-		if (r == 0 && !more) {	/* an unfinished escape sequence: it wasn't one of ours */
+		ev_dispatch(p + 3, nev);
+		if (r == 0 && !more && wait >= 0 && now_ms() - t0 >= wait) {
+			/* an unfinished escape sequence: it wasn't one of ours */
 			n = link_scan_flush(&ls, lbuf);
 			n = csi_feed(&scan, (uint8_t *)lbuf, n, obuf, client_csi, &term);
 			write_all(STDOUT_FILENO, obuf, n);

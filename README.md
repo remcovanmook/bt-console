@@ -139,13 +139,15 @@ A phone connects with any BLE terminal app that knows the Nordic UART Service, o
 
 ## Port forwarding
 
-`btconsole -L` reaches ports on the box's localhost over the same Bluetooth link, ssh style: ssh, a web UI, or WireGuard for a full IP path, when the box's network is down. The box allows it per device and per port, and nothing by default:
+`btconsole -L` reaches ports on the box's localhost over the same Bluetooth link as the console, ssh style: ssh, a web UI, or WireGuard for a full IP path, when the box's network is down. The box allows it per device and per port, and nothing by default:
 
 ```bash
 sudo btconsole devices allow "Kim's MacBook" --forward 22/tcp      # on the box
-laptop$ btconsole -L 2222:22 nanopi                               # Linux, macOS, Windows; ^C stops it
+laptop$ btconsole -L 2222:22 nanopi                               # the console, and the forward beside it
 laptop$ ssh -p 2222 kim@localhost                                 # in another terminal
 ```
+
+The forwards end with the console (`~.`, or logging out). `-N` gives the forwards without a console, until `^C`. `-L 0:22` takes a free local port, and says which.
 
 About 1.2 Mbit/s over Classic Bluetooth from Linux, 0.5 from a Mac. [docs/FORWARDING.md](docs/FORWARDING.md) has the rules, WireGuard, and how it works.
 
@@ -162,7 +164,7 @@ Options for the server go in `/etc/btconsole/btconsole.conf`, on every init syst
 | `--channel N` | 22 | RFCOMM channel. |
 | `--max-sessions N` | 8 | Sessions open at once, on every transport together. |
 | `--no-ble`, `--psm`, `--name` | on, `0xc3`, the adapter's | The console over BLE: off, the L2CAP channel's PSM, the advertised name. |
-| `--forward-psm PSM`, `--forward-channel N` | `0x1001`, `23` | The classic L2CAP PSM (Linux clients) and the RFCOMM channel (macOS and Windows clients) for [port forwarding](#port-forwarding); `0` turns either off. Which device may reach which port is the access list's. |
+| `--forward-psm PSM`, `--forward-channel N`, `--forward-le-psm PSM` | `0x1001`, `23`, `0xc5` | For [port forwarding](#port-forwarding): the classic L2CAP PSM (Linux clients), the RFCOMM channel (macOS and Windows clients) and the LE PSM (Linux and macOS clients whose console is over LE); `0` turns any of them off. Which device may reach which port is the access list's. |
 
 **Changing them while it runs:** `sudo btconsole reload` (or `systemctl reload btconsole`, or `SIGHUP`) reads the file again and says what changed. New sessions get the new settings; open ones keep theirs. `--adapter`, `--storage` and the control socket need a restart, and the answer says so. A line the server doesn't know rejects the whole reload, and nothing changes.
 

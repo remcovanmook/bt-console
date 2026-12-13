@@ -752,6 +752,7 @@ void session(int sk, const char *peer, const char *link, char **command, int ses
 					out_write(&out, buf, n);
 				if (winsize_enabled)
 					write_all(sk, "\033[?2048l", 8);
+				out_write(&out, END_MARKER, sizeof(END_MARKER) - 1);
 				if (WIFSIGNALED(status))
 					logmsg("%s: session ended (signal %d)", peer, WTERMSIG(status));
 				else

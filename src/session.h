@@ -8,6 +8,12 @@
  */
 #define PING_MARKER	"\033]btconsole;ping\007"
 
+/*
+ * The last thing a session sends, when its program has exited (terminals ignore it). A client whose
+ * OS doesn't say the channel closed (macOS, while the forwards' channels to the box stay open) ends on it.
+ */
+#define END_MARKER	"\033]btconsole;end\007"
+
 /* serve options (see usage) */
 extern int winsize_enabled;
 extern long idle_ms;

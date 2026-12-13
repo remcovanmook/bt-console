@@ -223,11 +223,11 @@ int main(int argc, char **argv)
 	EV(peers_link_up(1, A, BEARER_LE, 0));
 	check(!strstr(log_, "disconnect"), "a link with a session kept");
 	EV(peers_session_ended(100));
-	check(peers_forward_open(A, why, sizeof(why)) == 0, "a forward opens");
+	check(peers_forward_open(A, 0, why, sizeof(why)) == 0, "a forward opens");
 	EV(peers_link_down(A, BEARER_LE));
 	EV(peers_link_up(1, A, BEARER_LE, 0));
 	check(!strstr(log_, "disconnect"), "a link with a forward kept");
-	EV(peers_forward_closed(A));
+	EV(peers_forward_closed(A, 0));
 	end();
 
 	begin("a link no session used is left alone (pairing, someone else's profile)");
@@ -257,6 +257,24 @@ int main(int argc, char **argv)
 	      "classic dropped, LE kept");
 	end();
 
+	begin("forwards over LE: a classic link being dropped doesn't stop them, nor they it");
+	EV(peers_link_up(1, A, BEARER_CLASSIC, -1));
+	EV(peers_link_up(1, A, BEARER_LE, 0));
+	EV(peers_session_started(A, T_RFCOMM, 100));
+	check(peers_forward_open(A, 1, why, sizeof(why)) == 0, "a forward over LE opens");
+	EV(peers_session_ended(100));
+	pass(CLASSIC_IDLE_MS);
+	check(strstr(log_, "disconnect 1 AA:BB:CC:DD:EE:01 classic;") && !strstr(log_, " le;"),
+	      "classic dropped, LE kept");
+	check(peers_forward_open(A, 1, why, sizeof(why)) == 0, "another over LE, the classic link going");
+	check(peers_forward_open(A, 0, why, sizeof(why)) < 0, "none over classic");
+	EV(peers_forward_closed(A, 1));
+	EV(peers_forward_closed(A, 1));
+	EV(peers_link_down(A, BEARER_CLASSIC));
+	EV(peers_link_down(A, BEARER_LE));
+	check(peers_check() == NULL && pending_timers() == 0, "forgotten");
+	end();
+
 	begin("a session with no link event yet (bluetoothd's box, or the event comes late)");
 	EV(peers_session_started(A, T_RFCOMM, 100));
 	EV(peers_link_up(2, A, BEARER_CLASSIC, -1));	/* late, and it says which adapter */
@@ -267,29 +285,29 @@ int main(int argc, char **argv)
 
 	begin("forwards keep a classic link, as sessions do; the last one closing starts the idle period");
 	EV(peers_link_up(1, A, BEARER_CLASSIC, -1));
-	check(peers_forward_open(A, why, sizeof(why)) == 0, "a forward opens");
+	check(peers_forward_open(A, 0, why, sizeof(why)) == 0, "a forward opens");
 	EV((void)0);
 	EV(peers_session_started(A, T_RFCOMM, 100));
 	EV(peers_session_ended(100));
 	pass(10 * CLASSIC_IDLE_MS);
 	check(!strstr(log_, "disconnect"), "not dropped while a forward is open");
-	check(peers_forward_open(A, why, sizeof(why)) == 0, "a second forward");
-	EV(peers_forward_closed(A));
+	check(peers_forward_open(A, 0, why, sizeof(why)) == 0, "a second forward");
+	EV(peers_forward_closed(A, 0));
 	pass(10 * CLASSIC_IDLE_MS);
 	check(!strstr(log_, "disconnect"), "not dropped while one is left");
-	EV(peers_forward_closed(A));
+	EV(peers_forward_closed(A, 0));
 	pass(CLASSIC_IDLE_MS);
 	check(strstr(log_, "disconnect 1 AA:BB:CC:DD:EE:01 classic;") != NULL, "dropped after the last one");
-	check(peers_forward_open(A, why, sizeof(why)) < 0, "no new forward on a link being dropped");
+	check(peers_forward_open(A, 0, why, sizeof(why)) < 0, "no new forward on a link being dropped");
 	EV(peers_link_down(A, BEARER_CLASSIC));
 	check(pending_timers() == 0, "no timer left");
 	end();
 
 	begin("a forward with no link event yet; the device is forgotten once it closes and the link is gone");
-	check(peers_forward_open(B, why, sizeof(why)) == 0, "a forward opens");
+	check(peers_forward_open(B, 0, why, sizeof(why)) == 0, "a forward opens");
 	EV((void)0);
 	EV(peers_link_down(B, BEARER_CLASSIC));
-	EV(peers_forward_closed(B));
+	EV(peers_forward_closed(B, 0));
 	check(pending_timers() == 0 && peers_sessions_of(B) == 0, "forgotten");
 	end();
 
@@ -298,11 +316,11 @@ int main(int argc, char **argv)
 		int k, ok = 1;
 
 		for (k = 0; k < PEER_FORWARDS; k++)
-			ok &= peers_forward_open(A, why, sizeof(why)) == 0;
+			ok &= peers_forward_open(A, 0, why, sizeof(why)) == 0;
 		check(ok, "PEER_FORWARDS open");
-		check(peers_forward_open(A, why, sizeof(why)) < 0, "one more is refused");
+		check(peers_forward_open(A, 0, why, sizeof(why)) < 0, "one more is refused");
 		for (k = 0; k < PEER_FORWARDS; k++)
-			peers_forward_closed(A);
+			peers_forward_closed(A, 0);
 		EV((void)0);
 	}
 	end();

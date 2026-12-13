@@ -5,7 +5,8 @@
 //   btconsole [options] NAME|ADDRESS|ID [channel]    interactive; "~." at the start of a line quits
 //   btconsole ping [--all] [-c N] NAME|ADDRESS|ID    is the console there? (no login; see src/session.c)
 //   btconsole scan [-a] [-t SECONDS]                 what an LE scan finds, and the paired devices
-//   btconsole -L LOCAL:REMOTE[/udp] NAME|ADDRESS     forward ports to the box's localhost (forward.swift)
+//   btconsole -L LOCAL:REMOTE[/udp] [-N] NAME|ADDRESS   the console, and ports forwarded to the box's
+//                                                       localhost (forward.swift); -N: forwards only
 //   btconsole --probe NAME|ADDRESS [channel]         send one CR, print what comes back for 8 s, exit
 //   btconsole --list | --profiles | --version
 //
@@ -319,10 +320,23 @@ final class Session {
         exit(0)
     }
 
-    func incoming(_ bytes: [UInt8]) {
+    // The box's END_MARKER (src/session.h): the session is over, whatever macOS says of the channel
+    static let endMarker = Array("\u{1b}]btconsole;end\u{07}".utf8)
+    var endTail: [UInt8] = []
+
+    func incoming(_ data: [UInt8]) {
         gotData = true
+        var bytes = data, ended = false
+        let seen = endTail + bytes
+        if let r = find(Session.endMarker, in: seen) {
+            ended = true
+            let cut = max(0, r - endTail.count)     // where it starts in this chunk (its start may have come before)
+            bytes = Array(bytes[..<cut])
+        }
+        endTail = Array(seen.suffix(Session.endMarker.count - 1))
         let out = scanner.feed(watch.feed(linkScanner, bytes))
         if !out.isEmpty { FileHandle.standardOutput.write(Data(out)) }
+        if ended { closed(); return }
         if !scanner.buf.isEmpty || linkScanner.holding {   // unfinished: if nothing follows soon, it wasn't one of ours (e.g. a lone ESC)
             flushGeneration += 1
             let gen = flushGeneration
@@ -332,6 +346,12 @@ final class Session {
                 if !b.isEmpty { FileHandle.standardOutput.write(Data(b)) }
             }
         }
+    }
+
+    private func find(_ needle: [UInt8], in hay: [UInt8]) -> Int? {
+        guard hay.count >= needle.count else { return nil }
+        for i in 0...(hay.count - needle.count) where hay[i] == needle[0] && Array(hay[i..<i + needle.count]) == needle { return i }
+        return nil
     }
 
     // The far end closed the channel, or the link dropped.
@@ -525,7 +545,8 @@ let usage = """
            btconsole ping [--all] [-c N] NAME|ADDRESS|ID  is the console there? (--all: over each transport
                                                          in turn; -c, --count: N rounds)
            btconsole scan [-a] [-t SECONDS]           what an LE scan finds, and the paired devices (-a: all)
-           btconsole -L LOCAL:REMOTE[/udp] [-L ...] NAME|ADDRESS   forward ports to the box's localhost
+           btconsole [options] -L LOCAL:REMOTE[/udp] [-L ...] [-N] NAME|ADDRESS
+                                                      the console, and ports forwarded to the box's localhost
            btconsole --probe NAME|ADDRESS [channel]   send one CR, print what comes back for 8 s
            btconsole -l, --list                       ~/.btconsole/hosts and the Mac's paired devices
            btconsole --profiles                       the BLE serial adapters it knows
@@ -553,10 +574,11 @@ let usage = """
       --pace MS            wait MS after each packet sent, for an adapter that drops pasted text
     port forwarding, over RFCOMM:
       -L LOCAL:REMOTE      listen on 127.0.0.1 port LOCAL and carry each connection (or each UDP sender)
-                           to port REMOTE on the box's localhost, as ssh -L does; /udp for UDP; PORT alone
-                           for the same port at both ends. The box's access list must give the port to this
-                           Mac (btconsole devices allow --forward). A console session can run next to it:
-                           btconsole NAME in another terminal.
+                           to port REMOTE on the box's localhost, as ssh -L does, for as long as the console
+                           session lasts; /udp for UDP; PORT alone for the same port at both ends; LOCAL 0
+                           for a free port, which it says once the session starts. The box's access list
+                           must give the port to this Mac (btconsole devices allow --forward).
+      -N, --no-console     forwards only, until interrupted (^C); each local port on stdout once they're up
       --forward-channel N  the box's RFCOMM channel for it, if it isn't 23
     """
 
@@ -565,7 +587,7 @@ var mode = Mode.connect
 var noRFCOMM = false, noBLE = false, noChannel = false, leOnly = false
 var leOpts = LEOptions()
 var sendCR = true, dmesg = false, scanAll = false, scanSeconds = 8.0, pingCount = 1, pingAll = false
-var forwardSpecs: [ForwardSpec] = [], forwardChannel = 23
+var forwardSpecs: [ForwardSpec] = [], forwardChannel = 23, noConsole = false
 var positional: [String] = []
 
 var args = Array(CommandLine.arguments.dropFirst())
@@ -618,6 +640,7 @@ while i < args.count {
             fail("btconsole: -L \(v): LOCAL:REMOTE, LOCAL:REMOTE/udp or PORT (16 at most)")
         }
         forwardSpecs.append(f)
+    case "-N", "--no-console": noConsole = true
     case "--forward-channel":
         let v = value()
         guard let c = Int(v), (1...30).contains(c) else { fail("btconsole: --forward-channel \(v): 1-30") }
@@ -637,9 +660,12 @@ while i < args.count {
     i += 1
 }
 if verbose >= 2 { setenv("BTCONSOLE_DEBUG", "1", 1) }   // for forward.swift
-if !forwardSpecs.isEmpty {
+if noConsole {
+    guard !forwardSpecs.isEmpty else { fail("btconsole: -N is for forwards only: it needs -L\n" + usage) }
     guard mode == .connect, !dmesg else { fail(usage) }
     mode = .forward
+} else if !forwardSpecs.isEmpty && mode != .connect {
+    fail(usage)
 }
 if leOpts.service != nil || leOpts.write != nil || leOpts.notify != nil {
     guard leOpts.service != nil, leOpts.write != nil || leOpts.notify != nil else {
@@ -649,7 +675,8 @@ if leOpts.service != nil || leOpts.write != nil || leOpts.notify != nil {
     leOpts.notify = leOpts.notify ?? leOpts.write
 }
 if noBLE && (noRFCOMM || leOnly) { fail("btconsole: --no-ble with --no-rfcomm, or with an option for a BLE adapter, leaves nothing") }
-if (mode == .probe || mode == .forward) && (noRFCOMM || leOnly) { fail("btconsole: --probe and -L go over RFCOMM") }
+if (mode == .probe || !forwardSpecs.isEmpty) && leOnly { fail("btconsole: --probe and -L go over RFCOMM, not to a BLE serial adapter") }
+if (mode == .probe || mode == .forward) && noRFCOMM { fail("btconsole: --probe and -N go over RFCOMM") }
 
 if mode == .scan {
     guard positional.isEmpty else { fail(usage) }
@@ -669,23 +696,58 @@ if mode == .probe { noBLE = true }
 if leOpts.profile == nil, let p = target.profile, profiles.contains(where: { $0.name == p }) { leOpts.profile = p }
 var race: Race?
 
-// btconsole -L: listen now; open channels once the SDP query is done (macOS wants one first, as for RFCOMM)
-if mode == .forward {
-    guard let c = target.classic else { fail("btconsole: -L: no Bluetooth address known for \"\(who)\" (btconsole --list)") }
-    let dev = device(c)
-    let forwarder = Forwarder(device: dev, name: who, channel: forwardChannel)
+// -L: listen now; open channels once the SDP query is done (macOS wants one first, as for RFCOMM). Next to a
+// console, once that is connected: IOBluetooth loses an RFCOMM open made while another to the device is pending.
+var forwarder: Forwarder?
+var forwardSDP: RFCOMMLink?
+let forwardLEPSM = 0xc5
+// -N: over LE where the box's L2CAP channel has worked before (or --no-rfcomm), as the console's race would go
+let forwardOverLE = mode == .forward && !noBLE && !leOnly && (target.le != nil || !target.scanNames.isEmpty) &&
+    (noRFCOMM || target.last == .l2cap || target.classic == nil)
+if !forwardSpecs.isEmpty {
+    if mode == .forward && !forwardOverLE && target.classic == nil { fail("btconsole: -N: no Bluetooth address known for \"\(who)\" (btconsole --list)") }
+    forwarder = Forwarder(name: who, withConsole: mode != .forward)
     signal(SIGPIPE, SIG_IGN)
-    forwarder.listen(forwardSpecs)
-    let sdp = RFCOMMLink(dev, channel: forwardChannel)
+    forwarder!.listen(forwardSpecs)
+}
+// The forwards' channels over the console's link: LE if it won the race, else RFCOMM
+func startForwards(over link: Link?) {
+    guard let f = forwarder else { return }
+    if let le = link as? LELink {
+        f.start(over: LEOpener(le), control: forwardLEPSM)
+        return
+    }
+    guard let c = target.classic else { info("[btconsole] no Bluetooth address known for \(who): no forwards\r\n"); return }
+    let dev = device(c)
+    forwardSDP = RFCOMMLink(dev, channel: forwardChannel)
+    forwardSDP!.querySDP { status in
+        dbg(String(format: "SDP query complete: 0x%08x", status))
+        if status != kIOReturnSuccess {
+            info(String(format: "[btconsole] no SDP answer from %@ (0x%08x): trying anyway\n", who, status))
+        }
+        // not inside the callback
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { f.start(over: RFCOMMOpener(dev), control: forwardChannel) }
+    }
+}
+if mode == .forward && forwardOverLE {
+    let l = LELink(id: target.le, names: target.scanNames, opts: leOpts, useChannel: true, useService: false)
+    l.linkOnly = true
+    l.found = { id, name in
+        target.le = id
+        if let e = target.entry { saveHost(e, comment: name) { $0["le"] = id.uuidString } }
+    }
+    l.onClosed = { fail("btconsole: the LE link to \(who) dropped", 1) }
     DispatchQueue.main.async {
-        sdp.querySDP { status in
-            dbg(String(format: "SDP query complete: 0x%08x", status))
-            if status != kIOReturnSuccess {
-                info(String(format: "[btconsole] no SDP answer from %@ (0x%08x): trying anyway\n", who, status))
+        l.open { o in
+            switch o {
+            case .open: startForwards(over: l)
+            case .noChannel(let why), .failed(let why): fail("btconsole: -N: no LE link to \(who): \(why)", 1)
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { forwarder.start() }   // not inside the callback
         }
     }
+    RunLoop.main.run()
+} else if mode == .forward {
+    DispatchQueue.main.async { startForwards(over: nil) }
     RunLoop.main.run()
 }
 
@@ -725,6 +787,10 @@ DispatchQueue.main.async {
         if mode == .probe { probe(link); return }
         session = Session(link)
         session!.start()
+        if let f = forwarder {
+            f.announce()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { startForwards(over: link) }
+        }
     }
 }
 RunLoop.main.run()

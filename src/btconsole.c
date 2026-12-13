@@ -75,8 +75,8 @@ static void usage(FILE *f)
 		"\n"
 		"usage: btconsole [options] NAME|ADDRESS [channel]   connect (\"~.\" at the start of a line quits)\n"
 		"       btconsole ping [--all] [-c N] [options] NAME|ADDRESS [channel]   is the console there?\n"
-		"       btconsole [-i ADAPTER] -L LOCAL:REMOTE[/udp] [-L ...] NAME|ADDRESS\n"
-		"                                       forward ports to the box's localhost\n"
+		"       btconsole [options] -L LOCAL:REMOTE[/udp] [-L ...] [-N] NAME|ADDRESS\n"
+		"                                       the console, and ports forwarded to the box's localhost\n"
 		"       btconsole scan [-a] [-t SECONDS] [-i ADAPTER]   what is in range, and paired\n"
 		"       btconsole -l, --list                   known hosts and paired devices\n"
 		"       btconsole --profiles                   the BLE serial adapters it knows\n"
@@ -116,10 +116,13 @@ static void usage(FILE *f)
 		"      --pace MS          wait MS after each packet sent, for an adapter that drops pasted text\n"
 		"port forwarding:\n"
 		"  -L LOCAL:REMOTE        listen on 127.0.0.1 port LOCAL and carry each connection (or each\n"
-		"                         UDP sender) to port REMOTE on the box's localhost, as ssh -L does;\n"
-		"                         /udp for UDP; PORT alone for the same port at both ends. The box's\n"
-		"                         access list must give the port to this device (btconsole devices\n"
-		"                         allow --forward). A console session can run next to it.\n"
+		"                         UDP sender) to port REMOTE on the box's localhost, as ssh -L does,\n"
+		"                         for as long as the console session lasts; /udp for UDP; PORT alone\n"
+		"                         for the same port at both ends; LOCAL 0 for a free port, which it\n"
+		"                         says before the session starts. The box's access list must give\n"
+		"                         the port to this device (btconsole devices allow --forward).\n"
+		"  -N, --no-console       forwards only, until interrupted (^C); each local port on stdout\n"
+		"                         once they're up\n"
 		"      --forward-psm PSM  the box's, if it isn't 0x1001\n"
 		);
 }
@@ -231,6 +234,7 @@ static const struct option client_opts[] = {
 	{ "dmesg", no_argument, NULL, 'k' },
 	{ "forward", required_argument, NULL, 'L' },
 	{ "forward-psm", required_argument, NULL, 'F' },
+	{ "no-console", no_argument, NULL, 'N' },
 	{ "no-rfcomm", no_argument, NULL, '4' },
 	{ "no-ble", no_argument, NULL, '5' },
 	{ "no-channel", no_argument, NULL, '6' },
@@ -240,7 +244,7 @@ static const struct option client_opts[] = {
 	{ "profile", required_argument, NULL, 'p' },
 	{ "service", required_argument, NULL, 'S' },
 	{ "write", required_argument, NULL, 'W' },
-	{ "notify", required_argument, NULL, 'N' },
+	{ "notify", required_argument, NULL, 'n' },
 	{ "baud", required_argument, NULL, 'b' },
 	{ "raw", no_argument, NULL, 'R' },
 	{ "encrypt", no_argument, NULL, 'E' },
@@ -253,7 +257,7 @@ static const struct option client_opts[] = {
 
 struct extra {		/* what only one command takes */
 	struct forward_spec f[16];
-	int nf;
+	int nf, no_console;
 	long psm;
 	int count, all;
 };
@@ -271,7 +275,7 @@ static int parse_client(int argc, char **argv, int ping, struct target *t, struc
 	client_verbose = getenv("BTCONSOLE_DEBUG") ? 2 : 0;
 	x->psm = DEFAULT_FORWARD_PSM;
 	x->count = 1;
-	while ((c = getopt_long(argc, argv, "+i:kL:vrp:b:c:h", client_opts, NULL)) != -1) {
+	while ((c = getopt_long(argc, argv, "+i:kL:Nvrp:b:c:h", client_opts, NULL)) != -1) {
 		switch (c) {
 		case 'i': t->adapter = optarg; break;
 		case 'k': t->dmesg = 1; break;
@@ -291,7 +295,7 @@ static int parse_client(int argc, char **argv, int ping, struct target *t, struc
 			break;
 		case 'S': t->want.service = optarg; le_only = 1; break;
 		case 'W': t->want.write = optarg; le_only = 1; break;
-		case 'N': t->want.notify = optarg; le_only = 1; break;
+		case 'n': t->want.notify = optarg; le_only = 1; break;
 		case 'b': t->want.baud = atol(optarg); le_only = 1; break;
 		case 'R': t->want.raw = 1; le_only = 1; break;
 		case 'E': t->encrypt = 1; le_only = 1; break;
@@ -302,6 +306,11 @@ static int parse_client(int argc, char **argv, int ping, struct target *t, struc
 				return -1;
 			}
 			x->nf++;
+			break;
+		case 'N':
+			if (ping)
+				return -1;
+			x->no_console = 1;
 			break;
 		case 'F':
 			x->psm = strtol(optarg, NULL, 0);
@@ -882,7 +891,22 @@ static void describe(const struct target *t, const struct conn *c, char *out, si
 		snprintf(out, len, "%s, its %s service, %u bytes a packet", t->le, c->g.profile, (unsigned)c->g.chunk);
 }
 
-static int client(struct target *t)
+/* The forwards' control channel, over LE or classic (the box's address for it, from adapter SRC). */
+static int forwards_connect(struct target *t, struct extra *x, int le, int console)
+{
+	const char *src = t->le_from ? t->from[0] : NULL;
+
+	if (le)
+		return forward_connect(t->le, t->le_random ? 2 : 1, t->who, src, DEFAULT_FORWARD_LE_PSM, console);
+	if (!t->h.classic[0]) {
+		fprintf(stderr, "btconsole: %s: no classic address known; forwarding needs one%s\r\n", t->who,
+			console ? ": the console goes on without it" : "");
+		return 2;
+	}
+	return forward_connect(t->h.classic, 0, t->who, src, x->psm, console);
+}
+
+static int client(struct target *t, struct extra *x)
 {
 	struct console_io io;
 	struct conn c;
@@ -891,6 +915,8 @@ static int client(struct target *t)
 
 	if (candidates(t) < 0)
 		return 2;
+	if (x->nf && (r = forward_listen(x->f, x->nf)))	/* the ports first: a taken one stops it here */
+		return r;
 	if (race(t, &c, ANY) < 0) {
 		explain(t, &c);
 		return 1;
@@ -901,6 +927,8 @@ static int client(struct target *t)
 	describe(t, &c, desc, sizeof(desc));
 	if (client_verbose)
 		fprintf(stderr, "[btconsole] connected to %s; ~. to quit\r\n", desc);
+	if (x->nf && forwards_connect(t, x, c.how != RFCOMM, 1) == 0)	/* over the console's link */
+		forward_announce(0);
 
 	link_local(c.g.fd, &console_link);
 	if (c.how != RFCOMM && console_link.le < 0)
@@ -1194,16 +1222,18 @@ static int scan_main(int argc, char **argv)
 	return 0;
 }
 
-/* btconsole -L ... NAME */
-static int forwards(struct target *t, const char *who, const struct extra *x)
+/* btconsole -N -L ... NAME: over LE where its L2CAP channel won last time, or with --no-rfcomm, or with no
+ * classic address; else classic */
+static int forwards(struct target *t, const char *who, struct extra *x)
 {
+	int r, le;
+
 	if (resolve(t, who) < 0)
 		return 2;
-	if (!t->h.classic[0]) {
-		fprintf(stderr, "btconsole: %s: no classic address known; forwarding needs one\n", who);
-		return 2;
-	}
-	return forward_client(t->h.classic, who, t->le_from ? t->from[0] : NULL, x->psm, x->f, x->nf);
+	le = !t->no_ble && t->le[0] && (t->no_rfcomm || !strcmp(t->h.last, "l2cap") || !t->h.classic[0]);
+	if ((r = forward_listen(x->f, x->nf)) || (r = forwards_connect(t, x, le, 0)))
+		return r;
+	return forward_run();
 }
 
 int main(int argc, char **argv)
@@ -1245,8 +1275,10 @@ int main(int argc, char **argv)
 	r = parse_client(argc, argv, 0, &t, &x);
 	if (r)
 		return r < 0 ? (usage(stderr), 2) : 0;
-	if (x.nf) {
-		if (optind + 1 != argc || t.dmesg) {
+	if (x.no_console) {
+		if (!x.nf || optind + 1 != argc || t.dmesg) {
+			if (!x.nf)
+				fprintf(stderr, "btconsole: -N is for forwards only: it needs -L\n");
 			usage(stderr);
 			return 2;
 		}
@@ -1259,5 +1291,5 @@ int main(int argc, char **argv)
 	signal(SIGPIPE, SIG_IGN);
 	if (resolve(&t, argv[optind]) < 0)
 		return 2;
-	return client(&t);
+	return client(&t, &x);
 }

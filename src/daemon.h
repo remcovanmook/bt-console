@@ -46,8 +46,8 @@ struct options {
 	int pairing_classic;	/* the button opens it discoverable over classic too */
 	/* the control socket */
 	const char *control, *control_group;
-	/* forwarding: the classic L2CAP PSM and the RFCOMM channel (0: none) */
-	int forward_psm, forward_channel;
+	/* forwarding: the classic L2CAP PSM, the RFCOMM channel and the LE PSM (0: none) */
+	int forward_psm, forward_channel, forward_le_psm;
 };
 
 extern struct options opt;

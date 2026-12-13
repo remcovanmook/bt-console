@@ -55,8 +55,8 @@ int peers_session_ended(pid_t pid);
  * A forwarded connection (forward.c) opened on the device's classic link: it keeps the link from
  * being dropped as idle, as a session does. 0, or -1 with why. Closed: the idle policy runs again.
  */
-int peers_forward_open(const char *addr, char *why, size_t len);
-void peers_forward_closed(const char *addr);
+int peers_forward_open(const char *addr, int le, char *why, size_t len);
+void peers_forward_closed(const char *addr, int le);
 
 /* ---- asking ---- */
 
