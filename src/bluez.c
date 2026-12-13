@@ -74,6 +74,7 @@ static struct badapter {
 	char address[18];
 	int index;
 	int app, adv;		/* registered with bluetoothd: 0 no, 1 asked, 2 yes */
+	int again;		/* the advertisement: registered again once bluetoothd has let it go */
 } ad[MAX_ADAPTERS];
 static int n_ad;
 
@@ -791,14 +792,46 @@ static const sd_bus_vtable agent_vtable[] = {
 
 /* ---- pairing mode ---- */
 
-/* The advertisement again, for pair_ble to take: bluetoothd reads its properties when it is registered. */
+static int on_unregistered(sd_bus_message *m, void *ud, sd_bus_error *err)
+{
+	struct badapter *a = ud;
+
+	if (a->again) {
+		a->again = 0;
+		if (offered && !busy())
+			advertise(a, 1);
+	}
+	return 0;
+}
+
+/*
+ * The advertisement again, for pair_ble to take: bluetoothd reads its properties when it is
+ * registered. Registered anew only once bluetoothd has answered the unregistering; before, it
+ * refuses the path as one it has already, and keeps the old advertisement.
+ */
 static void readvertise_pairing(void)
 {
+	int i;
+
 	if (!offered)
 		return;
-	advertise_all(0);
-	if (!busy())
-		advertise_all(1);
+	for (i = 0; i < n_ad; i++) {
+		struct badapter *a = &ad[i];
+
+		if (!a->adv) {
+			if (!busy())
+				advertise(a, 1);
+			continue;
+		}
+		a->adv = 0;
+		a->again = 1;
+		if (sd_bus_call_method_async(bus, NULL, "org.bluez", a->path, "org.bluez.LEAdvertisingManager1",
+					     "UnregisterAdvertisement", on_unregistered, a, "o", ADV_PATH) < 0) {
+			a->again = 0;
+			if (!busy())
+				advertise(a, 1);
+		}
+	}
 }
 
 static void pair_close(const char *why, const char *who)
