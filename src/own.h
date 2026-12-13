@@ -30,8 +30,6 @@ int own_info_get(const char *peer, const char *group, const char *key, char *out
 void own_info_set_num(const char *peer, const char *group, const char *key, unsigned long long v);
 /* Are there keys for this device, from a classic pairing (type 0) or an LE one (1)? */
 int own_has_keys(const char *peer, int type);
-/* A management command, its answer waited for (events meanwhile are handled); the status, or -1. */
-int own_mgmt_cmd(uint16_t op, const void *data, size_t len, const char *what);
 /* Advertise the service, or stop: after the service, the name or pairing mode changed. */
 void own_advertise(void);
 

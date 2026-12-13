@@ -2026,16 +2026,11 @@ static void on_udp(int fd, short revents, void *ud)
 			break;
 		}
 	if (!c) {
-		uint8_t first[2048];
-		size_t keep = n < (ssize_t)sizeof(first) ? (size_t)n : 0;
-
-		memcpy(first, iobuf, keep);	/* start() may read: iobuf isn't ours meanwhile */
-		c = start(l);
+		c = start(l);	/* doesn't touch iobuf: the datagram is still there */
 		if (!c)
 			return;
 		c->src = src;
-		if (keep)
-			q_push_frame(c, &c->to_bt, first, keep);
+		q_push_frame(c, &c->to_bt, iobuf, n);
 		return;
 	}
 	c->last = now_ms();

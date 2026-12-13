@@ -1,12 +1,12 @@
 #!/bin/sh
 # After installing the package: enable and start the console. After an upgrade: nothing, as a
 # restart would end open console sessions, possibly the one running this upgrade.
-#   deb: configure [old-version]   rpm: 1 (install) or 2+ (upgrade)   apk: only on install
-#   ipk (OpenWrt): configure, with PKG_UPGRADE=1 on an upgrade
+#   deb: configure [old-version]   rpm: 1 (install) or 2+ (upgrade)   apk: only on install, with the
+#   version (2.0.0-r1 is not an upgrade)   ipk (OpenWrt): configure, with PKG_UPGRADE=1 on an upgrade
 upgrade=0
 case "${1:-}" in
 configure) [ -n "${2:-}" ] && upgrade=1 ;;
-[2-9]*) upgrade=1 ;;
+[2-9] | [1-9][0-9]) upgrade=1 ;;
 esac
 
 if [ -f /etc/rc.common ]; then	# OpenWrt (procd)

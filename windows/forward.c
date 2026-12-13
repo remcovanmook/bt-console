@@ -240,13 +240,16 @@ static void ctl_gone(void)
 /* A line to the box (no channel's lock held). */
 static void ctl_send(const char *fmt, ...)
 {
-	char line[120];
+	char line[400];
 	va_list ap;
 	int n;
 
 	va_start(ap, fmt);
 	n = vsnprintf(line, sizeof(line) - 1, fmt, ap);
 	va_end(ap);
+	/* the length it would have had (a long localized error), or -1 (msvcrt): what fits */
+	if (n < 0 || n > (int)sizeof(line) - 2)
+		n = sizeof(line) - 2;
 	line[n++] = '\n';
 	EnterCriticalSection(&ctl_lock);
 	if (ctl != INVALID_SOCKET && send_all(ctl, line, n) < 0) {
@@ -796,6 +799,7 @@ struct pending {
 };
 
 #define MAX_UDP 64
+#define UDP_BUF 65536
 static struct pending *udp_conns[MAX_UDP];
 static CRITICAL_SECTION table_lock;
 
@@ -884,16 +888,19 @@ out:
 static DWORD WINAPI udp_listen(void *ud)
 {
 	struct fwd_listener *l = ud;
-	static unsigned char buf[65536];
+	unsigned char *buf = malloc(UDP_BUF);	/* one per listener thread: each recvfrom()s into its own */
+
+	if (!buf)
+		return 0;
 
 	for (;;) {
 		struct sockaddr_in from;
 		int flen = sizeof(from), n, i, slot = -1;
 		struct pending *p = NULL;
 
-		n = recvfrom(l->sock, (char *)buf, sizeof(buf), 0, (struct sockaddr *)&from, &flen);
+		n = recvfrom(l->sock, (char *)buf, UDP_BUF, 0, (struct sockaddr *)&from, &flen);
 		if (n < 0 && (WSAGetLastError() == WSAENOTSOCK || WSAGetLastError() == WSAEINTR))
-			return 0;	/* closed: forwarding stopped */
+			break;		/* closed: forwarding stopped */
 		if (n < 0 || n > 65535)
 			continue;
 		EnterCriticalSection(&table_lock);
@@ -933,6 +940,7 @@ static DWORD WINAPI udp_listen(void *ud)
 		}
 		LeaveCriticalSection(&table_lock);
 	}
+	free(buf);
 	return 0;
 }
 

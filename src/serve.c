@@ -6,6 +6,8 @@
  */
 #define _GNU_SOURCE
 #include <ctype.h>
+#include <dirent.h>
+#include <fcntl.h>
 #include <errno.h>
 #include <getopt.h>
 #include <poll.h>
@@ -20,6 +22,7 @@
 #include <time.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -184,7 +187,7 @@ static void serve_usage(FILE *f)
 		"      --forward-psm PSM the classic L2CAP PSM (default 0x%04x); 0: none\n"
 		"      --forward-channel N\n"
 		"                        the RFCOMM channel, for clients that have only RFCOMM\n"
-		"                        (Windows; default %d); 0: none\n"
+		"                        (macOS, Windows; default %d); 0: none\n"
 		"      --forward-le-psm PSM\n"
 		"                        the LE PSM, for clients whose console is over LE: 0x80 to\n"
 		"                        0xff (default 0x%02x); 0: none\n"
@@ -478,6 +481,36 @@ static void apply_session_options(void)
 
 /* ---- sessions ---- */
 
+/*
+ * Close every fd from LOW up. The session's process never execs (its command runs in a child of
+ * its own), so O_CLOEXEC doesn't close them: what the daemon had open that the event loop doesn't
+ * know of (a bluetoothd backend's socketpairs, the bus, ...) would otherwise stay open in it, and
+ * hold the other ends of those sockets open for as long as the session lasts.
+ */
+static void close_from(int low)
+{
+	DIR *d;
+	struct dirent *e;
+
+#ifdef SYS_close_range
+	if (syscall(SYS_close_range, (unsigned)low, ~0U, 0) == 0)
+		return;
+#endif
+	d = opendir("/proc/self/fd");
+	if (!d) {
+		for (int fd = low; fd < 1024; fd++)
+			close(fd);
+		return;
+	}
+	while ((e = readdir(d))) {
+		int fd = atoi(e->d_name);
+
+		if (fd >= low && fd != dirfd(d))
+			close(fd);
+	}
+	closedir(d);
+}
+
 pid_t session_start(int sk, const char *peer, const char *link, enum transport t)
 {
 	char why[128];
@@ -494,6 +527,9 @@ pid_t session_start(int sk, const char *peer, const char *link, enum transport t
 	pid = fork();
 	if (pid == 0) {
 		ev_close_all();	/* the listeners, the control socket, the signalfd, ... */
+		if (sk != 3 && dup3(sk, 3, O_CLOEXEC) == 3)
+			sk = 3;
+		close_from(sk + 1);	/* and everything else; stdio and the session's socket stay */
 		session(sk, peer, link, opt.command, peers_sessions());
 	}
 	if (pid < 0) {
@@ -772,7 +808,7 @@ int serve_main(int argc, char **argv)
 	static const struct peers_env env = { links_disconnect, kill };
 	char err[256];
 	sigset_t sigs;
-	int help, sfd, i;
+	int help, sfd, i, failed;
 
 	cmd_argc = argc;
 	cmd_argv = argv;
@@ -818,7 +854,7 @@ int serve_main(int argc, char **argv)
 	       opt.rfcomm ? " over RFCOMM" : "", opt.ble ? (opt.rfcomm ? " and BLE" : " over BLE") : "",
 	       opt.max_sessions, opt.command[0]);
 
-	ev_run();
+	failed = ev_run() < 0;
 
 	/*
 	 * Hang up the sessions; each hangs up its command on the pty. Only them: the process group
@@ -835,5 +871,5 @@ int serve_main(int argc, char **argv)
 		bluez_stop();
 	links_stop();
 	control_stop();
-	return backend_changed ? 1 : 0;	/* a failure, for Restart=on-failure */
+	return backend_changed || failed ? 1 : 0;	/* a failure, for Restart=on-failure */
 }

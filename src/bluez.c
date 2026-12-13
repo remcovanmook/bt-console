@@ -65,8 +65,6 @@
 #endif
 #define HANDLE_FILE	STATE_DIR "/ble-handle"
 
-sd_bus *serve_bus(void);
-
 static sd_bus *bus;
 static char *owner;		/* bluetoothd's unique bus name: only it may call our objects */
 
@@ -349,10 +347,6 @@ void bluez_link_up(int index, const char *addr, enum bearer b, int central)
 static void finish(int drop_link);
 
 /*
- * The session's device went away. bluetoothd keeps a bonded device's subscription when it
- * disconnects, so it doesn't hang up the notification socket: the link going down is the end.
- */
-/*
  * bluetoothd's policy for a device's bearer is the last one used: after an LE connection from a
  * paired device it puts the device on the kernel's auto-connect list, and the box then connects
  * to it over LE whenever it advertises, every few seconds for a Mac, until it next connects over
@@ -382,6 +376,10 @@ static void no_autoconnect(const char *addr)
 	}
 }
 
+/*
+ * The session's device went away. bluetoothd keeps a bonded device's subscription when it
+ * disconnects, so it doesn't hang up the notification socket: the link going down is the end.
+ */
 void bluez_link_down(const char *addr, enum bearer b)
 {
 	if (bus && busy() && b == BEARER_LE && !strcasecmp(addr, ss.peer)) {
@@ -407,7 +405,7 @@ static void finish(int drop_link)
 		close(ss.sess);
 		ss.sess = -1;
 		if (ss.pid > 0)
-			kill(ss.pid, SIGTERM);	/* it holds a copy of our end: closing it isn't enough */
+			kill(ss.pid, SIGTERM);	/* closing our end ends it too, but only once it reads */
 	}
 	if (drop_link)
 		links_disconnect(ss.index, ss.peer, BEARER_LE);	/* as closing an RFCOMM channel would */
@@ -517,8 +515,7 @@ static int tx_acquire_notify(sd_bus_message *m, void *ud, sd_bus_error *err)
 	if (busy() && !strcmp(dev, ss.dev)) {
 		/* the same central again (it resubscribed): its old session goes */
 		pid = ss.pid;
-		ss.pid = 0;
-		finish(0);
+		finish(0);	/* hangs it up (SIGTERM), so the wait is short */
 		if (pid > 0 && waitpid(pid, &st, 0) == pid && peers_session_ended(pid))
 			logmsg("%s: session ended: subscribed again", peer);
 	}

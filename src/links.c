@@ -54,22 +54,32 @@ static int n_adapters;
 static struct { char addr[18]; int index; uint8_t type; } seen[TYPES];
 static int n_seen;
 
+/*
+ * TYPE 0 is a classic link: a device that was seen over LE keeps its LE address type, which
+ * dropping its LE link and taking it off the auto-connect list need (a Mac uses the same
+ * identity address on both).
+ */
 static void remember(const char *addr, int index, uint8_t type)
 {
+	static int next;	/* with the table full, the oldest entry goes */
 	int i;
 
 	for (i = 0; i < n_seen; i++)
 		if (!strcasecmp(seen[i].addr, addr))
 			break;
 	if (i == n_seen) {
-		if (n_seen == TYPES)
-			i = 0;	/* the oldest goes */
-		else
+		if (n_seen == TYPES) {
+			i = next;
+			next = (next + 1) % TYPES;
+		} else {
 			n_seen++;
+		}
+		seen[i].type = 0;
 	}
 	snprintf(seen[i].addr, sizeof(seen[i].addr), "%s", addr);
 	seen[i].index = index;
-	seen[i].type = type;
+	if (type)
+		seen[i].type = type;
 }
 
 static void send_cmd(uint16_t op, uint16_t index, const void *data, uint16_t len)
@@ -101,7 +111,7 @@ void links_disconnect(int index, const char *addr, enum bearer b)
 		return;
 	}
 	memcpy(cp, &ba, 6);
-	cp[6] = b == BEARER_CLASSIC ? 0 : i < n_seen ? seen[i].type : 1;
+	cp[6] = b == BEARER_CLASSIC ? 0 : i < n_seen && seen[i].type ? seen[i].type : 1;
 	send_cmd(MGMT_OP_DISCONNECT, index, cp, sizeof(cp));
 }
 

@@ -180,7 +180,7 @@ Options for the server go in `/etc/btconsole/btconsole.conf`, on every init syst
 
 **Asking the running server:** `sudo btconsole status` says which backend it runs on, and lists each connected device with its links and sessions; `sudo btconsole drop NAME` ends a device's sessions and links. These go through the server's control socket, `/run/btconsole/control` (`/var/run/btconsole/control` where there is no `/run`), which only root can use. `--control-group GROUP` lets that group ask for the status too.
 
-Sessions run the system's usual login: `agetty`, busybox `getty`, or OpenWrt's `login.sh`, which gives a root shell unless `uci set system.@system[0].ttylogin=1`. Any other command can be given after `--`, for example a serial bridge: `btconsole serve --channel 23 -- picocom -b 115200 /dev/ttyUSB0`.
+Sessions run the system's usual login: `agetty`, busybox `getty`, or OpenWrt's `login.sh`, which gives a root shell unless `uci set system.@system[0].ttylogin=1`. Any other command can be given after `--`, for example a serial bridge: `btconsole serve --channel 24 -- picocom -b 115200 /dev/ttyUSB0` (not 23: that is `--forward-channel`'s).
 
 ### Pairing by button
 

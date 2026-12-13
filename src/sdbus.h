@@ -8,4 +8,7 @@
 
 #include <basu/sd-bus.h>
 
+/* The daemon's one connection to the system bus (serve.c), for the bluetoothd backend too. */
+sd_bus *serve_bus(void);
+
 #endif

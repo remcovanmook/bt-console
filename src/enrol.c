@@ -46,20 +46,26 @@
 /* $6$ at 200k rounds: about 0.2 s on a laptop, a second or so on a small ARM board. Checked once per device. */
 #define HASH_ROUNDS	200000
 
+/*
+ * -1: there is no passkey file. Otherwise 0, with its first line in buf: a file that exists
+ * but can't be read or doesn't hold a hash still means a passkey is set, and enrol_session()
+ * refuses until it is set again. A mistake in it must not let anyone in.
+ */
 static int read_hash(char *buf, size_t len)
 {
 	FILE *f = fopen(PASSKEY_FILE, "re");
 	char *nl;
 
+	buf[0] = 0;
 	if (!f)
-		return -1;
+		return errno == ENOENT ? -1 : 0;
 	if (!fgets(buf, len, f))
 		buf[0] = 0;
 	fclose(f);
 	nl = strchr(buf, '\n');
 	if (nl)
 		*nl = 0;
-	return buf[0] == '$' ? 0 : -1;
+	return 0;
 }
 
 int enrol_required(void)
