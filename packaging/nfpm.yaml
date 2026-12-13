@@ -2,7 +2,7 @@
 # architecture and format, with:
 #   ARCH       Go-style architecture (amd64, 386, arm64, arm7, arm6, riscv64, ppc64le)
 #   VERSION    e.g. 0.1.0, or 0.0.0+git88de489 for an untagged build
-# It runs in a staging directory: btconsole, bleconsole, the service files with /usr/bin paths,
+# It runs in a staging directory: btconsole, the service files with /usr/bin paths,
 # conf/, scripts/.
 name: btconsole
 arch: ${ARCH}
@@ -14,8 +14,8 @@ maintainer: bt-console <noreply@users.noreply.github.com>
 description: |-
   Login console over Bluetooth RFCOMM and Bluetooth Low Energy.
   A server that gives paired devices a login prompt over Bluetooth, for headless boxes
-  without a serial console, over RFCOMM and BLE, with bluetoothd or without it; the client
-  for it (btconsole), and a client for BLE serial adapters (bleconsole). Statically linked.
+  without a serial console, over RFCOMM and BLE, with bluetoothd or without it; and the client,
+  for it and for BLE serial adapters. Statically linked.
 homepage: https://github.com/remcovanmook/bt-console
 license: GPL-2.0-or-later
 
@@ -27,9 +27,6 @@ suggests:
 contents:
   - src: btconsole
     dst: /usr/bin/btconsole
-    file_info: { mode: 0755 }
-  - src: bleconsole
-    dst: /usr/bin/bleconsole
     file_info: { mode: 0755 }
   - src: conf/btconsole.conf
     dst: /etc/btconsole/btconsole.conf

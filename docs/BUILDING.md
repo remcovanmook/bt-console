@@ -21,7 +21,7 @@ sudo make install
 
 **Static:** `make` links everything statically, so the console keeps working on a box whose shared libraries or `ld.so` are broken, as long as the kernel runs and the filesystem can be read. Users and groups are read from `/etc/passwd` and `/etc/group` directly, not through NSS. With glibc the linker still warns about `getaddrinfo` and `getpwuid_r` in basu: those are on paths btconsole never takes (TCP buses, user names in basu's errors). The release binaries are built against musl, with zig (`tools/cross-build.sh`), which has no NSS at all.
 
-`make` builds `btconsole` and `bleconsole`. `make check` runs the unit tests.
+`make` builds `btconsole`, the server and the client in one binary. `make check` runs the unit tests.
 
 **`make install`** puts the binaries in `/usr/local/bin` (`/usr/bin` on OpenWrt), `/etc/btconsole/btconsole.conf` if there is none yet, and one service, `btconsole serve`, for the init system it finds: systemd, procd (OpenWrt), OpenRC, runit or sysvinit. `make install INIT=runit` picks one. The service files are in `init/`:
 
@@ -46,12 +46,12 @@ pip install ziglang
 ZIG="python3 -m ziglang" tools/cross-build.sh            # all of them, or name some: aarch64 mips
 ```
 
-`tools/cross-build.sh` cross-compiles with zig into `dist/`: static musl binaries of `btconsole` and `bleconsole` for x86_64, i386, aarch64, armv7, armv6, riscv64, mips, mipsel and ppc64le, and the Windows clients for x86_64 and arm64. For each Linux target it builds basu and links it in; that needs meson, ninja and gperf.
+`tools/cross-build.sh` cross-compiles with zig into `dist/`: static musl binaries of `btconsole` for x86_64, i386, aarch64, armv7, armv6, riscv64, mips, mipsel and ppc64le, and the Windows client for x86_64 and arm64. For each Linux target it builds basu and links it in; that needs meson, ninja and gperf.
 
 ## The clients
 
-- **Linux:** the same binaries as the servers: `make`.
-- **macOS:** `cd macos && make` (Xcode command line tools) builds `btconsole` and `bleconsole`. `make universal` builds for Apple silicon and Intel.
+- **Linux:** the same binary as the server: `make`.
+- **macOS:** `cd macos && make` (Xcode command line tools) builds `btconsole`. `make universal` builds for Apple silicon and Intel.
 - **Windows:** `tools/cross-build.sh win-x86_64 win-aarch64`, on any machine with zig.
 
 ## Making a release

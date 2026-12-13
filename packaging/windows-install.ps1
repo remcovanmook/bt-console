@@ -2,8 +2,8 @@
 #
 #   powershell -ExecutionPolicy Bypass -File btconsole-windows-install.ps1 [-Uninstall]
 #
-# Fetches this machine's btconsole.exe and bleconsole.exe from the release, checks them against
-# the sha256 values below, puts them in %LOCALAPPDATA%\Programs\btconsole and adds that folder to the user's PATH.
+# Fetches this machine's btconsole.exe from the release, checks it against the sha256 value
+# below, puts it in %LOCALAPPDATA%\Programs\btconsole and adds that folder to the user's PATH.
 # btconsole-install.ps1 (hexec) runs this file for you, after checking this file's own sha256.
 # tools/release.sh fills in the values.
 param([switch]$Uninstall)
@@ -11,10 +11,8 @@ $ErrorActionPreference = 'Stop'
 
 $Version = '@VERSION@'
 $Builds = @{
-    'X64'   = @(@{ Name = 'btconsole.exe'; Url = '@URL_X64@'; Sum = '@SUM_X64@' },
-                @{ Name = 'bleconsole.exe'; Url = '@BLE_URL_X64@'; Sum = '@BLE_SUM_X64@' })
-    'Arm64' = @(@{ Name = 'btconsole.exe'; Url = '@URL_ARM64@'; Sum = '@SUM_ARM64@' },
-                @{ Name = 'bleconsole.exe'; Url = '@BLE_URL_ARM64@'; Sum = '@BLE_SUM_ARM64@' })
+    'X64'   = @(@{ Name = 'btconsole.exe'; Url = '@URL_X64@'; Sum = '@SUM_X64@' })
+    'Arm64' = @(@{ Name = 'btconsole.exe'; Url = '@URL_ARM64@'; Sum = '@SUM_ARM64@' })
 }
 
 function Say($m) { [Console]::Error.WriteLine("btconsole-install: $m") }
@@ -23,6 +21,7 @@ function Die($m) { Say $m; exit 1 }
 if ([Environment]::OSVersion.Platform -ne 'Win32NT') { Die 'this installs the Windows client; on Linux and macOS run btconsole-install.ps1 with bash' }
 $dir = Join-Path $env:LOCALAPPDATA 'Programs\btconsole'
 $exe = Join-Path $dir 'btconsole.exe'
+$stale = Join-Path $dir 'bleconsole.exe'    # a release before btconsole.exe did both
 
 function Set-UserPath([bool]$add) {
     $p = [Environment]::GetEnvironmentVariable('Path', 'User')
@@ -34,10 +33,10 @@ function Set-UserPath([bool]$add) {
 }
 
 if ($Uninstall) {
-    foreach ($f in $exe, (Join-Path $dir 'bleconsole.exe')) { if (Test-Path $f) { Remove-Item $f -Force } }
+    foreach ($f in $exe, $stale) { if (Test-Path $f) { Remove-Item $f -Force } }
     if ((Test-Path $dir) -and -not (Get-ChildItem $dir)) { Remove-Item $dir }
     [void](Set-UserPath $false)
-    Say "removed btconsole and bleconsole (your hosts files in $env:USERPROFILE\.btconsole and .bleconsole are left in place)"
+    Say "removed btconsole (your hosts file in $env:USERPROFILE\.btconsole is left in place)"
     exit 0
 }
 
@@ -46,7 +45,7 @@ try { $arch = [string][System.Runtime.InteropServices.RuntimeInformation]::OSArc
 if (-not $Builds.ContainsKey($arch)) { Die "no Windows build for $arch (there are x64 and arm64)" }
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $ProgressPreference = 'SilentlyContinue'
-# Both are fetched and checked before either is installed.
+# Everything is fetched and checked before anything is installed.
 $fetched = @()
 try {
     foreach ($b in $Builds[$arch]) {
@@ -63,12 +62,12 @@ try {
         Copy-Item $f.Tmp "$($f.Dst).new" -Force
         Move-Item "$($f.Dst).new" $f.Dst -Force
     }
+    if (Test-Path $stale) { Remove-Item $stale -Force }
 } finally {
     foreach ($f in $fetched) { Remove-Item $f.Tmp -ErrorAction SilentlyContinue }
 }
 $changed = Set-UserPath $true
-Say "installed btconsole and bleconsole $Version ($arch) in $dir"
+Say "installed btconsole $Version ($arch) in $dir"
 if ($changed) { Say 'added to your PATH: open a new terminal to use it' }
-Say 'next: pair this computer with the server (Settings > Bluetooth & devices), then: btconsole NAME'
-Say 'a BLE serial adapter, or a box running btconsole serve: add it in the same place, then: bleconsole NAME'
+Say 'next: pair this computer with the box, or add the BLE serial adapter (Settings > Bluetooth & devices), then: btconsole NAME'
 exit 0

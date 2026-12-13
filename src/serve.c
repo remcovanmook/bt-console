@@ -61,6 +61,7 @@ static const struct option long_opts[] = {
 	{ "no-grab", no_argument, NULL, 'g' },
 	{ "led", required_argument, NULL, 'l' },
 	{ "pairing-window", required_argument, NULL, 'w' },
+	{ "pairing-classic", no_argument, NULL, 'E' },
 	{ "forward-psm", required_argument, NULL, 'L' },
 	{ "forward-channel", required_argument, NULL, 'J' },
 	{ "help", no_argument, NULL, 'h' },
@@ -126,6 +127,9 @@ static void serve_usage(FILE *f)
 		"      --led NAME        blink /sys/class/leds/NAME while it is open\n"
 		"      --pairing-window SECONDS\n"
 		"                        how long it stays open (default 120)\n"
+		"      --pairing-classic discoverable over classic too, for devices without BLE\n"
+		"                        (by default only over BLE: a computer that does both pairs\n"
+		"                        over BLE then, and gets the classic key with it)\n"
 		"\n"
 		"Forwarding (btconsole -L; the access list's forward= says which device may reach\n"
 		"which port on localhost; none without it):\n"
@@ -370,6 +374,7 @@ static int parse_options(struct options *o, char *err, size_t errlen, int *help)
 			if (o->pairing_window < 10 || o->pairing_window > 3600)
 				return snprintf(err, errlen, "--pairing-window %s: 10 to 3600 seconds", a), -1;
 			break;
+		case 'E': o->pairing_classic = 1; break;
 		case 'X': o->control = a; break;
 		case 'G': o->control_group = a; break;
 		case 'h': *help = 1; return 0;
@@ -540,7 +545,8 @@ int daemon_reload(say_fn say, void *ud)
 		changes++;
 	}
 	if (!same_str(opt.button, old.button) || opt.grab != old.grab || opt.hold_ms != old.hold_ms ||
-	    !same_str(opt.led, old.led) || opt.pairing_window != old.pairing_window) {
+	    !same_str(opt.led, old.led) || opt.pairing_window != old.pairing_window ||
+	    opt.pairing_classic != old.pairing_classic) {
 		pairing_reload(&old, say, ud);
 		changes++;
 	}

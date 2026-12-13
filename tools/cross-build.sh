@@ -1,13 +1,13 @@
 #!/bin/sh
-# Static musl builds of btconsole and bleconsole for many architectures, cross-compiled with zig.
+# Static musl builds of btconsole for many architectures, cross-compiled with zig.
 # Binaries land in dist/. They need nothing at runtime but the kernel's Bluetooth support (and
 # bluetoothd, if the daemon is to work through it).
 #
 #   tools/cross-build.sh [NAME ...]      default: all of them
 #   ZIG="python3 -m ziglang" tools/cross-build.sh aarch64
 #
-# Also the Windows clients (windows/), as dist/btconsole-windows-ARCH.exe and
-# dist/bleconsole-windows-ARCH.exe: the names win-x86_64 and win-aarch64.
+# Also the Windows client (windows/), as dist/btconsole-windows-ARCH.exe: the names win-x86_64 and
+# win-aarch64.
 #
 #   ZIG     the zig command (default: zig); "pip install ziglang" provides "python3 -m ziglang"
 # basu (sd-bus without systemd) is linked in statically, built for each target by tools/basu.sh
@@ -126,9 +126,7 @@ echo "$TARGETS" | while read -r name target meson flags; do
 	   make -s BASU="$TOP/build/$name/prefix" VERSION="$VERSION" CC="$TOP/build/$name/cc" \
 		CFLAGS="-Os ${WERROR:+-Werror}" LDFLAGS="-static -s" >/dev/null; then
 		mv btconsole "$out"
-		mv bleconsole "dist/bleconsole-linux-$name"
-		printf '%-9s %8s + %8s bytes  %s\n' "$name" "$(wc -c < "$out")" "$(wc -c < "dist/bleconsole-linux-$name")" \
-			"$target $flags"
+		printf '%-9s %8s bytes  %s\n' "$name" "$(wc -c < "$out")" "$target $flags"
 	else
 		echo "$name: FAILED ($target $flags)" >&2
 		echo "$name" >> build/failed
@@ -136,21 +134,18 @@ echo "$TARGETS" | while read -r name target meson flags; do
 done
 make -s clean
 
-# The Windows clients: Winsock (btconsole), the Bluetooth GATT and SetupAPI functions (bleconsole)
-# and the Universal C Runtime (Windows 10 and later)
+# The Windows client: Winsock (RFCOMM), the Bluetooth GATT and SetupAPI functions (LE) and the
+# Universal C Runtime (Windows 10 and later)
 for name in win-x86_64 win-aarch64; do
 	case "$want" in *" all "* | *" $name "*) ;; *) continue ;; esac
 	target=${name#win-}-windows-gnu
 	out=dist/btconsole-windows-${name#win-}.exe
-	ble=dist/bleconsole-windows-${name#win-}.exe
 	# shellcheck disable=SC2086
 	if $ZIG cc -target "$target" -Os -s -Wall -Wextra ${WERROR:+-Werror} -DVERSION="\"$VERSION\"" \
-		-o "$out" windows/btconsole.c windows/forward.c windows/wincon.c src/term.c src/linkreport.c -lws2_32 &&
-	   $ZIG cc -target "$target" -Os -s -Wall -Wextra ${WERROR:+-Werror} -DVERSION="\"$VERSION\"" \
-		-o "$ble" windows/bleconsole.c windows/wincon.c src/term.c src/linkreport.c src/telnet.c \
-		-lsetupapi -lbluetoothapis -lcfgmgr32; then
-		rm -f "${out%.exe}.pdb" "${ble%.exe}.pdb"
-		printf '%-11s %6s + %6s bytes  %s\n' "$name" "$(wc -c < "$out")" "$(wc -c < "$ble")" "$target"
+		-o "$out" windows/btconsole.c windows/forward.c windows/gatt.c windows/wincon.c src/term.c \
+		src/linkreport.c src/telnet.c -lws2_32 -lsetupapi -lbluetoothapis -lcfgmgr32; then
+		rm -f "${out%.exe}.pdb"
+		printf '%-11s %6s bytes  %s\n' "$name" "$(wc -c < "$out")" "$target"
 	else
 		echo "$name: FAILED ($target)" >&2
 		echo "$name" >> build/failed

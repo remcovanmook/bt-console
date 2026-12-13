@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
  * A BLE serial adapter's GATT layout: the table itself is ble-profiles.inc. Apart from ble.h so
- * that the Windows client (windows/bleconsole.c) can use the same table.
+ * that the Windows client (windows/gatt.c) can use the same table.
  */
 #ifndef BTCONSOLE_BLE_PROFILES_H
 #define BTCONSOLE_BLE_PROFILES_H

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * The terminal loop of the clients: raw mode, "~." to quit, and the client's side of the terminal
- * size (term.h). btconsole runs it on an RFCOMM socket, bleconsole on GATT characteristics.
+ * size (term.h). The client runs it on a socket (RFCOMM, an L2CAP channel) or on GATT characteristics.
  */
 #define _GNU_SOURCE
 #include <errno.h>

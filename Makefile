@@ -10,31 +10,30 @@ LDFLAGS   ?= -static
 # "override": these stay when CFLAGS is given on the command line (make CFLAGS=-Os).
 override CFLAGS += -Wall -Wextra -Wno-unused-parameter -DVERSION='"$(VERSION)"'
 # bluetoothd's D-Bus (the daemon's bluetoothd backend, btconsole devices, connecting by name,
-# bleconsole scan) goes through sd-bus, from basu (sd-bus without systemd), built by tools/basu.sh
-# into BASU and linked in statically. Where there is no bluetoothd or no system bus, the binaries
-# find that out when they run.
+# btconsole scan) goes through sd-bus, from basu (sd-bus without systemd), built by tools/basu.sh
+# into BASU and linked in statically. Where there is no bluetoothd or no system bus, btconsole
+# finds that out when it runs.
 BASU      ?= build/native/prefix
 LIBBASU   := $(BASU)/lib/libbasu.a
-# What btconsole and bleconsole share: sessions, the terminal loop, the enrolment passkey.
-COMMON    := src/access.c src/console.c src/enrol.c src/kmsg.c src/link.c src/linkreport.c src/session.c src/sha512crypt.c src/term.c src/util.c
-SRCS      := src/btconsole.c src/serve.c src/rfcomm.c src/control.c src/ev.c src/adapter.c src/peers.c src/links.c src/own.c src/gattd.c src/sdp.c src/ble.c src/bluez.c src/pairing.c src/devices.c src/forward.c $(COMMON)
-BLE_SRCS  := src/bleconsole.c src/gatt.c src/telnet.c src/devices.c src/blescan.c $(COMMON)
+# The server (serve.c and what it runs), the client (btconsole.c: RFCOMM, and gatt.c, telnet.c,
+# blescan.c for Bluetooth LE; hosts.c) and what both use.
+SRCS      := src/btconsole.c src/serve.c src/rfcomm.c src/control.c src/ev.c src/adapter.c src/peers.c \
+	     src/links.c src/own.c src/gattd.c src/sdp.c src/ble.c src/bluez.c src/pairing.c src/devices.c \
+	     src/forward.c src/gatt.c src/telnet.c src/blescan.c src/hosts.c \
+	     src/access.c src/console.c src/enrol.c src/kmsg.c src/link.c src/linkreport.c src/session.c \
+	     src/sha512crypt.c src/term.c src/util.c
 override CFLAGS += -I$(BASU)/include -pthread
 override LDLIBS += $(LIBBASU) -pthread -lrt -lm
 
-all: btconsole bleconsole
+all: btconsole
 
 HDRS      := $(wildcard src/*.h)
 
 $(LIBBASU):
 	tools/basu.sh $(BASU)
 
-btconsole: $(SRCS) $(HDRS) $(LIBBASU)
+btconsole: $(SRCS) $(HDRS) src/ble-profiles.inc $(LIBBASU)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $(SRCS) $(LDLIBS)
-
-# bleconsole: the same over Bluetooth Low Energy (docs/BLE.md)
-bleconsole: $(BLE_SRCS) $(HDRS) src/ble-profiles.inc $(LIBBASU)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $(BLE_SRCS) $(LDLIBS)
 
 # The init system's service files: systemd, procd (OpenWrt), openrc (Alpine, Gentoo, ...),
 # runit (Void, Artix) or sysvinit (Devuan, ...); found by looking at the running system.
@@ -47,11 +46,10 @@ INIT      ?= $(shell if [ -f /etc/rc.common ]; then echo procd; \
 # runit service definitions; enable one by linking it into the service directory
 RUNIT_SVDIR ?= $(SYSCONFDIR)/sv
 
-install: btconsole bleconsole install-$(INIT) install-conf
+install: btconsole install-$(INIT) install-conf
 
-install-bin: btconsole bleconsole
+install-bin: btconsole
 	install -D -m 755 btconsole $(DESTDIR)$(PREFIX)/bin/btconsole
-	install -D -m 755 bleconsole $(DESTDIR)$(PREFIX)/bin/bleconsole
 
 # the configuration file, if there is none yet
 install-conf:
@@ -98,15 +96,16 @@ install-sdp:
 	@echo "Next: systemctl daemon-reload && systemctl restart bluetooth"
 
 uninstall:
-	rm -f $(DESTDIR)$(PREFIX)/bin/btconsole $(DESTDIR)/usr/bin/btconsole $(DESTDIR)$(PREFIX)/bin/bleconsole $(DESTDIR)/usr/bin/bleconsole
+	rm -f $(DESTDIR)$(PREFIX)/bin/btconsole $(DESTDIR)/usr/bin/btconsole
 	rm -f $(DESTDIR)$(UNITDIR)/btconsole.service $(DESTDIR)$(UNITDIR)/bluetooth.service.d/btconsole-compat.conf
 	rm -f $(DESTDIR)/etc/init.d/btconsole $(DESTDIR)$(RUNIT_SVDIR)/btconsole/run $(DESTDIR)$(RUNIT_SVDIR)/btconsole/log/run
 
 # Unit tests (no Bluetooth needed).
-check: tests/kmsg-test tests/peers-test tests/access-test
+check: tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test
 	tests/kmsg-test
 	tests/peers-test
 	tests/access-test
+	tests/hosts-test
 
 tests/kmsg-test: tests/kmsg-test.c src/kmsg.c src/kmsg.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ tests/kmsg-test.c src/kmsg.c
@@ -115,11 +114,15 @@ tests/kmsg-test: tests/kmsg-test.c src/kmsg.c src/kmsg.h
 tests/access-test: tests/access-test.c src/access.c $(HDRS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $(LDFLAGS) -o $@ tests/access-test.c src/access.c
 
+# the client's hosts file (tests/hosts-test.c)
+tests/hosts-test: tests/hosts-test.c src/hosts.c src/hosts.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $(LDFLAGS) -o $@ tests/hosts-test.c src/hosts.c
+
 # the peer table against a fake loop and backend (tests/peers-test.c)
 tests/peers-test: tests/peers-test.c src/peers.c $(HDRS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $(LDFLAGS) -o $@ tests/peers-test.c src/peers.c
 
 clean:
-	rm -f btconsole bleconsole btconsole.service.tmp tests/kmsg-test tests/peers-test tests/access-test
+	rm -f btconsole btconsole.service.tmp tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test
 
 .PHONY: all check install install-bin install-conf install-systemd install-procd install-openrc install-sysvinit install-runit install-sdp uninstall clean

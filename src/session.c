@@ -381,7 +381,7 @@ static void split_command(char *s, char **argv, int max)
 #define KMSG_UNSAFE_MS	200	/* how long a line waits for the output to end a sequence */
 
 /*
- * A Bluetooth LE credit-based channel (bleconsole's L2CAP channel) refuses any one write longer
+ * A Bluetooth LE credit-based channel (the client's L2CAP channel) refuses any one write longer
  * than the far end's MTU with EMSGSIZE, stream socket or not: everything to the link goes in
  * pieces no longer than that.
  */

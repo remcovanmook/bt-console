@@ -9,7 +9,7 @@ int enrol_remove(const char *address);
 int enrol_session(int sk, const char *peer);
 int passkey_main(int argc, char **argv);
 
-/* devices.c; weak: bleconsole links enrol.c without it */
+/* devices.c; weak, so that what links enrol.c needs no D-Bus */
 int bonded_devices(char addrs[][18], char names[][128], int max) __attribute__((weak));
 
 #endif

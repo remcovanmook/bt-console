@@ -16,4 +16,4 @@ pwsh ./btconsole-install.ps1
 
 The installer picks this machine's build from the release and checks it against the SHA-256 it carries before installing it. It needs bash and openssl; on OpenWrt `opkg install bash openssl-util`, on Alpine `apk add bash openssl`. The [README](https://github.com/@REPO@#readme) covers pairing and connecting.
 
-The other files are what the installer fetches, packages (`.deb`, `.rpm`, Alpine `.apk`), and the source. Each installs `btconsole` and `bleconsole`. The Linux binaries are static (musl, with basu linked in). The Windows client isn't code-signed yet, so Smart App Control blocks it.
+The other files are what the installer fetches, packages (`.deb`, `.rpm`, Alpine `.apk`), and the source. Each installs `btconsole`. The Linux binaries are static (musl, with basu linked in). The Windows client isn't code-signed yet, so Smart App Control blocks it.

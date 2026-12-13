@@ -12,6 +12,7 @@
 #define _GNU_SOURCE
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -154,57 +155,63 @@ const struct ble_profile *ble_profile_for_service(const char *uuid)
 
 /* ---- the channel ---- */
 
-int gatt_connect(const bdaddr_t *src, const char *dst, int random)
+int ble_connect_start(const bdaddr_t *src, const char *dst, int random, unsigned psm)
 {
-	const char *test = getenv("BLECONSOLE_ATT_SOCKET");
+	const char *test = getenv(psm ? "BTCONSOLE_COC_SOCKET" : "BTCONSOLE_ATT_SOCKET");
+	struct bt_security sec = { .level = psm ? BT_SECURITY_MEDIUM : BT_SECURITY_LOW };
+	int type = psm ? SOCK_STREAM : SOCK_SEQPACKET;
 	struct sockaddr_l2 a;
-	struct bt_security sec = { .level = BT_SECURITY_LOW };
-	struct timeval wait = { .tv_sec = GATT_CONNECT_TIMEOUT };
 	int fd, e;
 
 	if (test) {
 		struct sockaddr_un un = { .sun_family = AF_UNIX };
 
 		snprintf(un.sun_path, sizeof(un.sun_path), "%s", test);
-		fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+		fd = socket(AF_UNIX, type | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
 		if (fd < 0)
 			return -errno;
 		if (connect(fd, (struct sockaddr *)&un, sizeof(un)) < 0)
 			goto fail;
 		return fd;
 	}
-
-	fd = socket(AF_BLUETOOTH, SOCK_SEQPACKET | SOCK_CLOEXEC, BTPROTO_L2CAP);
+	fd = socket(AF_BLUETOOTH, type | SOCK_CLOEXEC | SOCK_NONBLOCK, BTPROTO_L2CAP);
 	if (fd < 0)
 		return -errno;
 	memset(&a, 0, sizeof(a));
 	a.l2_family = AF_BLUETOOTH;
-	a.l2_cid = htole16(L2CAP_CID_ATT);
 	a.l2_bdaddr_type = BDADDR_LE_PUBLIC;
+	if (!psm)
+		a.l2_cid = htole16(L2CAP_CID_ATT);
 	if (src)
 		a.l2_bdaddr = *src;
 	if (bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0)
 		goto fail;
 	setsockopt(fd, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec));
+	a.l2_psm = htole16(psm);
 	a.l2_bdaddr_type = random ? BDADDR_LE_RANDOM : BDADDR_LE_PUBLIC;
 	if (str2ba(dst, &a.l2_bdaddr) < 0) {
 		errno = EINVAL;
 		goto fail;
 	}
-	/* The kernel waits 30 to 45 s for the device's advertisement; nobody at a prompt does. */
-	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &wait, sizeof(wait));
-	if (connect(fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
-		if (errno == EINPROGRESS || errno == EAGAIN)
-			errno = ETIMEDOUT;	/* how a connect that ran into SO_SNDTIMEO ends */
+	if (connect(fd, (struct sockaddr *)&a, sizeof(a)) < 0 && errno != EINPROGRESS)
 		goto fail;
-	}
-	wait.tv_sec = 0;
-	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &wait, sizeof(wait));
 	return fd;
 fail:
 	e = errno;
 	close(fd);
 	return -e;
+}
+
+int ble_connect_finish(int fd)
+{
+	socklen_t len = sizeof(int);
+	int e = 0;
+
+	if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &len) < 0)
+		return -errno;
+	if (e)
+		return -e;
+	return fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK) < 0 ? -errno : 0;
 }
 
 int gatt_encrypt(struct gatt *g)
@@ -224,57 +231,6 @@ int gatt_encrypt(struct gatt *g)
 		return -1;
 	}
 	return 0;
-}
-
-int ble_channel_connect(const bdaddr_t *src, const char *dst, int random, unsigned psm)
-{
-	const char *test = getenv("BLECONSOLE_COC_SOCKET");
-	struct bt_security sec = { .level = BT_SECURITY_MEDIUM };
-	struct timeval wait = { .tv_sec = GATT_CONNECT_TIMEOUT };
-	struct sockaddr_l2 a;
-	int fd, e;
-
-	if (test) {
-		struct sockaddr_un un = { .sun_family = AF_UNIX };
-
-		snprintf(un.sun_path, sizeof(un.sun_path), "%s", test);
-		fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-		if (fd < 0)
-			return -errno;
-		if (connect(fd, (struct sockaddr *)&un, sizeof(un)) < 0)
-			goto fail;
-		return fd;
-	}
-	fd = socket(AF_BLUETOOTH, SOCK_STREAM | SOCK_CLOEXEC, BTPROTO_L2CAP);
-	if (fd < 0)
-		return -errno;
-	memset(&a, 0, sizeof(a));
-	a.l2_family = AF_BLUETOOTH;
-	a.l2_bdaddr_type = BDADDR_LE_PUBLIC;
-	if (src)
-		a.l2_bdaddr = *src;
-	if (bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0)
-		goto fail;
-	setsockopt(fd, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec));
-	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &wait, sizeof(wait));
-	a.l2_psm = htole16(psm);
-	a.l2_bdaddr_type = random ? BDADDR_LE_RANDOM : BDADDR_LE_PUBLIC;
-	if (str2ba(dst, &a.l2_bdaddr) < 0) {
-		errno = EINVAL;
-		goto fail;
-	}
-	if (connect(fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
-		if (errno == EINPROGRESS || errno == EAGAIN)
-			errno = ETIMEDOUT;
-		goto fail;
-	}
-	wait.tv_sec = 0;
-	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &wait, sizeof(wait));
-	return fd;
-fail:
-	e = errno;
-	close(fd);
-	return -e;
 }
 
 static void set_err(struct gatt *g, const char *fmt, ...)
@@ -738,6 +694,11 @@ int gatt_setup(struct gatt *g, const struct gatt_want *want)
 				snprintf(g->profile, sizeof(g->profile), "%s", p->name);
 				return 0;
 			}
+		}
+		if (w && nt && want->probe) {
+			/* found, and left alone: gatt_setup again without probe subscribes */
+			snprintf(g->profile, sizeof(g->profile), "%s", p->name);
+			return 0;
 		}
 		if (w && nt)
 			return use(g, s, chrs, nc, w, nt, p->name, p->flags, want);

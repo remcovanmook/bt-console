@@ -5,10 +5,8 @@ dist/
 build/
 release/
 /macos/.Info.plist
-/bleconsole
-/macos/bleconsole
-/macos/.bleconsole.plist
-/tests/kmsg-test
+/macos/tests/kmsg-test
 /tests/kmsg-test.dSYM
 /tests/peers-test
 /tests/access-test
+/tests/hosts-test

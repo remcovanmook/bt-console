@@ -9,6 +9,6 @@
 	<key>CFBundleShortVersionString</key>
 	<string>@VERSION@</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>btconsole opens an RFCOMM channel to a Bluetooth serial console.</string>
+	<string>btconsole connects to a Bluetooth serial console, over RFCOMM or Bluetooth Low Energy.</string>
 </dict>
 </plist>
