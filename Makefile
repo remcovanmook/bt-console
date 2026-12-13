@@ -9,6 +9,8 @@ CFLAGS    ?= -O2 -g
 LDFLAGS   ?= -static
 # "override": these stay when CFLAGS is given on the command line (make CFLAGS=-Os).
 override CFLAGS += -Wall -Wextra -Wno-unused-parameter -DVERSION='"$(VERSION)"'
+# where the binary looks for btconsole.conf, access and passkey: where install-conf puts them
+override CFLAGS += -DSYSCONFDIR='"$(SYSCONFDIR)"'
 # bluetoothd's D-Bus (the daemon's bluetoothd backend, btconsole devices, connecting by name,
 # btconsole scan) goes through sd-bus, from basu (sd-bus without systemd), built by tools/basu.sh
 # into BASU and linked in statically. Where there is no bluetoothd or no system bus, btconsole
@@ -61,7 +63,7 @@ install-systemd: install-bin
 	install -D -m 644 btconsole.service.tmp $(DESTDIR)$(UNITDIR)/btconsole.service
 	rm -f btconsole.service.tmp
 	@echo "Next: systemctl daemon-reload && systemctl enable --now btconsole"
-	@echo "Options: $(SYSCONFDIR)/btconsole/btconsole.conf; with bluetoothd, for macOS clients' SDP record: make install-sdp"
+	@echo "Options: $(SYSCONFDIR)/btconsole/btconsole.conf; with bluetoothd, for RFCOMM programs that look the channel up (SDP): make install-sdp"
 
 # OpenWrt keeps its programs in /usr/bin.
 install-procd: PREFIX = /usr
@@ -91,8 +93,14 @@ install-runit: install-bin
 	@echo "Next: ln -s $(RUNIT_SVDIR)/btconsole /var/service/   (Void; Artix: /run/runit/service/)"
 
 # bluetoothd --compat opens the local SDP socket btconsole publishes its Serial Port record on.
+# bluetoothd's path is this system's: Debian's libexec, Arch's lib, ...
+BLUETOOTHD ?= $(shell for p in /usr/libexec/bluetooth/bluetoothd /usr/lib/bluetooth/bluetoothd /usr/sbin/bluetoothd; do \
+		[ -x $$p ] && echo $$p && break; done)
 install-sdp:
-	install -D -m 644 init/systemd/bluetooth-compat.conf $(DESTDIR)$(UNITDIR)/bluetooth.service.d/btconsole-compat.conf
+	sed 's|/usr/libexec/bluetooth/bluetoothd|$(or $(BLUETOOTHD),/usr/libexec/bluetooth/bluetoothd)|' \
+		init/systemd/bluetooth-compat.conf > bluetooth-compat.conf.tmp
+	install -D -m 644 bluetooth-compat.conf.tmp $(DESTDIR)$(UNITDIR)/bluetooth.service.d/btconsole-compat.conf
+	rm -f bluetooth-compat.conf.tmp
 	@echo "Next: systemctl daemon-reload && systemctl restart bluetooth"
 
 uninstall:
@@ -123,6 +131,6 @@ tests/peers-test: tests/peers-test.c src/peers.c $(HDRS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $(LDFLAGS) -o $@ tests/peers-test.c src/peers.c
 
 clean:
-	rm -f btconsole btconsole.service.tmp tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test
+	rm -f btconsole btconsole.service.tmp bluetooth-compat.conf.tmp tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test
 
 .PHONY: all check install install-bin install-conf install-systemd install-procd install-openrc install-sysvinit install-runit install-sdp uninstall clean

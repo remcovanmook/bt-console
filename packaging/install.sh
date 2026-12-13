@@ -205,7 +205,13 @@ rm -f "$blebin"	# a release before btconsole did both
 case $init in
 systemd)
 	put_path "$tmp/systemd/btconsole.service" $SYSTEMD_DIR/btconsole.service 644
-	[ $sdp = 1 ] && put "$tmp/systemd/bluetooth-compat.conf" $SYSTEMD_DIR/bluetooth.service.d/btconsole-compat.conf 644
+	if [ $sdp = 1 ]; then	# with bluetoothd's path here (Debian's libexec, Arch's lib, ...)
+		btd=$(for p in /usr/libexec/bluetooth/bluetoothd /usr/lib/bluetooth/bluetoothd /usr/sbin/bluetoothd; do
+			[ -x "$p" ] && echo "$p" && break; done)
+		sed "s|/usr/libexec/bluetooth/bluetoothd|${btd:-/usr/libexec/bluetooth/bluetoothd}|" \
+			"$tmp/systemd/bluetooth-compat.conf" > "$tmp/.f"
+		put "$tmp/.f" $SYSTEMD_DIR/bluetooth.service.d/btconsole-compat.conf 644
+	fi
 	systemctl daemon-reload ;;
 procd)
 	put_path "$tmp/openwrt/btconsole.init" /etc/init.d/btconsole 755

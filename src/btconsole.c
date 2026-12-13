@@ -919,7 +919,9 @@ static int forwards_connect(struct target *t, struct extra *x, int le, int from,
 		return forward_connect(t->le, t->le_random ? 2 : 1, t->who, src, DEFAULT_FORWARD_LE_PSM, console);
 	if (!t->h.classic[0]) {
 		fprintf(stderr, "btconsole: %s: no classic address known; forwarding needs one%s\r\n", t->who,
-			console ? ": the console goes on without it" : "");
+			console && !x->nrf ? ": the console goes on without it" : "");
+		if (x->nrf)	/* -R can't be had: btconsole fails, console or not */
+			exit(1);
 		return 2;
 	}
 	return forward_connect(t->h.classic, 0, t->who, src, x->psm, console);

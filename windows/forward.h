@@ -33,7 +33,8 @@ void fwd_reverse(const struct fwd_spec *f, int n);
 int fwd_listen(struct fwd_listener *ls, int n);
 
 /* The control channel to the box at ADDRESS, RFCOMM CHANNEL, and the listeners' threads. CONSOLE: beside a
- * console, which goes on when the forwards stop. 0, or 1 (said why). */
+ * console, which goes on when the forwards stop. 0, or 1 (said why). With -R, a control channel that can't
+ * be opened ends btconsole with exit 1, console or not. */
 int fwd_start(BTH_ADDR address, const char *name, int channel, int console);
 
 /* "127.0.0.1:PORT -> NAME port REMOTE/PROTO" on stderr for each; with PORTS_TO_STDOUT the ports on stdout too. */

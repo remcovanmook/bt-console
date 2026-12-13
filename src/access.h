@@ -8,8 +8,12 @@
  * The access list: which paired device gets which console, on top of pairing (access.c).
  * No file: every paired device gets the session as before.
  */
+/* make SYSCONFDIR=... passes it, for the binary to look where make install puts the files */
+#ifndef SYSCONFDIR
+#define SYSCONFDIR	"/etc"
+#endif
 #ifndef CONF_DIR
-#define CONF_DIR	"/etc/btconsole"
+#define CONF_DIR	SYSCONFDIR "/btconsole"
 #endif
 #define ACCESS_FILE	CONF_DIR "/access"
 
