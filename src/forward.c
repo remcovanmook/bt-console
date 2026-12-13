@@ -1337,7 +1337,10 @@ static void answer_timeout(void *ud)
 	struct fwd *c = ud;
 
 	c->timer = 0;
-	note(c, "no answer from %s within %d s", box_name, REQ_MS / 1000);
+	if (c->st == S_CONNECTING)
+		note(c, "the data channel didn't open within %d s", REQ_MS / 1000);
+	else
+		note(c, "no answer from %s within %d s", box_name, REQ_MS / 1000);
 	fwd_close(c);
 }
 
