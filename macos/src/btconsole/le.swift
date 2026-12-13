@@ -327,8 +327,9 @@ final class LELink: NSObject, CBPeripheralDelegate, StreamDelegate, Link {
         for s in services { p.discoverCharacteristics(nil, for: s) }
     }
 
+    // Counted only for a service of the current list: one from before didModifyServices is stale.
     func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
-        guard !over, pendingServices > 0 else { return }
+        guard !over, pendingServices > 0, p.services?.contains(where: { $0 === service }) == true else { return }
         pendingServices -= 1
         if pendingServices == 0 { choose(p) }
     }
@@ -338,6 +339,7 @@ final class LELink: NSObject, CBPeripheralDelegate, StreamDelegate, Link {
     func peripheral(_ p: CBPeripheral, didModifyServices invalidated: [CBService]) {
         guard !over, !ready else { return }
         dbg("ble: its services changed: looking again")
+        pendingServices = 0
         p.discoverServices(nil)
     }
 

@@ -148,7 +148,9 @@ final class Race {
             return
         }
         let leFirst = last.map { $0 != .rfcomm } ?? (le.id != nil)
-        let head = ms[leFirst ? .l2cap : .rfcomm] ?? 1200
+        // half as long again as the first's smoothed time to connect, at least 500 ms: the usual spread above
+        // the average doesn't start the second for nothing
+        let head = ms[leFirst ? .l2cap : .rfcomm].map { max($0 * 3 / 2, 500) } ?? 1200
         trace("\(leFirst ? "l2cap" : "rfcomm") first, the other after \(head) ms" + (last != nil ? " (last time: \(last!.rawValue))" : ""))
         leFirst ? startLE() : startRF()
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(head)) { [self] in

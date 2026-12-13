@@ -8,7 +8,6 @@ Work that is designed but not built. [DESIGN.md](DESIGN.md) describes what is.
 
 - **Only transports that are paired should race.** An attempt on a transport that isn't paired yet can make the OS ask to pair. Linux can't tell from bluetoothd which transport a device is bonded over (without the experimental bearer interfaces), so its client races any box with a public address over both.
 - **The same box over both on macOS:** CoreBluetooth gives no LE address, so the client finds the box's LE side by its name. The server could put its address in the pong and the link report (`addr=`), for the client to match on.
-- **Which transport to pair over first:** one pairing gives keys for both (cross-transport key derivation), but how reliably each OS derives the other key, either way round, isn't known yet. Test both orders on Linux, macOS and Windows, and say in the README which to use.
 - **A box that connected back to the client** (bluetoothd's auto-connect after an LE session, `PreferredBearer=last-used`) holds an LE link the client then can't open its own over (`EBUSY` on Linux). The server's policies have to prevent it.
 
 ## Port forwarding: the rest

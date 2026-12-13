@@ -65,6 +65,7 @@
 
 #define SCAN_SECONDS	8
 #define HEAD_START_MS	1200	/* before the second transport starts, with no history */
+#define HEAD_MIN_MS		500	/* the least head start, after a fast connection */
 
 static void usage(FILE *f)
 {
@@ -673,8 +674,13 @@ static int race(const struct target *t, struct conn *c, int modes)
 		first = !strcmp(t->h.last, "rfcomm") ? RFCOMM : t->h.last[0] || t->h.le[0] ? L2CAP : RFCOMM;
 	else
 		first = r.on ? RFCOMM : L2CAP;
+	/*
+	 * The head start: half as long again as the first's smoothed time to connect, at least
+	 * HEAD_MIN_MS, so that the usual spread above the average doesn't start the second for nothing.
+	 */
 	head = first == RFCOMM ? t->h.rfcomm_ms : t->h.l2cap_ms;
-	second_at = t0 + (head > 0 ? head : HEAD_START_MS);
+	head = head > 0 ? (head * 3 / 2 > HEAD_MIN_MS ? head * 3 / 2 : HEAD_MIN_MS) : HEAD_START_MS;
+	second_at = t0 + head;
 	if (r.on && l.on)
 		trace(t, "%s first, the other after %ld ms", first == RFCOMM ? "rfcomm" : "le", second_at - t0);
 	if (first == RFCOMM)
@@ -787,6 +793,14 @@ static void remember(struct target *t, const struct conn *c)
 		snprintf(h->le, sizeof(h->le), "%s", t->le);
 		h->le_random = t->le_random;
 	}
+	/*
+	 * A btconsole box found over LE, at a public address: that is its classic address too, so the
+	 * next connection races RFCOMM as well. Its L2CAP channel or its service say it is one; a
+	 * serial adapter has neither.
+	 */
+	if (!h->classic[0] && !t->le_random && is_address(t->le) &&
+	    (c->how == L2CAP || (c->how == GATT && !strcmp(c->g.profile, BLE_SERVE_PROFILE))))
+		snprintf(h->classic, sizeof(h->classic), "%.17s", t->le);
 	if (c->how == GATT && !h->profile[0] && strcmp(c->g.profile, BLE_SERVE_PROFILE) &&
 	    ble_profile_named(c->g.profile))
 		snprintf(h->profile, sizeof(h->profile), "%s", c->g.profile);
