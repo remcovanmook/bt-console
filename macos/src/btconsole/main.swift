@@ -701,13 +701,16 @@ var race: Race?
 var forwarder: Forwarder?
 var forwardSDP: RFCOMMLink?
 let forwardLEPSM = 0xc5
+// -N: over LE where the box's L2CAP channel has worked before (or --no-rfcomm), as the console's race would go
+let forwardOverLE = mode == .forward && !noBLE && !leOnly && (target.le != nil || !target.scanNames.isEmpty) &&
+    (noRFCOMM || target.last == .l2cap || target.classic == nil)
 if !forwardSpecs.isEmpty {
-    if mode == .forward && target.classic == nil { fail("btconsole: -N: no Bluetooth address known for \"\(who)\" (btconsole --list)") }
+    if mode == .forward && !forwardOverLE && target.classic == nil { fail("btconsole: -N: no Bluetooth address known for \"\(who)\" (btconsole --list)") }
     forwarder = Forwarder(name: who, withConsole: mode != .forward)
     signal(SIGPIPE, SIG_IGN)
     forwarder!.listen(forwardSpecs)
 }
-// The forwards' channels over the console's link: LE if it won the race, else RFCOMM (-N: RFCOMM)
+// The forwards' channels over the console's link: LE if it won the race, else RFCOMM
 func startForwards(over link: Link?) {
     guard let f = forwarder else { return }
     if let le = link as? LELink {
@@ -726,7 +729,24 @@ func startForwards(over link: Link?) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { f.start(over: RFCOMMOpener(dev), control: forwardChannel) }
     }
 }
-if mode == .forward {
+if mode == .forward && forwardOverLE {
+    let l = LELink(id: target.le, names: target.scanNames, opts: leOpts, useChannel: true, useService: false)
+    l.linkOnly = true
+    l.found = { id, name in
+        target.le = id
+        if let e = target.entry { saveHost(e, comment: name) { $0["le"] = id.uuidString } }
+    }
+    l.onClosed = { fail("btconsole: the LE link to \(who) dropped", 1) }
+    DispatchQueue.main.async {
+        l.open { o in
+            switch o {
+            case .open: startForwards(over: l)
+            case .noChannel(let why), .failed(let why): fail("btconsole: -N: no LE link to \(who): \(why)", 1)
+            }
+        }
+    }
+    RunLoop.main.run()
+} else if mode == .forward {
     DispatchQueue.main.async { startForwards(over: nil) }
     RunLoop.main.run()
 }

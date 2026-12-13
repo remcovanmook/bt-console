@@ -200,6 +200,7 @@ final class LELink: NSObject, CBPeripheralDelegate, StreamDelegate, Link {
     var found: ((UUID, String) -> Void)?         // found in a scan: its ID and name
     var peripheral: CBPeripheral?                // a strong reference: CoreBluetooth keeps none
     var otherChannel: ((CBL2CAPChannel?, Error?) -> Void)?   // once open: another L2CAP channel opened (forwards)
+    var linkOnly = false                         // open once the PSM is read (macOS has paired), no console channel: -N
     var name = ""
     var connectStart = Date()                    // the connect, after a scan
     private var outcome: ((Outcome) -> Void)?
@@ -526,6 +527,13 @@ final class LELink: NSObject, CBPeripheralDelegate, StreamDelegate, Link {
                 return
             }
             let psm = UInt16(v[0]) | UInt16(v[1]) << 8
+            if linkOnly {
+                dbg("ble: the link, for the forwards")
+                transport = .l2cap
+                ready = true
+                report(.open)
+                return
+            }
             dbg("ble: L2CAP channel on PSM \(psm)")
             p.openL2CAPChannel(CBL2CAPPSM(psm))
             return
