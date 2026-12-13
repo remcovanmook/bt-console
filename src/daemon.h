@@ -14,6 +14,8 @@
 
 #define DEFAULT_CHANNEL		22
 #define DEFAULT_PSM		0xc3
+#define ADV_MIN_MS		100	/* the LE advertising interval: a client's connection waits for one */
+#define ADV_MAX_MS		150
 #define DEFAULT_MAX_SESSIONS	8
 #define MAX_SESSIONS_LIMIT	1000
 

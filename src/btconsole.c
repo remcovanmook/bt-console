@@ -670,9 +670,13 @@ static int race(const struct target *t, struct conn *c, int modes)
 	if (!r.on && !l.on)
 		return -1;
 
-	/* the expected winner first: the last one, else the L2CAP channel where the box is known over LE */
+	/*
+	 * The L2CAP channel first, the quicker one, where it has won before or, with no history, where
+	 * the box is known over LE; RFCOMM first only where it alone has won. Not the last winner:
+	 * the one started first nearly always wins, so that would keep whichever happened to.
+	 */
 	if (r.on && l.on)
-		first = !strcmp(t->h.last, "rfcomm") ? RFCOMM : t->h.last[0] || t->h.le[0] ? L2CAP : RFCOMM;
+		first = t->h.l2cap_ms > 0 || (!t->h.last[0] && t->h.le[0]) ? L2CAP : RFCOMM;
 	else
 		first = r.on ? RFCOMM : L2CAP;
 	/*

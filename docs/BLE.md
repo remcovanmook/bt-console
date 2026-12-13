@@ -72,6 +72,8 @@ btconsole --dmesg nanopi        # a server run with --kmsg: the buffered kernel 
 - **Under bluetoothd,** it registers the Nordic UART Service with bluetoothd and advertises it under the box's name.
 - **On the [own backend](../README.md#without-bluez),** its own GATT server has the service, and it advertises itself. Each connection's ATT is handled on its own, so notifications go only to the device they're for.
 
+Either way it advertises every 100 to 150 ms, not every 1.28 s as bluetoothd and the kernel would: a client's connection waits for an advertisement. A kernel before 5.11 has no way to set the interval, and the own backend then advertises at the kernel's.
+
 **Pairing:** `sudo btconsole pairing --now` opens pairing mode, `btconsole devices` lists and removes devices. Both characteristics need an encrypted link, and a device that isn't bonded is refused. Pair from the client:
 
 - **Linux:** `btconsole --encrypt NAME` during pairing mode (over LE), or pair in bluetoothctl.

@@ -754,6 +754,22 @@ static int get_adv_discoverable(sd_bus *b, const char *path, const char *iface, 
 	return sd_bus_message_append(reply, "b", pair_ble);
 }
 
+/*
+ * Every 100 to 150 ms, not bluetoothd's 1.28 s: a client's LE connection waits for an
+ * advertisement, and the console is for a person waiting at a prompt.
+ */
+static int get_adv_min(sd_bus *b, const char *path, const char *iface, const char *prop, sd_bus_message *reply,
+		       void *ud, sd_bus_error *err)
+{
+	return sd_bus_message_append(reply, "u", ADV_MIN_MS);
+}
+
+static int get_adv_max(sd_bus *b, const char *path, const char *iface, const char *prop, sd_bus_message *reply,
+		       void *ud, sd_bus_error *err)
+{
+	return sd_bus_message_append(reply, "u", ADV_MAX_MS);
+}
+
 static int get_adv_name(sd_bus *b, const char *path, const char *iface, const char *prop, sd_bus_message *reply,
 			void *ud, sd_bus_error *err)
 {
@@ -766,6 +782,8 @@ static const sd_bus_vtable adv_vtable[] = {
 	SD_BUS_PROPERTY("ServiceUUIDs", "as", get_adv_uuids, 0, SD_BUS_VTABLE_PROPERTY_CONST),
 	SD_BUS_PROPERTY("Includes", "as", get_adv_includes, 0, SD_BUS_VTABLE_PROPERTY_CONST),
 	SD_BUS_PROPERTY("Discoverable", "b", get_adv_discoverable, 0, 0),
+	SD_BUS_PROPERTY("MinInterval", "u", get_adv_min, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+	SD_BUS_PROPERTY("MaxInterval", "u", get_adv_max, 0, SD_BUS_VTABLE_PROPERTY_CONST),
 	SD_BUS_METHOD("Release", "", "", method_ok, 0),
 	SD_BUS_VTABLE_END
 };
@@ -778,6 +796,8 @@ static const sd_bus_vtable adv_named_vtable[] = {
 	SD_BUS_PROPERTY("Includes", "as", get_adv_includes, 0, SD_BUS_VTABLE_PROPERTY_CONST),
 	SD_BUS_PROPERTY("LocalName", "s", get_adv_name, 0, SD_BUS_VTABLE_PROPERTY_CONST),
 	SD_BUS_PROPERTY("Discoverable", "b", get_adv_discoverable, 0, 0),
+	SD_BUS_PROPERTY("MinInterval", "u", get_adv_min, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+	SD_BUS_PROPERTY("MaxInterval", "u", get_adv_max, 0, SD_BUS_VTABLE_PROPERTY_CONST),
 	SD_BUS_METHOD("Release", "", "", method_ok, 0),
 	SD_BUS_VTABLE_END
 };

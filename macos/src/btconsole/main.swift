@@ -123,8 +123,8 @@ func remember(_ link: Link, _ ms: Int, raced: Bool) {
 
 // ---- the race ----
 
-// RFCOMM and the L2CAP channel race: the expected winner (the last one, else the channel where the box's LE
-// ID is known, else RFCOMM) first, the other after a head start (half as long again as the first's usual
+// RFCOMM and the L2CAP channel race: the L2CAP channel first, the quicker one, where it has won before or,
+// with no history, where the box's LE ID is known (else RFCOMM first), the other after a head start (half as long again as the first's usual
 // time to connect, 0.25 to 0.75 s; 0.5 s without one) or at once when the first fails. The first open stream wins; the other is closed completely
 // before the winner is handed on. The GATT service (SERVICEOK) only once RFCOMM has failed or with none.
 final class Race {
@@ -147,7 +147,8 @@ final class Race {
             if rf != nil { startRF() } else { startLE() }
             return
         }
-        let leFirst = last.map { $0 != .rfcomm } ?? (le.id != nil)
+        // not the last winner: the one started first nearly always wins, so that would keep whichever happened to
+        let leFirst = ms[.l2cap] != nil || (last == nil && le.id != nil)
         // half as long again as the first's smoothed time to connect, 250 to 750 ms: it only keeps the second
         // off the radio while a quick first finishes; a slow first is no reason to wait longer for the other
         let head = ms[leFirst ? .l2cap : .rfcomm].map { min(max($0 * 3 / 2, 250), 750) } ?? 500
