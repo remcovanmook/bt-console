@@ -167,9 +167,11 @@ final class Forwarder: NSObject, IOBluetoothRFCOMMChannelDelegate {
         send(c.num != 0 ? "open \(c.id) \(s.proto) \(s.remote) \(c.num)" : "open \(c.id) \(s.proto) \(s.remote)")
         let id = c.id
         DispatchQueue.main.asyncAfter(deadline: .now() + answerTime) { [weak self] in
-            guard let self = self, c.id == id, c.state == .asked || c.state == .connecting else { return }
+            // the box's answer only: a channel it named and that waits to open, or is opening, is IOBluetooth's
+            // to complete or fail
+            guard let self = self, c.id == id, c.state == .asked else { return }
             say("\(c.label): no answer from \(self.name) within \(Int(answerTime)) s")
-            if c.state == .asked && c.channel != nil { self.idle(c) } else { self.forget(c) }
+            if c.channel != nil { self.idle(c) } else { self.forget(c) }
         }
     }
 
