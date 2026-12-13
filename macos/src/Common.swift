@@ -6,10 +6,12 @@ import Foundation
 func err(_ s: String) { FileHandle.standardError.write(s.data(using: .utf8)!) }
 func fail(_ msg: String, _ code: Int32 = 2) -> Never { restoreTerminal(); err(msg + "\n"); exit(code) }
 
-// -v, or BTCONSOLE_DEBUG in the environment: what it does, on stderr
+// -v: what happens (info); -vv, or BTCONSOLE_DEBUG in the environment: how (dbg); on stderr. Without either,
+// only what went wrong.
 var verbose = ProcessInfo.processInfo.environment["BTCONSOLE_DEBUG"] != nil
-    || ProcessInfo.processInfo.environment["BLECONSOLE_DEBUG"] != nil
-func dbg(_ m: @autoclosure () -> String) { if verbose { err("[btconsole] \(m())\r\n") } }
+    || ProcessInfo.processInfo.environment["BLECONSOLE_DEBUG"] != nil ? 2 : 0
+func info(_ s: String) { if verbose >= 1 { err(s) } }
+func dbg(_ m: @autoclosure () -> String) { if verbose >= 2 { err("[btconsole] \(m())\r\n") } }
 
 // ---- CSI sequences in the server's output (as src/term.c) ----
 
@@ -181,7 +183,7 @@ final class LinkWatch {
     func news(_ report: String?) {
         let (v, what, why) = linkVerdict(report.map { linkMerge(withReport(local), parseLink($0)) } ?? local)
         if v == .good {
-            if report != nil { FileHandle.standardError.write("[btconsole] link \(what)\r\n".data(using: .utf8)!) }
+            if report != nil { info("[btconsole] link \(what)\r\n") }
         } else if v.rawValue != shown {
             linkWarn(v, why)
         }

@@ -4,9 +4,9 @@
 
 ## What the box needs at runtime
 
-- **Kernel:** `CONFIG_BT`, `CONFIG_BT_BREDR`, `CONFIG_BT_RFCOMM`, and the driver for the controller (`CONFIG_BT_HCIBTUSB` for USB dongles, `CONFIG_BT_HCIUART_*` for on-board UART chips). Classic Bluetooth (BR/EDR) is required; BLE-only controllers can't do RFCOMM. `CONFIG_BT_RFCOMM_TTY` isn't needed.
+- **Kernel:** `CONFIG_BT` (HCI, the management socket and L2CAP), `CONFIG_BT_LE`, and the driver for the controller (`CONFIG_BT_HCIBTUSB` for USB dongles, `CONFIG_BT_HCIUART_*` for on-board UART chips). The crypto that pairing uses must be there in every case: `CONFIG_CRYPTO_ECDH` (P-256), `CONFIG_CRYPTO_AES` and `CONFIG_CRYPTO_CMAC`; without them the kernel can't do Secure Connections. `CONFIG_BT_RFCOMM` is optional: it carries the console over RFCOMM and forwarding on channel 23. Without it, serve with `no-rfcomm`, and clients connect over BLE. `CONFIG_BT_BREDR` is needed for RFCOMM, SDP, classic forwarding, and the classic key a BLE pairing derives. `CONFIG_BT_RFCOMM_TTY`, BNEP and HIDP aren't needed.
 - **BlueZ, optionally:** where `bluetoothd` runs, with the D-Bus system bus, btconsole works through it; where it doesn't, it owns the controller itself through the kernel's management socket ([the own backend](../README.md#without-bluez)). Either way the console's channels are the kernel's Bluetooth sockets.
-- **For the console over BLE:** `CONFIG_BT_LE`, a controller that does Low Energy, and with bluetoothd, BlueZ 5.62 or later.
+- **For the console over BLE:** a controller that does Low Energy, and with bluetoothd, BlueZ 5.62 or later.
 - **A getty or login** for sessions: the first of `agetty`, OpenWrt's `/usr/libexec/login.sh`, busybox `getty`, `/bin/login`.
 
 ## Building on the box

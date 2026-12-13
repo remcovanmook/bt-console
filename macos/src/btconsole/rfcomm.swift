@@ -125,7 +125,7 @@ final class RFCOMMLink: NSObject, IOBluetoothRFCOMMChannelDelegate, Link {
         guard done != nil, !over else { return }
         guard attempts < maxAttempts else { finish("\(why), \(attempts) times"); return }
         dbg("rfcomm: retrying: \(why)")
-        if announce { err("[btconsole] \(why); trying again\r\n") }
+        if announce { info("[btconsole] \(why); trying again\r\n") }
         attempt()
     }
 

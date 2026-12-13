@@ -171,7 +171,10 @@ int console_loop(const struct console_io *io, const char *no_output_hint)
 			n = io->recv(io->ud, buf, sizeof(buf));
 			if (n < 0) {
 				restore_tty();
-				fprintf(stderr, "\r\n[%s] connection closed\r\n", prog);
+				if (client_verbose)
+					fprintf(stderr, "\r\n[%s] connection closed\r\n", prog);
+				else
+					fprintf(stderr, "\r\n");
 				if (!received && no_output_hint)
 					fprintf(stderr, "  (%s)\n", no_output_hint);
 				return received || !no_output_hint ? 0 : 1;
@@ -210,7 +213,10 @@ int console_loop(const struct console_io *io, const char *no_output_hint)
 					if (c == '.') {
 						io->send(io->ud, out, o);
 						restore_tty();
-						fprintf(stderr, "\r\n[%s] closed\r\n", prog);
+						if (client_verbose)
+							fprintf(stderr, "\r\n[%s] closed\r\n", prog);
+						else
+							fprintf(stderr, "\r\n");
 						return 0;
 					}
 					if (c != '~')

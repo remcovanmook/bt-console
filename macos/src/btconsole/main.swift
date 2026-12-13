@@ -18,8 +18,8 @@
 // main run loop: IOBluetooth's callbacks and CoreBluetooth's.
 //
 // Bluetooth access (TCC) needs NSBluetoothAlwaysUsageDescription, so Info.plist is linked into the binary;
-// macOS asks once per terminal app that runs it. Build: make (see ../../Makefile). -v or BTCONSOLE_DEBUG=1
-// traces.
+// macOS asks once per terminal app that runs it. Build: make (see ../../Makefile). -v says what happens; -vv or
+// BTCONSOLE_DEBUG=1 traces.
 //
 // Terminal size (as in src/term.h): the server asks with CSI 18 t and turns on CSI ? 2048 h. We answer the
 // first and send the resize reports ourselves, so the size reaches the server whatever the terminal supports.
@@ -102,7 +102,7 @@ func resolve(_ who: String, leOnly: Bool) -> Target {
         if matches.count == 1, let d = matches.first, let a = d.addressString {
             t.classic = linuxAddress(a)
             known = d.name
-            err("[btconsole] \(who): \(d.name ?? "?") (\(t.classic!))\n")
+            info("[btconsole] \(who): \(d.name ?? "?") (\(t.classic!))\n")
             saveHost(t.entry!, comment: d.name ?? "") { $0["classic"] = t.classic }
         }
     }
@@ -244,7 +244,7 @@ func newRace(only: Transport? = nil, announce: Bool) -> Race {
     var rf: RFCOMMLink?, lel: LELink?
     let pairing = only == nil && !noRFCOMM && !leOnly && !noBLE && !pairedHere()
     if pairing {
-        err("[btconsole] \(target.name) isn't paired with this Mac: pairing over Bluetooth LE, through its service "
+        err("btconsole: \(target.name) isn't paired with this Mac: pairing over Bluetooth LE, through its service "
             + "(the box needs pairing mode open; macOS asks)\r\n")
     }
     if !pairing, (only.map { $0 == .rfcomm } ?? (!noRFCOMM && !leOnly)), let c = target.classic {
@@ -290,7 +290,7 @@ final class Session {
     init(_ link: Link) { self.link = link }
 
     func start() {
-        err("[btconsole] connected to \(target.name) over \(link.what); ~. to quit\r\n")
+        info("[btconsole] connected to \(target.name) over \(link.what); ~. to quit\r\n")
         watch.local = link.local
         link.onData = { [unowned self] in incoming($0) }
         link.onClosed = { [unowned self] in closed() }
@@ -308,7 +308,7 @@ final class Session {
         winchSource?.setEventHandler { [unowned self] in if mode2048, let r = sizeReport(48) { link.send(r) } }
         winchSource?.resume()
         startKeyboard(send: { [unowned self] in link.send($0) },
-                      quit: { [unowned self] in restoreTerminal(); err("\r\n[btconsole] closed\r\n"); end() },
+                      quit: { [unowned self] in restoreTerminal(); err(verbose >= 1 ? "\r\n[btconsole] closed\r\n" : "\r\n"); end() },
                       // the end of input: give what was sent a moment to go out
                       end: { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [unowned self] in end() } })
     }
@@ -337,7 +337,7 @@ final class Session {
     // The far end closed the channel, or the link dropped.
     func closed() {
         restoreTerminal()
-        err("\r\n[btconsole] connection closed\r\n")
+        err(verbose >= 1 ? "\r\n[btconsole] connection closed\r\n" : "\r\n")
         if !gotData {
             err("  (before any output: is this Mac paired with the box? Its log says why)\n")
             exit(1)
@@ -542,7 +542,8 @@ let usage = """
       -k, --dmesg          a btconsole server run with --kmsg: start with the kernel log it has buffered,
                            not only new messages
       --no-cr              don't send a CR on connecting
-      -v, --verbose        say which attempt started when, which won, and why (also: BTCONSOLE_DEBUG=1)
+      -v, --verbose        say what it connected to and how (-vv: which attempt started when, which won,
+                           and why; also BTCONSOLE_DEBUG=1)
     a BLE serial adapter (these imply --no-rfcomm):
       -p, --profile NAME   the adapter's kind (default: found by its services)
       --service UUID --write UUID --notify UUID
@@ -589,7 +590,8 @@ func value() -> String {
 while i < args.count {
     let a = args[i]
     switch a {
-    case "-v", "--verbose": verbose = true
+    case "-v", "--verbose": verbose += 1
+    case "-vv": verbose += 2
     case "-k", "--dmesg": dmesg = true
     case "--no-cr": sendCR = false
     case "--no-rfcomm": noRFCOMM = true
@@ -634,7 +636,7 @@ while i < args.count {
     }
     i += 1
 }
-if verbose { setenv("BTCONSOLE_DEBUG", "1", 1) }   // for forward.swift
+if verbose >= 2 { setenv("BTCONSOLE_DEBUG", "1", 1) }   // for forward.swift
 if !forwardSpecs.isEmpty {
     guard mode == .connect, !dmesg else { fail(usage) }
     mode = .forward
@@ -679,7 +681,7 @@ if mode == .forward {
         sdp.querySDP { status in
             dbg(String(format: "SDP query complete: 0x%08x", status))
             if status != kIOReturnSuccess {
-                err(String(format: "[btconsole] no SDP answer from %@ (0x%08x): trying anyway\n", who, status))
+                info(String(format: "[btconsole] no SDP answer from %@ (0x%08x): trying anyway\n", who, status))
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { forwarder.start() }   // not inside the callback
         }

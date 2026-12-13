@@ -85,6 +85,9 @@ void link_warn(int verdict, const char *why);
  * Says how the link is protected, or warns if it isn't, or only weakly; *SHOWN (start at -1) keeps
  * one warning of a kind from being repeated.
  */
+/* The clients' -v: 1 says what happens, 2 (-vv) how; 0 prints only what went wrong. */
+extern int client_verbose;
+
 void link_news(const char *prog, const struct link_info *local, const char *report, int *shown);
 
 /*

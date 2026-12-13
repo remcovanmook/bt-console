@@ -109,9 +109,9 @@ final class Forwarder: NSObject, IOBluetoothRFCOMMChannelDelegate {
             src.resume()
             l.source = src
             listeners.append(l)
-            say("127.0.0.1:\(s.local) -> \(name) port \(s.remote)/\(s.proto)")
+            if verbose >= 1 { say("127.0.0.1:\(s.local) -> \(name) port \(s.remote)/\(s.proto)") }
         }
-        say("forwarding until interrupted (^C); the box's access list says which ports it allows")
+        if verbose >= 1 { say("forwarding until interrupted (^C); the box's access list says which ports it allows") }
         Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [unowned self] _ in
             for c in self.chans where c.state == .relay && c.spec?.udp == true && !c.netEOF &&
                 Date().timeIntervalSince(c.last) >= udpIdle {
@@ -176,7 +176,7 @@ final class Forwarder: NSObject, IOBluetoothRFCOMMChannelDelegate {
             if let ch = ctl, !ch.isOpen() { controlDown("closed") }
             if Date().timeIntervalSince(heard) > 40 { controlDown("nothing from \(name) for 40 s") }
         }
-        say("connected to \(name)")
+        if verbose >= 1 { say("connected to \(name)") }
         for c in chans where c.state == .asked { ask(c) }
     }
 

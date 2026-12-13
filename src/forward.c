@@ -1439,7 +1439,8 @@ static void on_cc(int fd, short revents, void *ud)
 		}
 		cc_up = 1;
 		ev_set_events(fd, POLLIN);
-		say_client("connected to %s", box_name);
+		if (client_verbose)
+			say_client("connected to %s", box_name);
 		for (i = 0; i < FWD_MAX; i++)	/* what came meanwhile */
 			if (fw[i].used && fw[i].st == S_ASKED)
 				ask(&fw[i]);
@@ -1570,9 +1571,12 @@ int forward_client(const char *address, const char *name, const char *src, unsig
 		ls[nls].spec = f[i];
 		ev_add(fd, POLLIN, f[i].udp ? on_udp : on_tcp_accept, &ls[nls]);
 		nls++;
-		say_client("127.0.0.1:%d -> %s port %d/%s", f[i].local, name, f[i].remote, f[i].udp ? "udp" : "tcp");
+		if (client_verbose)
+			say_client("127.0.0.1:%d -> %s port %d/%s", f[i].local, name, f[i].remote,
+				   f[i].udp ? "udp" : "tcp");
 	}
-	say_client("forwarding until interrupted (^C); the box's access list says which ports it allows");
+	if (client_verbose)
+		say_client("forwarding until interrupted (^C); the box's access list says which ports it allows");
 	cc_open();
 	return ev_run() < 0 ? 1 : 0;
 }

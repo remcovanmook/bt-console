@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../src/link.h"
 #include "forward.h"
 
 #define Q_MAX		(256 * 1024)
@@ -739,7 +740,8 @@ int fwd_main(BTH_ADDR address, const char *name, int channel, struct fwd_listene
 				win_error(WSAGetLastError()));
 			return 1;
 		}
-		say("127.0.0.1:%d -> %s port %d/%s", ls[i].spec.local, name, ls[i].spec.remote, proto(&ls[i].spec));
+		if (client_verbose)
+			say("127.0.0.1:%d -> %s port %d/%s", ls[i].spec.local, name, ls[i].spec.remote, proto(&ls[i].spec));
 	}
 	ctl = bt_connect(box_channel, &i);
 	if (ctl == INVALID_SOCKET) {
@@ -747,9 +749,11 @@ int fwd_main(BTH_ADDR address, const char *name, int channel, struct fwd_listene
 		    i == WSAECONNREFUSED ? " (does it forward? btconsole serve --forward-channel)" : "");
 		return 1;
 	}
-	say("connected to %s", box_name);
+	if (client_verbose)
+		say("connected to %s", box_name);
 	CloseHandle(CreateThread(NULL, 0, ctl_reader, (void *)ctl, 0, NULL));
-	say("forwarding until interrupted (Ctrl-C); the box's access list says which ports it allows");
+	if (client_verbose)
+		say("forwarding until interrupted (Ctrl-C); the box's access list says which ports it allows");
 	for (i = 0; i < n; i++)
 		CloseHandle(CreateThread(NULL, 0, ls[i].spec.udp ? udp_listen : tcp_listen, &ls[i], 0, NULL));
 	Sleep(INFINITE);

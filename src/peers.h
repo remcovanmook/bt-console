@@ -18,7 +18,7 @@
 #define PEERS_MAX		64	/* devices with a link or a session at once */
 #define PEER_SESSIONS		16	/* sessions of one device */
 #define PEER_FORWARDS		32	/* forwarded connections of one device */
-#define CLASSIC_GRACE_MS	2000	/* a classic link with no session left is dropped after this */
+#define CLASSIC_IDLE_MS		30000	/* a classic link with no session left is dropped after this */
 
 /* Over which bearer a transport runs. */
 enum bearer transport_bearer(enum transport t);

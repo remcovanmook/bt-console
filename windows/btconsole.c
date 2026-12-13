@@ -50,14 +50,14 @@
 
 enum { T_RFCOMM = 1, T_GATT };
 
-static int verbose;
+static int verbose;	/* 1 (-v): what happens; 2 (-vv): how */
 static ULONGLONG t_start;
 
 static void vlog(const char *fmt, ...)
 {
 	va_list ap;
 
-	if (!verbose)
+	if (verbose < 2)
 		return;
 	fprintf(stderr, "[btconsole] %5llu ms: ", GetTickCount64() - t_start);
 	va_start(ap, fmt);
@@ -310,7 +310,7 @@ static void hosts_save(const struct host *h)
 	if (!done)
 		fprintf(t, "%s\n", out);
 	if (fclose(t) || !MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) {
-		fprintf(stderr, "[btconsole] couldn't write %s: %s\n", path, win_error((int)GetLastError()));
+		fprintf(stderr, "btconsole: couldn't write %s: %s\n", path, win_error((int)GetLastError()));
 		DeleteFileA(tmp);
 	}
 }
@@ -572,16 +572,19 @@ static int resolve(const char *who, const struct opts *o, struct target *t)
 		if (c >= 0) {
 			memcpy(t->h.classic, classic_dev[c].address, 18);
 			snprintf(t->h.comment, sizeof(t->h.comment), "%s", classic_dev[c].name);
-			fprintf(stderr, "[btconsole] %s: %s (%s), paired\n", who, classic_dev[c].name, classic_dev[c].address);
+			if (verbose)
+				fprintf(stderr, "[btconsole] %s: %s (%s), paired\n", who, classic_dev[c].name, classic_dev[c].address);
 		}
 		if (l >= 0) {
 			snprintf(t->h.le, sizeof(t->h.le), "%s", le_dev[l].address);
 			if (!t->h.comment[0])
 				snprintf(t->h.comment, sizeof(t->h.comment), "%s", le_dev[l].name);
-			fprintf(stderr, "[btconsole] %s: %s (%s), Bluetooth LE\n", who, le_dev[l].name, le_dev[l].address);
+			if (verbose)
+				fprintf(stderr, "[btconsole] %s: %s (%s), Bluetooth LE\n", who, le_dev[l].name, le_dev[l].address);
 		}
 		hosts_save(&t->h);
-		fprintf(stderr, "[btconsole] saved as \"%s\" in the hosts file\n", t->h.name);
+		if (verbose)
+			fprintf(stderr, "[btconsole] saved as \"%s\" in the hosts file\n", t->h.name);
 	}
 	/* The box's LE address is its public classic address: each finds the other. */
 	if (is_address(t->h.le))
@@ -948,7 +951,8 @@ static void usage(FILE *f)
 		   "  --no-cr              don't send a CR on connecting\n"
 		   "  --no-rfcomm          only the GATT service;  --no-ble: only RFCOMM\n"
 		   "  --no-channel         LE through the service only (the only way here)\n"
-		   "  -v, --verbose        say what is tried, when, and why it failed (also BTCONSOLE_DEBUG=1)\n"
+		   "  -v, --verbose        say what it connected to and how (-vv: what is tried, when, and why\n"
+		   "                       it failed; also BTCONSOLE_DEBUG=1)\n"
 		   "  -c, --count N        ping: N rounds (--all is taken, but here a box has one transport)\n"
 		   "options for LE only (imply --no-rfcomm):\n"
 		   "  -p, --profile NAME   the adapter's kind (default: found by its services)\n"
@@ -1040,7 +1044,9 @@ int main(int argc, char **argv)
 		else if (!strcmp(a, "-k") || !strcmp(a, "--dmesg"))
 			o.dmesg = 1;
 		else if (!strcmp(a, "-v") || !strcmp(a, "--verbose"))
-			verbose = 1;
+			verbose++;
+		else if (!strcmp(a, "-vv"))
+			verbose += 2;
 		else if (do_ping && (!strcmp(a, "-c") || !strcmp(a, "--count"))) {
 			if (++i >= argc || (count = atoi(argv[i])) < 1) {
 				fprintf(stderr, "btconsole: --count takes a number, 1 or more\n");
@@ -1123,8 +1129,9 @@ int main(int argc, char **argv)
 		return 2;
 	}
 	if (getenv("BTCONSOLE_DEBUG") || getenv("BLECONSOLE_DEBUG"))
-		verbose = wincon_debug = 1;
-	gatt_verbose = verbose;
+		verbose = 2;
+	wincon_debug = gatt_verbose = verbose >= 2;
+	client_verbose = verbose;
 	setvbuf(stdout, NULL, _IONBF, 0);
 	InitializeCriticalSection(&send_lock);
 	if (WSAStartup(MAKEWORD(2, 2), &wsa)) {
@@ -1160,7 +1167,9 @@ int main(int argc, char **argv)
 	if (tr < 0)
 		return 1;
 	remember(&t, tr, ms);
-	if (tr == T_RFCOMM)
+	if (!verbose)
+		;
+	else if (tr == T_RFCOMM)
 		fprintf(stderr, "[btconsole] connected to %s channel %d; ~. to quit\r\n", t.classic, t.channel);
 	else
 		fprintf(stderr, "[btconsole] connected to %s (%s, GATT %s); ~. to quit\r\n", link_dev->name,
@@ -1189,7 +1198,7 @@ int main(int argc, char **argv)
 	if (wincon_quit)	/* the input thread is exiting the process */
 		Sleep(INFINITE);
 	wincon_restore();
-	fprintf(stderr, "\r\n[btconsole] connection closed\r\n");
+	fprintf(stderr, verbose ? "\r\n[btconsole] connection closed\r\n" : "\r\n");
 	if (!received)
 		fprintf(stderr, tr == T_RFCOMM
 				? "  (before any output: is this computer paired with the server? Its log says why)\n"

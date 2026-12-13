@@ -15,6 +15,7 @@ struct plink {
 	int index;		/* the adapter, -1: not known */
 	int central;		/* LE: the box is central (it connected out); -1: not known */
 	int dropping;		/* the daemon asked to disconnect it */
+	int used;		/* classic: a session or forward has run on it */
 	long since;
 	unsigned timer;		/* the idle policy's */
 };
@@ -127,22 +128,44 @@ static void idle_fire(void *ud)
 	l->timer = 0;
 	if (!l->up || l->dropping || sessions_on_bearer(p, BEARER_CLASSIC))
 		return;
-	logmsg("%s: no session or forward on its classic link for %d s: dropping it", p->addr, CLASSIC_GRACE_MS / 1000);
+	logmsg("%s: no session or forward on its classic link for %d s: dropping it", p->addr, CLASSIC_IDLE_MS / 1000);
 	l->dropping = 1;
 	env.disconnect(l->index, p->addr, BEARER_CLASSIC);
 }
 
 /*
  * Drop a classic link nobody uses: called when a session over it ends, so a link no session
- * ever used (a pairing, another device's profile under bluetoothd) is left alone.
+ * ever used (a pairing, another device's profile under bluetoothd) is left alone. Not soon:
+ * a client that runs again reuses the link, and a drop while it opens RFCOMM cuts it off. The
+ * link that matters, one macOS keeps up with ATT on it, goes when the device connects over LE
+ * (peers_link_up).
  */
 static void schedule_idle(struct peer *p)
 {
 	struct plink *l = &p->link[BEARER_CLASSIC];
 
 	cancel_idle(l);
+	l->used = 1;
 	if (l->up && !l->dropping && !sessions_on_bearer(p, BEARER_CLASSIC))
-		l->timer = ev_after(CLASSIC_GRACE_MS, idle_fire, p);
+		l->timer = ev_after(CLASSIC_IDLE_MS, idle_fire, p);
+}
+
+/*
+ * A device that connects over LE while its classic link idles after a session: macOS keeps ATT
+ * on that link, and would run GATT over it instead of over LE, where there is no LE
+ * credit-based channel. So it goes now. A classic link no session has used is left alone: the
+ * client's RFCOMM attempt racing this LE one may be opening it.
+ */
+static void drop_unused_classic(struct peer *p)
+{
+	struct plink *c = &p->link[BEARER_CLASSIC];
+
+	if (!c->up || !c->used || c->dropping || sessions_on_bearer(p, BEARER_CLASSIC))
+		return;
+	cancel_idle(c);
+	logmsg("%s: connected over LE: dropping its classic link, which no session or forward uses", p->addr);
+	c->dropping = 1;
+	env.disconnect(c->index, p->addr, BEARER_CLASSIC);
 }
 
 void peers_link_up(int index, const char *addr, enum bearer b, int central)
@@ -161,6 +184,8 @@ void peers_link_up(int index, const char *addr, enum bearer b, int central)
 	if (index >= 0)
 		l->index = index;
 	l->central = b == BEARER_LE ? central : -1;
+	if (b == BEARER_LE)
+		drop_unused_classic(p);
 }
 
 void peers_link_down(const char *addr, enum bearer b)
