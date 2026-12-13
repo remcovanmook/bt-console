@@ -320,10 +320,23 @@ final class Session {
         exit(0)
     }
 
-    func incoming(_ bytes: [UInt8]) {
+    // The box's END_MARKER (src/session.h): the session is over, whatever macOS says of the channel
+    static let endMarker = Array("\u{1b}]btconsole;end\u{07}".utf8)
+    var endTail: [UInt8] = []
+
+    func incoming(_ data: [UInt8]) {
         gotData = true
+        var bytes = data, ended = false
+        let seen = endTail + bytes
+        if let r = find(Session.endMarker, in: seen) {
+            ended = true
+            let cut = max(0, r - endTail.count)     // where it starts in this chunk (its start may have come before)
+            bytes = Array(bytes[..<cut])
+        }
+        endTail = Array(seen.suffix(Session.endMarker.count - 1))
         let out = scanner.feed(watch.feed(linkScanner, bytes))
         if !out.isEmpty { FileHandle.standardOutput.write(Data(out)) }
+        if ended { closed(); return }
         if !scanner.buf.isEmpty || linkScanner.holding {   // unfinished: if nothing follows soon, it wasn't one of ours (e.g. a lone ESC)
             flushGeneration += 1
             let gen = flushGeneration
@@ -333,6 +346,12 @@ final class Session {
                 if !b.isEmpty { FileHandle.standardOutput.write(Data(b)) }
             }
         }
+    }
+
+    private func find(_ needle: [UInt8], in hay: [UInt8]) -> Int? {
+        guard hay.count >= needle.count else { return nil }
+        for i in 0...(hay.count - needle.count) where hay[i] == needle[0] && Array(hay[i..<i + needle.count]) == needle { return i }
+        return nil
     }
 
     // The far end closed the channel, or the link dropped.
