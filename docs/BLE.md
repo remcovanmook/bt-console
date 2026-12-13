@@ -76,7 +76,7 @@ Either way it advertises every 100 to 150 ms, not every 1.28 s as bluetoothd and
 
 **Pairing:** `sudo btconsole pairing --now` opens pairing mode, `btconsole devices` lists and removes devices. Both characteristics need an encrypted link, and a device that isn't bonded is refused. Pair from the client:
 
-- **Linux:** `btconsole --encrypt NAME` during pairing mode (over LE), or pair in bluetoothctl.
+- **Linux:** in bluetoothctl during pairing mode: `scan on`, then `pair ADDRESS`.
 - **macOS:** `btconsole NAME` during pairing mode; the system asks. A box the Mac hasn't paired with is reached through the GATT service alone: that is where macOS pairs over LE. Over RFCOMM it would pair over classic only, and over the L2CAP channel it doesn't pair at all.
 - **iOS:** connect during pairing mode; the system asks.
 - **Windows:** add the box in Settings during pairing mode (Add device → Bluetooth → Show all devices).

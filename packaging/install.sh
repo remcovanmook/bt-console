@@ -11,7 +11,7 @@
 #   --client         only the client (btconsole NAME), for a laptop: no service files
 #   --no-start       install, but don't enable or start the console
 #   --sdp            also make bluetoothd publish SDP records (bluetoothd --compat; systemd
-#                    only), which macOS clients need
+#                    only), for RFCOMM apps that look the channel up; btconsole's clients don't
 #   --uninstall      stop the console and remove what this installed (not its settings)
 #
 # One service, btconsole serve, with its options in /etc/btconsole/btconsole.conf. Where bluetoothd
@@ -86,7 +86,8 @@ if [ "$(uname -s)" = Darwin ]; then
 		die "cannot install $bin"
 	$as rm -f "$dir/bleconsole"	# a release before btconsole did both
 	say "installed the btconsole $VERSION client as $bin"
-	say "next: pair the Mac with the box (System Settings > Bluetooth), then: btconsole NAME"
+	say "next: open pairing mode on the box (sudo btconsole pairing --now), then run btconsole NAME"
+	say "here and accept the pairing dialog (System Settings doesn't list the box: it pairs over LE)"
 	say "a BLE serial adapter: btconsole scan, then btconsole NAME"
 	say "macOS asks once, per terminal app, to allow Bluetooth access"
 	exit 0
@@ -225,7 +226,8 @@ if [ $upgrade = 1 ]; then
 	exit 0
 fi
 if [ $client = 1 ]; then
-	say "installed the client: pair this computer with the box, then: btconsole NAME"
+	say "next: open pairing mode on the box (sudo btconsole pairing --now), then pair it here in"
+	say "bluetoothctl (scan on, pair ADDRESS); then: btconsole NAME"
 	say "a BLE serial adapter: btconsole scan, then btconsole NAME"
 	exit 0
 fi
