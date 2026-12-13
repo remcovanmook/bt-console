@@ -792,6 +792,12 @@ int own_pair_open(unsigned secs, int ble, char *why, size_t len)
 		return snprintf(why, len, "pairing mode is open already"), -1;
 	if (mgmt < 0)
 		return snprintf(why, len, "no adapter"), -1;
+	/* discoverable over BLE only needs the advertisement: a controller without LE refuses it */
+	if (ble && (adv_state == ADV_OFF || adv_state == ADV_REFUSED)) {
+		logmsg("pairing mode: discoverable over classic too: hci%u isn't advertising the console "
+		       "(no BLE on the controller?)", hci_index);
+		ble = 0;
+	}
 	pair_until = now_ms() + secs * 1000L;
 	pair_timer = ev_after(secs * 1000L, pair_timeout, NULL);
 	mgmt_cmd(0x0009, &on, 1, "bondable");

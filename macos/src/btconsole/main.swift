@@ -240,7 +240,10 @@ func pairedHere() -> Bool {
 func newRace(only: Transport? = nil, announce: Bool) -> Race {
     var rf: RFCOMMLink?, lel: LELink?
     let pairing = only == nil && !noRFCOMM && !leOnly && !noBLE && !pairedHere()
-    if pairing { dbg("race: not paired with this Mac: the GATT service alone, so that macOS pairs over LE") }
+    if pairing {
+        err("[btconsole] \(target.name) isn't paired with this Mac: pairing over Bluetooth LE, through its service "
+            + "(the box needs pairing mode open; macOS asks)\r\n")
+    }
     if !pairing, (only.map { $0 == .rfcomm } ?? (!noRFCOMM && !leOnly)), let c = target.classic {
         rf = RFCOMMLink(device(c), channel: target.channel, strictSDP: mode == .ping)
     }

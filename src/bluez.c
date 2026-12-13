@@ -882,6 +882,18 @@ int bluez_pair_open(unsigned secs, int ble, char *why, size_t len)
 		logmsg("pairing mode: discoverable over classic too: the console isn't offered over BLE");
 		ble = 0;
 	}
+	/*
+	 * Discoverable over BLE only needs the advertisement: on a controller without LE, bluetoothd
+	 * refuses it, and nothing would find the box. A session on the service has it withdrawn for
+	 * now, and it comes back when the session ends.
+	 */
+	for (i = 0; ble && !busy() && i < n_ad && !ad[i].adv; i++)
+		;
+	if (ble && !busy() && i == n_ad) {
+		logmsg("pairing mode: discoverable over classic too: bluetoothd isn't advertising the console "
+		       "(no BLE on the controller?)");
+		ble = 0;
+	}
 	get_owner();
 	if (call("/org/bluez", "org.bluez.AgentManager1", "RegisterAgent", "os", AGENT_PATH, "NoInputNoOutput") < 0)
 		return snprintf(why, len, "bluetoothd refused the agent"), -1;

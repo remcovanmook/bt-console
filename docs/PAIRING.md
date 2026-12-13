@@ -1,15 +1,17 @@
 # Pairing
 
-A btconsole box is two radios in one: Classic Bluetooth (RFCOMM) and Bluetooth Low Energy (the L2CAP channel and the GATT service). One pairing can give a computer keys for both, but only if it is made the right way. Made the wrong way, it gives keys for one side only, and bluetoothd on the box can then forget the device altogether. This page is about getting it right, and about what to do when it went wrong.
+A btconsole box is two radios in one: Classic Bluetooth (RFCOMM) and Bluetooth Low Energy (the L2CAP channel and the GATT service). One pairing can give a computer keys for both, but only if it is made the right way. **Made the wrong way, it works at first, and then the box forgets the device**, without saying so, the first time the device connects over LE: you pair again. This page is about getting it right, and about what to do when it went wrong.
 
 **The short version:**
 
-1. On the box: `sudo btconsole pairing --now`, or hold the button.
-2. On the computer, within 2 minutes:
+1. **Paired with this box before?** [Start over](#starting-over): remove the pairing on both sides first.
+2. **On the box:** `sudo btconsole pairing --now`, or hold the button.
+3. **On the computer,** within 2 minutes:
    - **macOS:** `btconsole NAME`, and accept the pairing dialog.
    - **Windows:** Settings → Bluetooth & devices → Add device → Bluetooth → **Show all devices** → the box.
    - **Linux:** `bluetoothctl`, `scan on`, `pair ADDRESS`.
-3. RFCOMM and LE both work from then on.
+   - **A device without LE:** `--classic` on the box (step 2), then pair as usual; see [Devices without LE](#devices-without-le).
+4. **Check:** `btconsole NAME` and `btconsole --no-rfcomm NAME` both reach the login prompt. If only the first does, the pairing went over Classic: start over.
 
 ## One pairing, both radios
 
@@ -34,7 +36,7 @@ Windows and macOS do the third row when they pair over Classic: no LE key, in ei
 - **The first device that pairs closes it,** as do the timeout and `btconsole pairing --stop`.
 - **Paired devices are not marked trusted:** they get the console, not other profiles such as audio or input.
 
-`--classic` (`btconsole pairing --now --classic`; `pairing-classic` in the server's configuration, for the button) makes the box discoverable over Classic too, for a device without LE. Pairing mode does the same by itself when the console isn't offered over LE (`no-ble`).
+`--classic` (`btconsole pairing --now --classic`; `pairing-classic` in the server's configuration, for the button) makes the box discoverable over Classic too, for a device without LE. Pairing mode does the same by itself, and logs why, when the box can't be found over LE: the console isn't offered over LE (`no-ble`), or the box isn't advertising, as on a controller without LE.
 
 ## Each platform
 
@@ -49,14 +51,14 @@ Windows and macOS do the third row when they pair over Classic: no LE key, in ei
   | the L2CAP channel | doesn't pair: the channel is refused, and macOS doesn't ask |
   | the GATT service | pairs over LE when the box answers "insufficient encryption": both keys |
 
-  So when macOS says it isn't paired with the box (`IOBluetoothDevice.isPaired()`; for a box known only by name, no paired device with that name), the client uses the service alone, with no RFCOMM or channel attempt, and `-v` says `not paired with this Mac: the GATT service alone`. Once paired, it races RFCOMM and the channel as usual.
+  So when macOS says it isn't paired with the box (`IOBluetoothDevice.isPaired()`; for a box known only by name, no paired device with that name), the client uses the service alone, with no RFCOMM or channel attempt, and says so: `NAME isn't paired with this Mac: pairing over Bluetooth LE, through its service`. Once paired, it races RFCOMM and the channel as usual. Through the service, connecting takes a few seconds, that once.
 - **Forget the box on the Mac first** when the Mac still has a pairing the box no longer has: the client goes by what macOS says.
 
 ### Windows
 
 - **Add device → Bluetooth → Show all devices.** Without "Show all devices", Windows' list leaves out LE devices it can't tell the kind of, and the box is one.
 - **Windows then pairs over LE,** asking for the link key too: both keys. RFCOMM and `--no-rfcomm` both work.
-- **If Windows lists the box but can't connect to it,** and the box's log shows nothing from the PC, turn Bluetooth off and on in Windows' settings and add the box again.
+- **If Windows lists the box but can't connect to it,** and the box's log shows nothing from the PC, turn Bluetooth off and on in Windows' settings and add the box again. Why that helps isn't known: the box saw no connection attempt at all, so whatever was stuck was on the Windows side, after a series of removals and re-pairings.
 - **The client can't pair.** The Win32 GATT functions have no pairing, and Windows doesn't pair when the box answers "insufficient encryption". The pairing has to come from Settings.
 - **The client uses RFCOMM;** the GATT service only with `--no-rfcomm`, or for a box without a Classic address. `scan` and `--list` read services from Windows' cache only. A PC paired over Classic only would otherwise reach LE without being asked, and lose its pairing on the box ([below](#when-a-device-was-paired-over-classic-only)).
 
@@ -80,9 +82,9 @@ A device with a Classic link key and no LE key that connects over LE:
 2. **When that LE link drops, bluetoothd on the box forgets the device, Classic key and all.** On every disconnect, bluetoothd (5.85) ends a "bonding attempt" with status 0x0e. For a device that isn't paired *on that bearer* (LE), isn't trusted, and has no other link up, it marks the device temporary and removes it, keys included. In bluetoothd's debug log (`systemctl kill -s USR2 bluetooth` turns it on and off): `device_bonding_complete() bonding (nil) status 0x0e`, then `btd_device_set_temporary() temporary 1`, then `device_remove()`.
 3. **After that, RFCOMM fails too:** the computer still has its key, the box doesn't. `btconsole devices` on the box no longer lists the device, while the computer still shows the box as paired.
 
-btconsole doesn't mark devices trusted, since that would let them use other profiles too, and it doesn't patch BlueZ. Pairing over LE avoids all of this.
+**Nothing on the box prevents it.** The LE link is refused, but bluetoothd forgets the device when the link drops, whatever the box does with it. Marking devices trusted would stop it, and would also let them use other profiles, such as input; patching BlueZ is out. Pairing over LE avoids all of this.
 
-**What opens an LE link:** `btconsole --no-rfcomm`, `ping --all`, the macOS client's race once the Mac is paired, `scan` and `--list` reading services (the Windows client reads only Windows' cache), and anything else on the computer that reads the box's GATT services.
+**What opens an LE link:** `btconsole --no-rfcomm`, `ping --all`, the macOS client's race once the Mac is paired, `scan` and `--list` reading services (the Windows client reads only Windows' cache), and anything else on the computer that connects to the box over LE. In testing, every such link came from the btconsole client; scanning alone, which the operating systems do in the background, doesn't connect.
 
 ## Checking what a device has
 
@@ -93,7 +95,7 @@ btconsole devices
 sudo grep -o '^\[[A-Za-z]*\]' /var/lib/bluetooth/ADAPTER/DEVICE/info
 ```
 
-`ADAPTER` is the box's adapter address and `DEVICE` the device's (`btconsole devices` shows it). A device paired over LE has `[LinkKey]` and `[PeripheralLongTermKey]` (or `[LongTermKey]`). One with `[LinkKey]` and no long-term key was paired over Classic only.
+`ADAPTER` is the box's adapter address and `DEVICE` the device's (`btconsole devices` shows it). A device paired over LE has `[LinkKey]` and `[PeripheralLongTermKey]` (or `[LongTermKey]`). One with `[LinkKey]` and no long-term key was paired over Classic only. From the computer, the check in [the short version](#pairing) says the same: RFCOMM and `--no-rfcomm` both work, or only RFCOMM does.
 
 ## Starting over
 
@@ -116,8 +118,6 @@ For a device in the wrong state, or one the box forgot:
 | `Encryption is insufficient` while pairing | the box still has keys for the device | `btconsole devices remove NAME`, then pair |
 | `Peer removed pairing information` | the computer has keys the box doesn't | forget the box on the computer, then pair |
 
-## How it's done
+## More
 
-- **bluetoothd:** the adapter's `Discoverable` stays off. The advertisement has a `Discoverable` property (BlueZ 5.62 and later), which bluetoothd reads when the advertisement is registered, so pairing mode registers it again when it opens and when it closes: only after bluetoothd has answered the unregistering, since before that it refuses the path as one it has already and keeps the old advertisement. `Pairable` is on for the window, and the agent accepts "just works".
-- **The own backend:** bondable through the kernel's management socket, Classic discoverable only with `--classic`; the advertisement's flags say LE General Discoverable while the window is open.
-- **The rest,** the agent, the control socket and the button: [DESIGN.md](DESIGN.md#pairing-mode).
+How pairing mode does it, with bluetoothd and without, and the agent, the control socket and the button: [DESIGN.md](DESIGN.md#pairing-mode).
