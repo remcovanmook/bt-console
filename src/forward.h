@@ -33,11 +33,25 @@ struct forward_spec {
 int forward_parse(const char *s, struct forward_spec *f);
 
 /*
- * Listen on 127.0.0.1 for each of the N specs, and carry what comes in to the box at ADDRESS, its
- * control channel on L2CAP PSM psm, from adapter SRC (an address; NULL: the kernel picks). Runs
- * until killed, or until the control channel closes; the exit status if it can't start.
+ * Listen on 127.0.0.1 for each of the N specs; a LOCAL of 0 becomes the port the kernel picked.
+ * 0, or the exit status (it said why).
+ */
+int forward_listen(struct forward_spec *f, int n);
+/*
+ * Open the control channel to the box at ADDRESS, L2CAP PSM psm, from adapter SRC (an address;
+ * NULL: the kernel picks), in the event loop (ev.h), to carry what the listeners take in. CONSOLE:
+ * next to a console session, whose loop runs the event loop: messages end in CR LF, and losing the
+ * box ends the forwards, not the process. 0, or the exit status.
+ */
+int forward_connect(const char *address, const char *name, const char *src, unsigned psm, int console);
+/* Say what each listener forwards, on stderr; PORTS_TO_STDOUT: each local port on stdout too. */
+void forward_announce(int ports_to_stdout);
+
+/*
+ * btconsole -N: forward_listen, forward_connect, and run until killed or until the control
+ * channel closes; the exit status if it can't start. The ports go to stdout once it's up.
  */
 int forward_client(const char *address, const char *name, const char *src, unsigned psm,
-		   const struct forward_spec *f, int n);
+		   struct forward_spec *f, int n);
 
 #endif

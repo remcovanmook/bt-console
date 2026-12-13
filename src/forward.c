@@ -1216,6 +1216,8 @@ static struct sockaddr_l2 box;	/* its address; the PSM is the control channel's 
 static bdaddr_t client_src;
 static const char *box_name;
 static int cc_up;
+/* next to a console (not -N): the terminal is raw, and losing the box ends only the forwards */
+static int with_console;
 static unsigned next_id;
 
 static void say_client(const char *fmt, ...)
@@ -1226,7 +1228,7 @@ static void say_client(const char *fmt, ...)
 	va_start(ap, fmt);
 	vfprintf(stderr, fmt, ap);
 	va_end(ap);
-	fputc('\n', stderr);
+	fputs(with_console ? "\r\n" : "\n", stderr);
 }
 
 int forward_parse(const char *s, struct forward_spec *f)
@@ -1243,7 +1245,8 @@ int forward_parse(const char *s, struct forward_spec *f)
 		f->udp = 1;
 	else if (*end && strcmp(end, "/tcp"))
 		return -1;
-	if (a < 1 || a > 65535 || b < 1 || b > 65535 || !(s[0] >= '0' && s[0] <= '9'))
+	/* LOCAL 0: a free port, which the client says once it's up; "0" alone isn't a REMOTE */
+	if (a < 0 || a > 65535 || b < 1 || b > 65535 || !(s[0] >= '0' && s[0] <= '9'))
 		return -1;
 	f->local = a;
 	f->remote = b;
@@ -1422,10 +1425,28 @@ static void ctl_answer(struct ctl *k, const char *line)
 }
 
 /* The control channel went, or never came: the client ends (the box closes our data channels). */
+/* The control channel is gone: -N ends; next to a console, only the forwards do. */
 static void cc_down(const char *why)
 {
-	say_client("control channel to %s: %s", box_name, why);
-	exit(1);
+	int i;
+
+	say_client("control channel to %s: %s%s", box_name, why, with_console ? "; forwarding stopped" : "");
+	if (!with_console)
+		exit(1);
+	for (i = 0; i < FWD_MAX; i++)
+		if (fw[i].used)
+			fwd_close(&fw[i]);
+	for (i = 0; i < nls; i++) {
+		ev_del(ls[i].fd);
+		close(ls[i].fd);
+	}
+	nls = 0;
+	if (cc.fd >= 0) {
+		ev_del(cc.fd);
+		close(cc.fd);
+	}
+	cc.fd = -1;
+	cc.used = cc_up = 0;
 }
 
 static void on_cc(int fd, short revents, void *ud)
@@ -1439,11 +1460,14 @@ static void on_cc(int fd, short revents, void *ud)
 		if (err) {
 			snprintf(why, sizeof(why), "%s%s", strerror(err), why_unreachable(err));
 			cc_down(why);
+			return;
 		}
 		cc_up = 1;
 		ev_set_events(fd, POLLIN);
 		if (client_verbose)
 			say_client("connected to %s", box_name);
+		if (!with_console)	/* -N: up now; a console says so when it starts */
+			forward_announce(1);
 		for (i = 0; i < FWD_MAX; i++)	/* what came meanwhile */
 			if (fw[i].used && fw[i].st == S_ASKED)
 				ask(&fw[i]);
@@ -1457,8 +1481,10 @@ static void cc_open(void)
 {
 	cc.used = 1;
 	cc.fd = bt_connect(le16toh(box.l2_psm), 0);
-	if (cc.fd < 0)
+	if (cc.fd < 0) {
 		cc_down(strerror(errno));
+		return;
+	}
 	ev_add(cc.fd, POLLOUT, on_cc, NULL);
 }
 
@@ -1542,12 +1568,38 @@ static void on_udp(int fd, short revents, void *ud)
 	}
 }
 
-int forward_client(const char *address, const char *name, const char *src, unsigned psm,
-		   const struct forward_spec *f, int n)
+int forward_listen(struct forward_spec *f, int n)
 {
 	int i;
 
+	signal(SIGPIPE, SIG_IGN);
+	for (i = 0; i < n && i < (int)(sizeof(ls) / sizeof(ls[0])); i++) {
+		struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(f[i].local),
+					 .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+		socklen_t len = sizeof(a);
+		int one = 1, fd = socket(AF_INET, (f[i].udp ? SOCK_DGRAM : SOCK_STREAM) | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+
+		if (fd >= 0)
+			setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+		if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0 || (!f[i].udp && listen(fd, 16) < 0) ||
+		    getsockname(fd, (struct sockaddr *)&a, &len) < 0) {
+			fprintf(stderr, "btconsole: -L %d:%d: 127.0.0.1 port %d: %s\n", f[i].local, f[i].remote,
+				f[i].local, strerror(errno));
+			return 1;
+		}
+		f[i].local = ntohs(a.sin_port);	/* the one the kernel picked, for LOCAL 0 */
+		ls[nls].fd = fd;
+		ls[nls].spec = f[i];
+		ev_add(fd, POLLIN, f[i].udp ? on_udp : on_tcp_accept, &ls[nls]);
+		nls++;
+	}
+	return 0;
+}
+
+int forward_connect(const char *address, const char *name, const char *src, unsigned psm, int console)
+{
 	is_server = 0;
+	with_console = console;
 	box_name = name;
 	memset(&box, 0, sizeof(box));
 	box.l2_family = AF_BLUETOOTH;
@@ -1558,28 +1610,31 @@ int forward_client(const char *address, const char *name, const char *src, unsig
 	if (src && str2ba(src, &client_src) < 0)
 		return 2;
 	cc.fd = -1;
-	signal(SIGPIPE, SIG_IGN);
-	for (i = 0; i < n && i < (int)(sizeof(ls) / sizeof(ls[0])); i++) {
-		struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(f[i].local),
-					 .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
-		int one = 1, fd = socket(AF_INET, (f[i].udp ? SOCK_DGRAM : SOCK_STREAM) | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-
-		if (fd >= 0)
-			setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-		if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0 || (!f[i].udp && listen(fd, 16) < 0)) {
-			fprintf(stderr, "btconsole: -L %d: 127.0.0.1 port %d: %s\n", f[i].local, f[i].local, strerror(errno));
-			return 1;
-		}
-		ls[nls].fd = fd;
-		ls[nls].spec = f[i];
-		ev_add(fd, POLLIN, f[i].udp ? on_udp : on_tcp_accept, &ls[nls]);
-		nls++;
-		if (client_verbose)
-			say_client("127.0.0.1:%d -> %s port %d/%s", f[i].local, name, f[i].remote,
-				   f[i].udp ? "udp" : "tcp");
-	}
-	if (client_verbose)
-		say_client("forwarding until interrupted (^C); the box's access list says which ports it allows");
 	cc_open();
+	return 0;
+}
+
+void forward_announce(int ports_to_stdout)
+{
+	int i;
+
+	for (i = 0; i < nls; i++) {
+		say_client("127.0.0.1:%d -> %s port %d/%s", ls[i].spec.local, box_name, ls[i].spec.remote,
+			   ls[i].spec.udp ? "udp" : "tcp");
+		if (ports_to_stdout)
+			printf("%d\n", ls[i].spec.local);
+	}
+	fflush(stdout);
+	if (client_verbose && !with_console)
+		say_client("forwarding until interrupted (^C); the box's access list says which ports it allows");
+}
+
+int forward_client(const char *address, const char *name, const char *src, unsigned psm,
+		   struct forward_spec *f, int n)
+{
+	int r = forward_listen(f, n);
+
+	if (r || (r = forward_connect(address, name, src, psm, 0)))
+		return r;
 	return ev_run() < 0 ? 1 : 0;
 }

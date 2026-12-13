@@ -153,42 +153,60 @@ static int run_timers(void)
 	return next > 0x7fffffff ? 0x7fffffff : (int)next;
 }
 
+static unsigned filled_gen[MAX_SOURCES];	/* each slot's gen when ev_fill filled it */
+
+int ev_fill(struct pollfd *p, int max, int *timeout)
+{
+	int i, n, t = run_timers();
+
+	if (t >= 0 && (*timeout < 0 || t < *timeout))
+		*timeout = t;
+	n = n_sources < max ? n_sources : max;
+	for (i = 0; i < n; i++) {
+		struct source *s = &sources[i];
+
+		p[i] = (struct pollfd){ .fd = s->fd, .events = s->events };
+		filled_gen[i] = s->gen;
+		if (s->fd >= 0 && s->prepare) {
+			t = -1;
+			p[i].events = s->events = s->prepare(s->fd, s->ud, &t);
+			if (t >= 0 && (*timeout < 0 || t < *timeout))
+				*timeout = t;
+		}
+	}
+	return n;
+}
+
+void ev_dispatch(const struct pollfd *p, int n)
+{
+	int i;
+
+	for (i = 0; i < n && !stopping; i++) {
+		struct source *s = &sources[i];
+
+		/* a prepared source (sd-bus) is called every round: it has timeouts of its own */
+		if (s->fd >= 0 && s->gen == filled_gen[i] && (p[i].revents || s->prepare))
+			s->cb(s->fd, p[i].revents, s->ud);
+	}
+}
+
 int ev_run(void)
 {
 	stopping = 0;
 	while (!stopping) {
 		struct pollfd p[MAX_SOURCES];
-		unsigned g[MAX_SOURCES];
-		int i, n = n_sources, timeout = run_timers();
+		int n, timeout = -1;
 
+		n = ev_fill(p, MAX_SOURCES, &timeout);
 		if (stopping)
 			break;
-		for (i = 0; i < n; i++) {
-			struct source *s = &sources[i];
-
-			p[i] = (struct pollfd){ .fd = s->fd, .events = s->events };
-			g[i] = s->gen;
-			if (s->fd >= 0 && s->prepare) {
-				int t = -1;
-
-				p[i].events = s->events = s->prepare(s->fd, s->ud, &t);
-				if (t >= 0 && (timeout < 0 || t < timeout))
-					timeout = t;
-			}
-		}
 		if (poll(p, n, timeout) < 0) {
 			if (errno == EINTR)
 				continue;
 			logmsg("poll: %s", strerror(errno));
 			return -1;
 		}
-		for (i = 0; i < n && !stopping; i++) {
-			struct source *s = &sources[i];
-
-			/* a prepared source (sd-bus) is called every round: it has timeouts of its own */
-			if (s->fd >= 0 && s->gen == g[i] && (p[i].revents || s->prepare))
-				s->cb(s->fd, p[i].revents, s->ud);
-		}
+		ev_dispatch(p, n);
 	}
 	return 0;
 }
