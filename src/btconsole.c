@@ -64,8 +64,9 @@
 #include "daemon.h"
 
 #define SCAN_SECONDS	8
-#define HEAD_START_MS	1200	/* before the second transport starts, with no history */
-#define HEAD_MIN_MS		500	/* the least head start, after a fast connection */
+#define HEAD_START_MS	500	/* before the second transport starts, with no history */
+#define HEAD_MIN_MS		250	/* the least head start, after a fast connection */
+#define HEAD_MAX_MS		750	/* the most, however slow the first was before */
 
 static void usage(FILE *f)
 {
@@ -675,11 +676,13 @@ static int race(const struct target *t, struct conn *c, int modes)
 	else
 		first = r.on ? RFCOMM : L2CAP;
 	/*
-	 * The head start: half as long again as the first's smoothed time to connect, at least
-	 * HEAD_MIN_MS, so that the usual spread above the average doesn't start the second for nothing.
+	 * The head start: half as long again as the first's smoothed time to connect, between
+	 * HEAD_MIN_MS and HEAD_MAX_MS. It only keeps the second off the radio while a quick first
+	 * finishes; a slow first is no reason to wait longer for the other.
 	 */
 	head = first == RFCOMM ? t->h.rfcomm_ms : t->h.l2cap_ms;
-	head = head > 0 ? (head * 3 / 2 > HEAD_MIN_MS ? head * 3 / 2 : HEAD_MIN_MS) : HEAD_START_MS;
+	head = head > 0 ? head * 3 / 2 : HEAD_START_MS;
+	head = head < HEAD_MIN_MS ? HEAD_MIN_MS : head > HEAD_MAX_MS ? HEAD_MAX_MS : head;
 	second_at = t0 + head;
 	if (r.on && l.on)
 		trace(t, "%s first, the other after %ld ms", first == RFCOMM ? "rfcomm" : "le", second_at - t0);

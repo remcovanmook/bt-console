@@ -124,8 +124,8 @@ func remember(_ link: Link, _ ms: Int, raced: Bool) {
 // ---- the race ----
 
 // RFCOMM and the L2CAP channel race: the expected winner (the last one, else the channel where the box's LE
-// ID is known, else RFCOMM) first, the other after a head start (the first's usual time to connect, 1.2 s
-// without one) or at once when the first fails. The first open stream wins; the other is closed completely
+// ID is known, else RFCOMM) first, the other after a head start (half as long again as the first's usual
+// time to connect, 0.25 to 0.75 s; 0.5 s without one) or at once when the first fails. The first open stream wins; the other is closed completely
 // before the winner is handed on. The GATT service (SERVICEOK) only once RFCOMM has failed or with none.
 final class Race {
     enum State { case waiting, running, noChannel, failed }
@@ -148,9 +148,9 @@ final class Race {
             return
         }
         let leFirst = last.map { $0 != .rfcomm } ?? (le.id != nil)
-        // half as long again as the first's smoothed time to connect, at least 500 ms: the usual spread above
-        // the average doesn't start the second for nothing
-        let head = ms[leFirst ? .l2cap : .rfcomm].map { max($0 * 3 / 2, 500) } ?? 1200
+        // half as long again as the first's smoothed time to connect, 250 to 750 ms: it only keeps the second
+        // off the radio while a quick first finishes; a slow first is no reason to wait longer for the other
+        let head = ms[leFirst ? .l2cap : .rfcomm].map { min(max($0 * 3 / 2, 250), 750) } ?? 500
         trace("\(leFirst ? "l2cap" : "rfcomm") first, the other after \(head) ms" + (last != nil ? " (last time: \(last!.rawValue))" : ""))
         leFirst ? startLE() : startRF()
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(head)) { [self] in
