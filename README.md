@@ -164,6 +164,7 @@ Options for the server go in `/etc/btconsole/btconsole.conf`, on every init syst
 | `--channel N` | 22 | RFCOMM channel. |
 | `--max-sessions N` | 8 | Sessions open at once, on every transport together. |
 | `--no-ble`, `--psm`, `--name` | on, `0xc3`, the adapter's | The console over BLE: off, the L2CAP channel's PSM, the advertised name. |
+| `--le-interval MIN-MAX` | `15-15` | The LE connection interval, in ms, the box asks of a device that connects with another one ([BLE.md](docs/BLE.md#the-connection-interval)). `0` leaves the adapter's alone. |
 | `--forward-psm PSM`, `--forward-channel N`, `--forward-le-psm PSM` | `0x1001`, `23`, `0xc5` | For [port forwarding](#port-forwarding): the classic L2CAP PSM (Linux clients), the RFCOMM channel (macOS and Windows clients) and the LE PSM (Linux and macOS clients whose console is over LE); `0` turns any of them off. Which device may reach which port is the access list's. |
 
 **Changing them while it runs:** `sudo btconsole reload` (or `systemctl reload btconsole`, or `SIGHUP`) reads the file again and says what changed. New sessions get the new settings; open ones keep theirs. `--adapter`, `--storage` and the control socket need a restart, and the answer says so. A line the server doesn't know rejects the whole reload, and nothing changes.

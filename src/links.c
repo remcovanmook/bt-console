@@ -25,7 +25,11 @@
 #define MGMT_OP_DISCONNECT		0x0014
 #define MGMT_OP_GET_CONNECTIONS		0x0015
 #define MGMT_OP_REMOVE_DEVICE		0x0034
+#define MGMT_OP_SET_DEF_SYSTEM_CONFIG	0x004c
+#define MGMT_CONFIG_LE_MIN_CONN_INT	0x0017	/* its TLV types, in 1.25 ms units */
+#define MGMT_CONFIG_LE_MAX_CONN_INT	0x0018
 #define MGMT_EV_CMD_COMPLETE		0x0001
+#define MGMT_EV_CMD_STATUS		0x0002
 #define MGMT_EV_INDEX_ADDED		0x0004
 #define MGMT_EV_INDEX_REMOVED		0x0005
 #define MGMT_EV_DEVICE_CONNECTED	0x000b
@@ -39,6 +43,11 @@ struct mgmt_hdr {
 } __attribute__((packed));
 
 static int fd = -1;
+
+/* The selected adapters, for links_le_interval */
+#define ADAPTERS	16
+static uint16_t adapters[ADAPTERS];
+static int n_adapters;
 
 /* The LE address type of each device seen, for disconnecting it: 1 public, 2 random. */
 #define TYPES	64
@@ -112,6 +121,46 @@ void links_no_autoconnect(const char *addr)
 	send_cmd(MGMT_OP_REMOVE_DEVICE, seen[i].index, cp, sizeof(cp));
 }
 
+static int le_interval_set;	/* we changed it: le-interval 0 on a reload puts the kernel's default back */
+
+static void le_interval(uint16_t index)
+{
+	int min = opt.le_int_min, max = opt.le_int_max;
+	uint8_t cp[10];
+
+	if (!min && !le_interval_set)
+		return;
+	if (!min)
+		min = 24, max = 40;	/* the kernel's own: 30-50 ms */
+	cp[0] = MGMT_CONFIG_LE_MIN_CONN_INT & 0xff, cp[1] = MGMT_CONFIG_LE_MIN_CONN_INT >> 8, cp[2] = 2;
+	cp[3] = min & 0xff, cp[4] = min >> 8;
+	cp[5] = MGMT_CONFIG_LE_MAX_CONN_INT & 0xff, cp[6] = MGMT_CONFIG_LE_MAX_CONN_INT >> 8, cp[7] = 2;
+	cp[8] = max & 0xff, cp[9] = max >> 8;
+	send_cmd(MGMT_OP_SET_DEF_SYSTEM_CONFIG, index, cp, sizeof(cp));
+}
+
+static void adapter_up(uint16_t index)
+{
+	int i;
+
+	for (i = 0; i < n_adapters && adapters[i] != index; i++)
+		;
+	if (i == n_adapters && n_adapters < ADAPTERS)
+		adapters[n_adapters++] = index;
+	le_interval(index);
+	le_interval_set |= opt.le_int_min != 0;
+	send_cmd(MGMT_OP_GET_CONNECTIONS, index, NULL, 0);
+}
+
+void links_le_interval(void)
+{
+	int i;
+
+	for (i = 0; i < n_adapters; i++)
+		le_interval(adapters[i]);
+	le_interval_set = opt.le_int_min != 0;
+}
+
 /* An address, its type and the bearer, from mgmt's 7 bytes. */
 static void addr_of(const uint8_t *p, char addr[18], enum bearer *b)
 {
@@ -140,10 +189,13 @@ static void on_mgmt(int sock, short revents, void *ud)
 		switch (ev) {
 		case MGMT_EV_INDEX_ADDED:
 			if (adapter_selected(&opt.sel, idx))
-				send_cmd(MGMT_OP_GET_CONNECTIONS, idx, NULL, 0);
+				adapter_up(idx);
 			break;
 		case MGMT_EV_INDEX_REMOVED:
 			peers_adapter_gone(idx);	/* its links went with it */
+			for (k = 0; k < n_adapters; k++)
+				if (adapters[k] == idx)
+					adapters[k] = adapters[--n_adapters];
 			break;
 		case MGMT_EV_DEVICE_CONNECTED:
 			if (plen < 7 + 4 || !adapter_selected(&opt.sel, idx))
@@ -172,6 +224,11 @@ static void on_mgmt(int sock, short revents, void *ud)
 			if (backend == BACKEND_BLUETOOTHD)
 				bluez_link_down(addr, b);
 			break;
+		case MGMT_EV_CMD_STATUS:	/* a command that failed */
+			if (plen >= 3 && (p[0] | p[1] << 8) == MGMT_OP_SET_DEF_SYSTEM_CONFIG)
+				logmsg("hci%u: LE connection interval: not set (mgmt status 0x%02x%s): the adapter's own",
+				       idx, p[2], p[2] == 0x01 ? ", a kernel older than 5.10" : "");
+			break;
 		case MGMT_EV_CMD_COMPLETE:
 			if (plen < 3)
 				break;
@@ -185,6 +242,14 @@ static void on_mgmt(int sock, short revents, void *ud)
 					bluez_link_down(addr, b);
 				break;
 			}
+			if (op == MGMT_OP_SET_DEF_SYSTEM_CONFIG && !p[2]) {
+				if (opt.le_int_min)
+					logmsg("hci%u: LE connection interval: asking for %g-%g ms", idx,
+					       opt.le_int_min * 1.25, opt.le_int_max * 1.25);
+				else
+					logmsg("hci%u: LE connection interval: the kernel's default again (30-50 ms)", idx);
+				break;
+			}
 			if (p[2])
 				break;
 			p += 3;
@@ -195,7 +260,7 @@ static void on_mgmt(int sock, short revents, void *ud)
 					uint16_t ix = p[2 + 2 * k] | p[3 + 2 * k] << 8;
 
 					if (adapter_selected(&opt.sel, ix))
-						send_cmd(MGMT_OP_GET_CONNECTIONS, ix, NULL, 0);
+						adapter_up(ix);
 				}
 			} else if (op == MGMT_OP_GET_CONNECTIONS && plen >= 2) {
 				/* the links up already: who is central isn't said */

@@ -16,4 +16,11 @@ void links_disconnect(int index, const char *addr, enum bearer b);
  */
 void links_no_autoconnect(const char *addr);
 
+/*
+ * Ask each selected adapter's kernel for opt.le_int_min..le_int_max as its LE connection interval
+ * (mgmt's default system configuration): a device that connects with one outside it is asked for
+ * one inside it. Done for each adapter as it appears; this is for a reload. Nothing for 0.
+ */
+void links_le_interval(void);
+
 #endif

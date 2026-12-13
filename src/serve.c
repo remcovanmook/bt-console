@@ -65,9 +65,46 @@ static const struct option long_opts[] = {
 	{ "forward-psm", required_argument, NULL, 'L' },
 	{ "forward-channel", required_argument, NULL, 'J' },
 	{ "forward-le-psm", required_argument, NULL, 'Q' },
+	{ "le-interval", required_argument, NULL, 'V' },
 	{ "help", no_argument, NULL, 'h' },
 	{ NULL, 0, NULL, 0 }
 };
+
+/* "MIN-MAX" in ms (steps of 1.25: "7.5-15"), or "0": into 1.25 ms units; 0, or -1 if it isn't one. */
+static int parse_le_interval(const char *a, int *min, int *max)
+{
+	char *end;
+	double lo, hi;
+
+	if (!strcmp(a, "0") || !strcmp(a, "off")) {
+		*min = *max = 0;
+		return 0;
+	}
+	lo = strtod(a, &end);
+	if (end == a || *end != '-')
+		return -1;
+	a = end + 1;
+	hi = strtod(a, &end);
+	if (end == a || *end)
+		return -1;
+	lo /= 1.25;
+	hi /= 1.25;
+	if (lo != (int)lo || hi != (int)hi || lo < 6 || hi > 3200 || lo > hi)
+		return -1;
+	*min = (int)lo;
+	*max = (int)hi;
+	return 0;
+}
+
+/* "15-30 ms", or "the adapter's own", in BUF */
+static const char *le_interval_str(char *buf, size_t len)
+{
+	if (!opt.le_int_min)
+		snprintf(buf, len, "the adapter's own");
+	else
+		snprintf(buf, len, "%g-%g ms", opt.le_int_min * 1.25, opt.le_int_max * 1.25);
+	return buf;
+}
 
 static void serve_usage(FILE *f)
 {
@@ -115,6 +152,16 @@ static void serve_usage(FILE *f)
 		"      --psm PSM         the L2CAP channel's PSM, 0x80 to 0xff (default 0x%02x);\n"
 		"                        0: the GATT service only\n"
 		"      --name NAME       advertise as NAME (default: the adapter's name)\n"
+		"      --le-interval MIN-MAX\n"
+		"                        the LE connection interval to ask of a device that\n"
+		"                        connects with one outside it, in ms (default 15-15; 7.5\n"
+		"                        at the least; macOS refuses a MIN under 15, and a range\n"
+		"                        under 15 wide but 15-15). Shorter is faster:\n"
+		"                        downloads from the box at 15 ms are twice as fast as at\n"
+		"                        30, macOS's own. It takes more radio time from Wi-Fi on a\n"
+		"                        combined chip, and applies to the adapter's outgoing\n"
+		"                        connections too. 0: leave the adapter's alone (the\n"
+		"                        kernel's default is 30-50)\n"
 		"\n"
 		"Pairing mode (btconsole pairing --now opens it too):\n"
 		"      --button DEV[:KEY] a long press of this input device's key (name or number;\n"
@@ -193,6 +240,8 @@ static void defaults(struct options *o)
 	o->pairing_window = 120;
 	o->forward_psm = DEFAULT_FORWARD_PSM;
 	o->forward_le_psm = DEFAULT_FORWARD_LE_PSM;
+	o->le_int_min = 12;	/* 15 ms: macOS connects at 30, and takes 15 when asked */
+	o->le_int_max = 12;
 	o->forward_channel = DEFAULT_FORWARD_CHANNEL;
 }
 
@@ -348,6 +397,11 @@ static int parse_options(struct options *o, char *err, size_t errlen, int *help)
 			o->forward_le_psm = strtol(a, NULL, 0);
 			if (o->forward_le_psm && (o->forward_le_psm < 0x80 || o->forward_le_psm > 0xff))
 				return snprintf(err, errlen, "--forward-le-psm %s: 0x80 to 0xff, or 0 for none", a), -1;
+			break;
+		case 'V':
+			if (parse_le_interval(a, &o->le_int_min, &o->le_int_max) < 0)
+				return snprintf(err, errlen, "--le-interval %s: MIN-MAX in ms, 7.5 to 4000, in steps of "
+						"1.25 (15-15, 7.5-15), or 0 for the adapter's own", a), -1;
 			break;
 		case 'J':
 			o->forward_channel = strtol(a, NULL, 10);
@@ -548,6 +602,11 @@ int daemon_reload(say_fn say, void *ud)
 	}
 	if (opt.ble != old.ble || opt.psm != old.psm || !same_str(opt.name, old.name)) {
 		ble_reload(&old, say, ud);
+		changes++;
+	}
+	if (opt.le_int_min != old.le_int_min || opt.le_int_max != old.le_int_max) {
+		say(ud, "le-interval: %s, for devices that connect from now on", le_interval_str(a, sizeof(a)));
+		links_le_interval();
 		changes++;
 	}
 	if (opt.forward_psm != old.forward_psm || opt.forward_channel != old.forward_channel ||

@@ -74,6 +74,12 @@ btconsole --dmesg nanopi        # a server run with --kmsg: the buffered kernel 
 
 Either way it advertises every 100 to 150 ms, not every 1.28 s as bluetoothd and the kernel would: a client's connection waits for an advertisement. A kernel before 5.11 has no way to set the interval, and the own backend then advertises at the kernel's.
 
+### The connection interval
+
+An LE link runs in connection events, one every connection interval: the central (the client) and the peripheral (the box) meet, exchange what they have, and sleep until the next. The central picks the interval: macOS 30 ms, Linux 30 to 50 ms. The box sends only when the central polls it, and its controller decides how much fits in one event, so what comes from the box is limited by the number of events a second: a 2 MB download to a Mac took 82 s at 30 ms and 41 s at 15.
+
+So the box asks for 15 ms (`le-interval`, default `15-15`): a device that connects with an interval outside it is sent a request to change, which macOS and Linux accept. It is set on each adapter through the kernel's default system configuration (kernel 5.10 or later), under either backend, and applies to the connections the adapter makes too. macOS refuses a minimum under 15 ms, and a range narrower than 15 ms other than 15-15; Linux and Windows clients take less (`7.5-15`). A shorter interval costs radio time while the link is up, idle or not, which on a chip that does Wi-Fi as well is taken from Wi-Fi.
+
 **Pairing:** `sudo btconsole pairing --now` opens pairing mode, `btconsole devices` lists and removes devices. Both characteristics need an encrypted link, and a device that isn't bonded is refused. Pair from the client:
 
 - **Linux:** in bluetoothctl during pairing mode: `scan on`, then `pair ADDRESS`.
