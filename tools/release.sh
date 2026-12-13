@@ -30,7 +30,7 @@ set -eu
 
 NFPM=${NFPM:-nfpm}
 HEXEC_URL=${HEXEC_URL:-https://github.com/remcovanmook/hexec}
-HEXEC_REF=${HEXEC_REF:-7df6d7d}
+HEXEC_REF=${HEXEC_REF:-ae37eb3}
 BASU_TAG=${BASU_TAG:-v0.2.1}
 BASU_URL=${BASU_URL:-https://git.sr.ht/~emersion/basu}
 
