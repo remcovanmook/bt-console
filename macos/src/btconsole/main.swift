@@ -681,26 +681,34 @@ var race: Race?
 // console, once that is connected: IOBluetooth loses an RFCOMM open made while another to the device is pending.
 var forwarder: Forwarder?
 var forwardSDP: RFCOMMLink?
+let forwardLEPSM = 0xc5
 if !forwardSpecs.isEmpty {
-    guard let c = target.classic else { fail("btconsole: -L: no Bluetooth address known for \"\(who)\" (btconsole --list)") }
-    let dev = device(c)
-    forwarder = Forwarder(device: dev, name: who, channel: forwardChannel, withConsole: mode != .forward)
+    if mode == .forward && target.classic == nil { fail("btconsole: -N: no Bluetooth address known for \"\(who)\" (btconsole --list)") }
+    forwarder = Forwarder(name: who, withConsole: mode != .forward)
     signal(SIGPIPE, SIG_IGN)
     forwarder!.listen(forwardSpecs)
-    forwardSDP = RFCOMMLink(dev, channel: forwardChannel)
 }
-func startForwards() {
-    guard let f = forwarder, let sdp = forwardSDP else { return }
-    sdp.querySDP { status in
+// The forwards' channels over the console's link: LE if it won the race, else RFCOMM (-N: RFCOMM)
+func startForwards(over link: Link?) {
+    guard let f = forwarder else { return }
+    if let le = link as? LELink {
+        f.start(over: LEOpener(le), control: forwardLEPSM)
+        return
+    }
+    guard let c = target.classic else { info("[btconsole] no Bluetooth address known for \(who): no forwards\r\n"); return }
+    let dev = device(c)
+    forwardSDP = RFCOMMLink(dev, channel: forwardChannel)
+    forwardSDP!.querySDP { status in
         dbg(String(format: "SDP query complete: 0x%08x", status))
         if status != kIOReturnSuccess {
             info(String(format: "[btconsole] no SDP answer from %@ (0x%08x): trying anyway\n", who, status))
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { f.start() }   // not inside the callback
+        // not inside the callback
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { f.start(over: RFCOMMOpener(dev), control: forwardChannel) }
     }
 }
 if mode == .forward {
-    DispatchQueue.main.async { startForwards() }
+    DispatchQueue.main.async { startForwards(over: nil) }
     RunLoop.main.run()
 }
 
@@ -742,7 +750,7 @@ DispatchQueue.main.async {
         session!.start()
         if let f = forwarder {
             f.announce()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { startForwards() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { startForwards(over: link) }
         }
     }
 }

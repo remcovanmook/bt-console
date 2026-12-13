@@ -159,6 +159,17 @@ final class RFCOMMLink: NSObject, IOBluetoothRFCOMMChannelDelegate, Link {
         tries = []
         if why != nil { close() }
         d(why)
+        if why == nil { watch() }
+    }
+
+    // macOS doesn't say the channel closed while other channels to the device stay open (the forwards'):
+    // ask it, every second.
+    private func watch() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self = self, !self.over, let ch = self.channel else { return }
+            if !ch.isOpen() { dbg("rfcomm: the channel is no longer open"); self.onClosed(); return }
+            self.watch()
+        }
     }
 
     // ---- the open channel ----

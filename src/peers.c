@@ -33,7 +33,8 @@ static struct peer {
 	struct plink link[N_BEARERS];
 	struct psess s[PEER_SESSIONS];
 	int n;
-	int forwards;		/* forwarded connections (forward.c), on its classic link */
+	int forwards;		/* forwarded connections (forward.c) */
+	int fwd_on[N_BEARERS];	/* of those, on each link */
 } peers[PEERS_MAX];
 
 static struct peers_env env;
@@ -98,7 +99,7 @@ static int sessions_on_bearer(const struct peer *p, enum bearer b)
 
 	for (i = 0; i < p->n; i++)
 		n += transport_bearer(p->s[i].t) == b;
-	return n + (b == BEARER_CLASSIC ? p->forwards : 0);
+	return n + p->fwd_on[b];
 }
 
 /* Nothing left of it (no link, no session, no timer): forget it. */
@@ -309,16 +310,17 @@ int peers_session_ended(pid_t pid)
 	return 0;
 }
 
-int peers_forward_open(const char *addr, char *why, size_t len)
+int peers_forward_open(const char *addr, int le, char *why, size_t len)
 {
 	struct peer *p = get(addr);
+	enum bearer b = le ? BEARER_LE : BEARER_CLASSIC;
 	struct plink *l;
 
 	if (!p)
 		return snprintf(why, len, "no room in the peer table"), -1;
-	l = &p->link[BEARER_CLASSIC];
+	l = &p->link[b];
 	if (l->dropping)
-		return snprintf(why, len, "its classic link is being dropped"), -1;
+		return snprintf(why, len, "its %s link is being dropped", bearer_names[b]), -1;
 	if (p->forwards >= PEER_FORWARDS)
 		return snprintf(why, len, "%d forwards open from it", p->forwards), -1;
 	if (!l->up) {
@@ -327,16 +329,19 @@ int peers_forward_open(const char *addr, char *why, size_t len)
 	}
 	cancel_idle(l);
 	p->forwards++;
+	p->fwd_on[b]++;
 	return 0;
 }
 
-void peers_forward_closed(const char *addr)
+void peers_forward_closed(const char *addr, int le)
 {
 	struct peer *p = find(addr);
+	enum bearer b = le ? BEARER_LE : BEARER_CLASSIC;
 
-	if (!p || !p->forwards)
+	if (!p || !p->fwd_on[b])
 		return;
 	p->forwards--;
+	p->fwd_on[b]--;
 	schedule_idle(p);
 	forget_if_empty(p);
 }

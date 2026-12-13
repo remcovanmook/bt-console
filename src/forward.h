@@ -11,6 +11,7 @@
 
 #define DEFAULT_FORWARD_PSM	0x1001
 #define DEFAULT_FORWARD_CHANNEL	23	/* RFCOMM, for the macOS and Windows clients */
+#define DEFAULT_FORWARD_LE_PSM	0xc5	/* LE, next to the console's channel (0xc3) */
 
 /* A valid BR/EDR PSM for the control channel: odd, its upper byte even, 0x1001 or above. */
 int forward_psm_valid(long psm);
@@ -39,19 +40,17 @@ int forward_parse(const char *s, struct forward_spec *f);
 int forward_listen(struct forward_spec *f, int n);
 /*
  * Open the control channel to the box at ADDRESS, L2CAP PSM psm, from adapter SRC (an address;
- * NULL: the kernel picks), in the event loop (ev.h), to carry what the listeners take in. CONSOLE:
+ * NULL: the kernel picks), in the event loop (ev.h), to carry what the listeners take in. LE: 0
+ * over classic; 1 over LE, ADDRESS a public address, 2 a random one (and psm an LE one). CONSOLE:
  * next to a console session, whose loop runs the event loop: messages end in CR LF, and losing the
  * box ends the forwards, not the process. 0, or the exit status.
  */
-int forward_connect(const char *address, const char *name, const char *src, unsigned psm, int console);
+int forward_connect(const char *address, int le, const char *name, const char *src, unsigned psm, int console);
 /* Say what each listener forwards, on stderr; PORTS_TO_STDOUT: each local port on stdout too. */
 void forward_announce(int ports_to_stdout);
 
-/*
- * btconsole -N: forward_listen, forward_connect, and run until killed or until the control
- * channel closes; the exit status if it can't start. The ports go to stdout once it's up.
- */
-int forward_client(const char *address, const char *name, const char *src, unsigned psm,
-		   struct forward_spec *f, int n);
+/* btconsole -N, after forward_listen and forward_connect: run until killed or until the control
+ * channel closes (the ports go to stdout once it's up); the exit status. */
+int forward_run(void);
 
 #endif

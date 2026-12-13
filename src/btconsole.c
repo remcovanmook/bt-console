@@ -891,18 +891,19 @@ static void describe(const struct target *t, const struct conn *c, char *out, si
 		snprintf(out, len, "%s, its %s service, %u bytes a packet", t->le, c->g.profile, (unsigned)c->g.chunk);
 }
 
-/* The forwards next to a console (-L without -N): listening, and the control channel on its way. */
-static int forwards_too(struct target *t, struct extra *x)
+/* The forwards' control channel, over LE or classic (the box's address for it, from adapter SRC). */
+static int forwards_connect(struct target *t, struct extra *x, int le, int console)
 {
-	int r;
+	const char *src = t->le_from ? t->from[0] : NULL;
 
+	if (le)
+		return forward_connect(t->le, t->le_random ? 2 : 1, t->who, src, DEFAULT_FORWARD_LE_PSM, console);
 	if (!t->h.classic[0]) {
-		fprintf(stderr, "btconsole: %s: no classic address known; forwarding needs one\n", t->who);
+		fprintf(stderr, "btconsole: %s: no classic address known; forwarding needs one%s\r\n", t->who,
+			console ? ": the console goes on without it" : "");
 		return 2;
 	}
-	if ((r = forward_listen(x->f, x->nf)))
-		return r;
-	return forward_connect(t->h.classic, t->who, t->le_from ? t->from[0] : NULL, x->psm, 1);
+	return forward_connect(t->h.classic, 0, t->who, src, x->psm, console);
 }
 
 static int client(struct target *t, struct extra *x)
@@ -914,7 +915,7 @@ static int client(struct target *t, struct extra *x)
 
 	if (candidates(t) < 0)
 		return 2;
-	if (x->nf && (r = forwards_too(t, x)))
+	if (x->nf && (r = forward_listen(x->f, x->nf)))	/* the ports first: a taken one stops it here */
 		return r;
 	if (race(t, &c, ANY) < 0) {
 		explain(t, &c);
@@ -926,7 +927,7 @@ static int client(struct target *t, struct extra *x)
 	describe(t, &c, desc, sizeof(desc));
 	if (client_verbose)
 		fprintf(stderr, "[btconsole] connected to %s; ~. to quit\r\n", desc);
-	if (x->nf)
+	if (x->nf && forwards_connect(t, x, c.how != RFCOMM, 1) == 0)	/* over the console's link */
 		forward_announce(0);
 
 	link_local(c.g.fd, &console_link);
@@ -1221,16 +1222,16 @@ static int scan_main(int argc, char **argv)
 	return 0;
 }
 
-/* btconsole -N -L ... NAME */
+/* btconsole -N -L ... NAME: over LE where its L2CAP channel has worked before, as the console would */
 static int forwards(struct target *t, const char *who, struct extra *x)
 {
+	int r;
+
 	if (resolve(t, who) < 0)
 		return 2;
-	if (!t->h.classic[0]) {
-		fprintf(stderr, "btconsole: %s: no classic address known; forwarding needs one\n", who);
-		return 2;
-	}
-	return forward_client(t->h.classic, who, t->le_from ? t->from[0] : NULL, x->psm, x->f, x->nf);
+	if ((r = forward_listen(x->f, x->nf)) || (r = forwards_connect(t, x, !t->no_ble && t->h.l2cap_ms > 0, 0)))
+		return r;
+	return forward_run();
 }
 
 int main(int argc, char **argv)

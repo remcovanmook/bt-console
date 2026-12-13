@@ -199,6 +199,7 @@ final class LELink: NSObject, CBPeripheralDelegate, StreamDelegate, Link {
     var announce = false                         // say so on stderr when it scans
     var found: ((UUID, String) -> Void)?         // found in a scan: its ID and name
     var peripheral: CBPeripheral?                // a strong reference: CoreBluetooth keeps none
+    var otherChannel: ((CBL2CAPChannel?, Error?) -> Void)?   // once open: another L2CAP channel opened (forwards)
     var name = ""
     var connectStart = Date()                    // the connect, after a scan
     private var outcome: ((Outcome) -> Void)?
@@ -420,7 +421,8 @@ final class LELink: NSObject, CBPeripheralDelegate, StreamDelegate, Link {
     }
 
     func peripheral(_ p: CBPeripheral, didOpen ch: CBL2CAPChannel?, error: Error?) {
-        guard !over, !ready else { return }
+        guard !over else { return }
+        if ready { otherChannel?(ch, error); return }
         guard let ch = ch, error == nil, let i = ch.inputStream, let o = ch.outputStream else {
             // the link may not be encrypted yet when the request arrives: once more, then give up on it
             channelTries += 1

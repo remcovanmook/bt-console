@@ -55,11 +55,13 @@
 #include <unistd.h>
 
 #include "access.h"
+#include "adapter.h"
 #include "bt.h"
 #include "daemon.h"
 #include "ev.h"
 #include "forward.h"
 #include "link.h"
+#include "own.h"
 #include "peers.h"
 #include "util.h"
 
@@ -74,6 +76,10 @@ struct l2cap_options {
 };
 
 #define FWD_IMTU	4096		/* what we ask to receive in one SDU */
+#ifndef BT_SNDMTU
+#define BT_SNDMTU	12
+#define BT_RCVMTU	13
+#endif
 #define FWD_MAX		128		/* data channels at once, at either end */
 #define CTL_MAX		16		/* the box: control channels at once */
 #define Q_MAX		(256 * 1024)	/* a queue's bytes, before reading stops (or UDP drops) */
@@ -105,7 +111,7 @@ struct listener {		/* the client's, on 127.0.0.1 */
 };
 
 struct ctl {			/* a control channel */
-	int used, fd, rfcomm, counted;
+	int used, fd, rfcomm, le, counted;
 	int dead;		/* it said something that isn't ours: close it */
 	bdaddr_t la, ra;	/* the box: its adapter, the device */
 	char peer[18];
@@ -122,7 +128,7 @@ struct fwd {
 	int num;		/* the channel's PSM, or RFCOMM channel; 0 while there is none */
 	int counted;		/* the box: in the peer table */
 	int bt, acc;		/* acc: the box's listener, held while the channel lives (its number taken) */
-	int ertm, rfcomm;
+	int ertm, rfcomm, le;	/* le: an LE credit-based channel (flow control, as ERTM) */
 	unsigned omtu;
 	char peer[18];		/* the box: the device; the client: the box */
 	bdaddr_t ra;		/* the box: the device */
@@ -311,7 +317,7 @@ static void fwd_close(struct fwd *c)
 		close(c->acc);
 	}
 	if (c->counted)
-		peers_forward_closed(c->peer);
+		peers_forward_closed(c->peer, c->le);
 	c->used = 0;
 }
 
@@ -329,20 +335,35 @@ static void get_options(struct fwd *c)
 		c->omtu = FWD_IMTU;
 		return;
 	}
-	memset(&o, 0, sizeof(o));
-	if (getsockopt(c->bt, SOL_L2CAP, L2CAP_OPTIONS, &o, &len) == 0) {
-		c->omtu = o.omtu;
-		c->ertm = o.mode == L2CAP_MODE_ERTM;
+	if (c->le) {		/* credit-based: flow control; each write one SDU, at most the far end's MTU */
+		uint16_t mtu = 0;
+		socklen_t ml = sizeof(mtu);
+
+		c->ertm = 1;
+		if (getsockopt(c->bt, SOL_BLUETOOTH, BT_SNDMTU, &mtu, &ml) == 0)
+			c->omtu = mtu;
+	} else {
+		memset(&o, 0, sizeof(o));
+		if (getsockopt(c->bt, SOL_L2CAP, L2CAP_OPTIONS, &o, &len) == 0) {
+			c->omtu = o.omtu;
+			c->ertm = o.mode == L2CAP_MODE_ERTM;
+		}
 	}
 	if (c->omtu < 48)
 		c->omtu = 672;
 }
 
-static void ask_imtu(int fd)
+static void ask_imtu(int fd, int le)
 {
 	struct l2cap_options o;
 	socklen_t len = sizeof(o);
 
+	if (le) {
+		uint16_t mtu = FWD_IMTU;
+
+		setsockopt(fd, SOL_BLUETOOTH, BT_RCVMTU, &mtu, sizeof(mtu));
+		return;
+	}
 	if (getsockopt(fd, SOL_L2CAP, L2CAP_OPTIONS, &o, &len) == 0) {
 		o.imtu = FWD_IMTU;
 		setsockopt(fd, SOL_L2CAP, L2CAP_OPTIONS, &o, len);
@@ -653,8 +674,8 @@ static void peer_reset(struct fwd *c)
 
 /* ---- the box ---- */
 
-static int lsk = -1, lsk_rc = -1, listening_channel;
-static unsigned listening_psm;
+static int lsk = -1, lsk_rc = -1, lsk_le = -1, listening_channel;
+static unsigned listening_psm, listening_le_psm;
 static struct ctl ctls[CTL_MAX];
 
 /* Did a pairing leave a link key for PEER with the adapter at LOCAL? An encrypted link alone
@@ -725,12 +746,27 @@ static bdaddr_t bind_addr(void)
 	return opt.sel.name && opt.sel.by_addr ? opt.sel.addr : bt_addr_any;
 }
 
+/* Where the box's LE listeners bind, as the console's LE channel does (ble.c): our own backend's
+ * adapter; under bluetoothd the one --adapter names, or every one. */
+static bdaddr_t le_bind_addr(void)
+{
+	bdaddr_t a = bt_addr_any;
+
+	if (backend == BACKEND_OWN)
+		return own_addr;
+	if (opt.sel.name && opt.sel.by_addr)
+		return opt.sel.addr;
+	if (opt.sel.name)
+		index_address(opt.sel.index, &a);
+	return a;
+}
+
 /* A listener for one data channel, on the next free PSM (or RFCOMM channel), in turn: a number just
  * given up isn't handed out again at once, while the device may still be closing its channel there
  * (an RFCOMM channel takes one connection per device). Its fd, and the number in *num. */
-static int data_listener(int rfcomm, int *num)
+static int data_listener(int rfcomm, int le, int *num)
 {
-	static int next_ch = 1, next_psm = DEFAULT_FORWARD_PSM + 2;
+	static int next_ch = 1, next_psm = DEFAULT_FORWARD_PSM + 2, next_le = 0x80;
 	struct bt_security sec = { .level = BT_SECURITY_MEDIUM };
 	int tries, fd = -1;
 
@@ -742,6 +778,11 @@ static int data_listener(int rfcomm, int *num)
 			n = next_ch;
 			next_ch = next_ch % 30 + 1;
 			if (n == opt.channel || n == opt.forward_channel)
+				continue;
+		} else if (le) {	/* LE's dynamic PSMs: 0x80 to 0xff */
+			n = next_le;
+			next_le = next_le >= 0xff ? 0x80 : next_le + 1;
+			if (n == opt.psm || n == opt.forward_le_psm)
 				continue;
 		} else {
 			n = next_psm;
@@ -759,9 +800,11 @@ static int data_listener(int rfcomm, int *num)
 			a.rc.rc_channel = n;
 		} else {
 			a.l2.l2_family = AF_BLUETOOTH;
-			a.l2.l2_bdaddr = bind_addr();
+			a.l2.l2_bdaddr = le ? le_bind_addr() : bind_addr();
+			if (le)
+				a.l2.l2_bdaddr_type = BDADDR_LE_PUBLIC;
 			a.l2.l2_psm = htole16(n);
-			ask_imtu(fd);
+			ask_imtu(fd, le);
 		}
 		if (setsockopt(fd, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec)) == 0 &&
 		    bind(fd, (struct sockaddr *)&a, rfcomm ? sizeof(a.rc) : sizeof(a.l2)) == 0 && listen(fd, 1) == 0) {
@@ -823,6 +866,8 @@ static void on_data_accept(int fd, short revents, void *ud)
 	ev_add(sk, 0, on_bt, c);
 	if (c->rfcomm)
 		note(c, "open on RFCOMM channel %d", c->num);
+	else if (c->le)
+		note(c, "open on LE PSM 0x%02x (%u-byte packets)", c->num, c->omtu);
 	else
 		note(c, "open on PSM 0x%04x (%s, %u-byte packets)", c->num, c->ertm ? "ERTM" : "basic mode", c->omtu);
 	relay_start(c);
@@ -841,7 +886,7 @@ static int conn_open(struct fwd *c, struct ctl *k, int udp, int port, char *why,
 		snprintf(why, len, "%s", r.why);
 		return -1;
 	}
-	li.le = 0;
+	li.le = k->le;
 	link_kernel(-1, &k->la, &k->ra, &li);
 	link_socket(k->fd, &li);
 	link_keys(opt.storage, &k->la, &k->ra, &li);
@@ -893,7 +938,7 @@ static void open_request(struct ctl *k, unsigned id, int udp, int port, int num)
 		if (c->rfcomm)
 			note(c, "open on RFCOMM channel %d again", c->num);
 		else
-			note(c, "open on PSM 0x%04x again", c->num);
+			note(c, "open on %sPSM 0x%04x again", c->le ? "LE " : "", c->num);
 		relay_start(c);
 		return;
 	}
@@ -907,16 +952,17 @@ static void open_request(struct ctl *k, unsigned id, int udp, int port, int num)
 	c->ctl = k;
 	c->id = id;
 	c->rfcomm = k->rfcomm;
+	c->le = k->le;
 	c->ra = k->ra;
 	c->st = S_ACCEPT;
 	snprintf(c->peer, sizeof(c->peer), "%s", k->peer);
 	if (conn_open(c, k, udp, port, why, sizeof(why)) < 0 ||
-	    peers_forward_open(c->peer, why, sizeof(why)) < 0)
+	    peers_forward_open(c->peer, c->le, why, sizeof(why)) < 0)
 		goto refuse;
 	c->counted = 1;
-	c->acc = data_listener(c->rfcomm, &c->num);
+	c->acc = data_listener(c->rfcomm, c->le, &c->num);
 	if (c->acc < 0) {
-		snprintf(why, sizeof(why), "no %s free on the box (%s)", c->rfcomm ? "RFCOMM channel" : "PSM",
+		snprintf(why, sizeof(why), "no %s free on the box (%s)", c->rfcomm ? "RFCOMM channel" : c->le ? "LE PSM" : "PSM",
 			 strerror(errno));
 		goto refuse;
 	}
@@ -986,7 +1032,7 @@ static void ctl_close(struct ctl *k)
 		close(k->fd);
 	}
 	if (k->counted)
-		peers_forward_closed(k->peer);
+		peers_forward_closed(k->peer, k->le);
 	k->used = 0;
 }
 
@@ -1002,7 +1048,7 @@ static void on_ctl_server(int fd, short revents, void *ud)
 
 static void on_accept(int fd, short revents, void *ud)
 {
-	int rfcomm = fd == lsk_rc, i;
+	int rfcomm = fd == lsk_rc, le = fd == lsk_le, i;
 	char why[200];
 	bdaddr_t la, ra;
 	struct ctl *k = NULL;
@@ -1017,15 +1063,15 @@ static void on_accept(int fd, short revents, void *ud)
 	}
 	if (bt_addrs(sk, rfcomm, &la, &ra) == 0)
 		ba2str(&ra, peer);
-	if (!strcmp(peer, "?") || !bonded(&la, &ra)) {
-		logmsg("%s: forward: refused: not paired with this adapter (no stored link key)", peer);
+	if (!strcmp(peer, "?") || !(le ? ble_bonded(&la, peer) : bonded(&la, &ra))) {
+		logmsg("%s: forward: refused: not paired with this adapter (no stored %s key)", peer, le ? "LE" : "link");
 		close(sk);
 		return;
 	}
 	for (i = 0; i < CTL_MAX && !k; i++)
 		if (!ctls[i].used)
 			k = &ctls[i];
-	if (!k || peers_forward_open(peer, why, sizeof(why)) < 0) {
+	if (!k || peers_forward_open(peer, le, why, sizeof(why)) < 0) {
 		logmsg("%s: forward: refused: %s", peer, k ? why : "too many control channels");
 		close(sk);
 		return;
@@ -1035,12 +1081,13 @@ static void on_accept(int fd, short revents, void *ud)
 	k->counted = 1;
 	k->fd = sk;
 	k->rfcomm = rfcomm;
+	k->le = le;
 	k->la = la;
 	k->ra = ra;
 	k->started = k->heard = now_ms();
 	snprintf(k->peer, sizeof(k->peer), "%s", peer);
 	ev_add(sk, POLLIN, on_ctl_server, k);
-	logmsg("%s: forward: control channel open (%s)", peer, rfcomm ? "RFCOMM" : "L2CAP");
+	logmsg("%s: forward: control channel open (%s)", peer, rfcomm ? "RFCOMM" : le ? "LE" : "L2CAP");
 }
 
 static int listener_open(void)
@@ -1105,6 +1152,38 @@ static void listener_rc_close(void)
 	listening_channel = 0;
 }
 
+static int listener_le_open(void)
+{
+	struct sockaddr_l2 a = { .l2_family = AF_BLUETOOTH, .l2_psm = htole16(opt.forward_le_psm),
+				 .l2_bdaddr_type = BDADDR_LE_PUBLIC };
+	struct bt_security sec = { .level = BT_SECURITY_MEDIUM };
+	int fd = socket(AF_BLUETOOTH, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, BTPROTO_L2CAP);
+
+	a.l2_bdaddr = le_bind_addr();
+	if (fd < 0 || setsockopt(fd, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec)) < 0 ||
+	    bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0 || listen(fd, 8) < 0) {
+		logmsg("forward: LE PSM 0x%02x: %s: no forwarding over LE", opt.forward_le_psm, strerror(errno));
+		if (fd >= 0)
+			close(fd);
+		return -1;
+	}
+	lsk_le = fd;
+	listening_le_psm = opt.forward_le_psm;
+	ev_add(lsk_le, POLLIN, on_accept, NULL);
+	logmsg("forward: listening on LE PSM 0x%02x", opt.forward_le_psm);
+	return 0;
+}
+
+static void listener_le_close(void)
+{
+	if (lsk_le >= 0) {
+		ev_del(lsk_le);
+		close(lsk_le);
+		lsk_le = -1;
+	}
+	listening_le_psm = 0;
+}
+
 /* "ping" on each control channel; one silent too long is gone. */
 static unsigned ping_timer;
 
@@ -1136,6 +1215,8 @@ int forward_start(void)
 		listener_rc_open();
 	if (opt.forward_psm)
 		listener_open();
+	if (opt.forward_le_psm && opt.ble)
+		listener_le_open();
 	return 0;
 }
 
@@ -1153,6 +1234,7 @@ void forward_stop(void)
 			fwd_close(&fw[i]);
 	listener_close();
 	listener_rc_close();
+	listener_le_close();
 }
 
 void forward_reload(const struct options *old, say_fn say, void *ud)
@@ -1175,6 +1257,15 @@ void forward_reload(const struct options *old, say_fn say, void *ud)
 		else
 			say(ud, "forward: listening on PSM 0x%04x (open forwards go on)", opt.forward_psm);
 	}
+	if (opt.forward_le_psm != old->forward_le_psm || opt.ble != old->ble) {
+		listener_le_close();
+		if (!opt.forward_le_psm || !opt.ble)
+			say(ud, "forward: LE off (open forwards go on)");
+		else if (listener_le_open() < 0)
+			say(ud, "forward: LE PSM 0x%02x: failed, not listening", opt.forward_le_psm);
+		else
+			say(ud, "forward: listening on LE PSM 0x%02x (open forwards go on)", opt.forward_le_psm);
+	}
 }
 
 void forward_status(say_fn say, void *ud)
@@ -1182,15 +1273,16 @@ void forward_status(say_fn say, void *ud)
 	long now = now_ms();
 	int i;
 
-	if (lsk < 0 && lsk_rc < 0 && !fwd_count(-1)) {
+	if (lsk < 0 && lsk_rc < 0 && lsk_le < 0 && !fwd_count(-1)) {
 		say(ud, "forward off");
 		return;
 	}
-	say(ud, "forward psm=0x%04x channel=%d channels=%d open=%d", listening_psm, listening_channel,
-	    fwd_count(-1), fwd_count(S_RELAY));
+	say(ud, "forward psm=0x%04x channel=%d le-psm=0x%02x channels=%d open=%d", listening_psm, listening_channel,
+	    listening_le_psm, fwd_count(-1), fwd_count(S_RELAY));
 	for (i = 0; i < CTL_MAX; i++)
 		if (ctls[i].used)
-			say(ud, "forward control peer=%s via=%s age=%lds", ctls[i].peer, ctls[i].rfcomm ? "rfcomm" : "l2cap",
+			say(ud, "forward control peer=%s via=%s age=%lds", ctls[i].peer,
+			    ctls[i].rfcomm ? "rfcomm" : ctls[i].le ? "le" : "l2cap",
 			    (now - ctls[i].started) / 1000);
 	for (i = 0; i < FWD_MAX; i++) {
 		const struct fwd *c = &fw[i];
@@ -1198,12 +1290,13 @@ void forward_status(say_fn say, void *ud)
 		if (!c->used)
 			continue;
 		if (c->st != S_RELAY)
-			say(ud, "forward peer=%s %s=%d state=%s age=%lds", c->peer, c->rfcomm ? "channel" : "psm", c->num,
+			say(ud, "forward peer=%s %s=%d state=%s age=%lds", c->peer,
+			    c->rfcomm ? "channel" : c->le ? "le-psm" : "psm", c->num,
 			    state_names[c->st], (now - c->started) / 1000);
 		else
 			say(ud, "forward peer=%s %s=%d state=relay port=%d/%s mode=%s in=%llu out=%llu queued=%zu/%zu "
-			    "for=%lds dropped=%lu", c->peer, c->rfcomm ? "channel" : "psm", c->num, c->port,
-			    c->udp ? "udp" : "tcp", c->rfcomm ? "rfcomm" : c->ertm ? "ertm" : "basic", c->rcvd, c->sent,
+			    "for=%lds dropped=%lu", c->peer, c->rfcomm ? "channel" : c->le ? "le-psm" : "psm", c->num, c->port,
+			    c->udp ? "udp" : "tcp", c->rfcomm ? "rfcomm" : c->le ? "le" : c->ertm ? "ertm" : "basic", c->rcvd, c->sent,
 			    c->to_bt.len, c->to_net.len, (now - c->since) / 1000, c->dropped);
 	}
 }
@@ -1254,9 +1347,12 @@ int forward_parse(const char *s, struct forward_spec *f)
 }
 
 /* An L2CAP socket to the box on psm, connecting. fd, or -1. */
+static int client_le;		/* over LE, as the console: box's address is an LE one */
+
 static int bt_connect(unsigned psm, int imtu)
 {
-	struct sockaddr_l2 local = { .l2_family = AF_BLUETOOTH, .l2_bdaddr = client_src };
+	struct sockaddr_l2 local = { .l2_family = AF_BLUETOOTH, .l2_bdaddr = client_src,
+				     .l2_bdaddr_type = client_le ? BDADDR_LE_PUBLIC : 0 };
 	struct sockaddr_l2 to = box;
 	struct bt_security sec = { .level = BT_SECURITY_MEDIUM };
 	int fd = socket(AF_BLUETOOTH, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, BTPROTO_L2CAP);
@@ -1265,7 +1361,7 @@ static int bt_connect(unsigned psm, int imtu)
 		return -1;
 	setsockopt(fd, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec));
 	if (imtu)
-		ask_imtu(fd);
+		ask_imtu(fd, client_le);
 	to.l2_psm = htole16(psm);
 	if ((bacmp(&client_src, &bt_addr_any) && bind(fd, (struct sockaddr *)&local, sizeof(local)) < 0) ||
 	    (connect(fd, (struct sockaddr *)&to, sizeof(to)) < 0 && errno != EINPROGRESS)) {
@@ -1503,6 +1599,7 @@ static struct fwd *start(struct listener *l)
 		return NULL;
 	}
 	c->l = l;
+	c->le = client_le;
 	c->udp = l->spec.udp;
 	c->port = l->spec.remote;
 	c->id = ++next_id;
@@ -1596,14 +1693,16 @@ int forward_listen(struct forward_spec *f, int n)
 	return 0;
 }
 
-int forward_connect(const char *address, const char *name, const char *src, unsigned psm, int console)
+int forward_connect(const char *address, int le, const char *name, const char *src, unsigned psm, int console)
 {
 	is_server = 0;
 	with_console = console;
 	box_name = name;
+	client_le = le != 0;
 	memset(&box, 0, sizeof(box));
 	box.l2_family = AF_BLUETOOTH;
 	box.l2_psm = htole16(psm);
+	box.l2_bdaddr_type = le == 2 ? BDADDR_LE_RANDOM : le ? BDADDR_LE_PUBLIC : 0;
 	if (str2ba(address, &box.l2_bdaddr) < 0)
 		return 2;
 	client_src = bt_addr_any;
@@ -1629,12 +1728,7 @@ void forward_announce(int ports_to_stdout)
 		say_client("forwarding until interrupted (^C); the box's access list says which ports it allows");
 }
 
-int forward_client(const char *address, const char *name, const char *src, unsigned psm,
-		   struct forward_spec *f, int n)
+int forward_run(void)
 {
-	int r = forward_listen(f, n);
-
-	if (r || (r = forward_connect(address, name, src, psm, 0)))
-		return r;
 	return ev_run() < 0 ? 1 : 0;
 }
