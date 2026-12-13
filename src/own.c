@@ -23,6 +23,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include "enrol.h"
@@ -299,13 +300,10 @@ struct mgmt_hdr { uint16_t opcode, index, len; } __attribute__((packed));
 
 static void mgmt_send(uint16_t op, const void *data, size_t len)
 {
-	uint8_t buf[1024];
 	struct mgmt_hdr h = { htole16(op), htole16(hci_index), htole16(len) };
+	struct iovec iov[2] = { { &h, sizeof(h) }, { (void *)data, len } };
 
-	memcpy(buf, &h, 6);
-	if (len)
-		memcpy(buf + 6, data, len);
-	if (write(mgmt, buf, 6 + len) < 0)
+	if (writev(mgmt, iov, len ? 2 : 1) < 0)
 		logmsg("mgmt 0x%04x: %s", op, strerror(errno));
 }
 
@@ -462,7 +460,13 @@ static void mgmt_event(const uint8_t *buf, ssize_t n)
 		for (i = 13; i + 1 < end && (size_t)end <= plen && p[i]; i += p[i] + 1)
 			if (p[i + 1] == 0x09 && i + p[i] < end) {	/* its complete name */
 				snprintf(names[next_name].peer, 18, "%s", who);
+				char *c;
+
 				snprintf(names[next_name].name, sizeof(names[0].name), "%.*s", p[i] - 1, (const char *)p + i + 2);
+				/* the device says what its name is: a newline would be a line of its own in the key file */
+				for (c = names[next_name].name; *c; c++)
+					if ((unsigned char)*c < 0x20 || *c == 0x7f)
+						*c = ' ';
 				next_name = (next_name + 1) % 8;
 			}
 		if (has_keys(who, 0) || has_keys(who, 1))
@@ -562,7 +566,10 @@ static void adapter_wait(void)
  */
 static void adapter_setup(void)
 {
-	uint8_t on = 1, off = 0, io = 3, buf[1024], name[260];
+	/* the largest of the three key lists: 32 long-term keys are 1154 bytes */
+	uint8_t on = 1, off = 0, io = 3, buf[3 + MAX_KEYS * sizeof(ltks[0])], name[260];
+
+	_Static_assert(sizeof(lks[0]) <= sizeof(ltks[0]) && sizeof(irks[0]) <= sizeof(ltks[0]), "buf");
 
 	buf[0] = 0;	/* no debug keys */
 	buf[1] = n_lk; buf[2] = 0;
@@ -1053,11 +1060,6 @@ void own_info_set_num(const char *peer, const char *group, const char *key, unsi
 int own_has_keys(const char *peer, int type)
 {
 	return has_keys(peer, type);
-}
-
-int own_mgmt_cmd(uint16_t op, const void *data, size_t len, const char *what)
-{
-	return mgmt_cmd(op, data, len, what);
 }
 
 /*

@@ -1,10 +1,10 @@
 #!/bin/sh
 # Before removing the package (not on an upgrade): stop and disable the console.
-#   deb: remove|upgrade|...   rpm: 0 (erase) or 1 (upgrade)   apk: only on removal
+#   deb: remove|upgrade|...   rpm: 0 (erase) or 1 (upgrade)   apk: only on removal, with the version
 #   ipk (OpenWrt): remove, with PKG_UPGRADE=1 on an upgrade
+# So: everything but an upgrade stops it.
 case "${1:-remove}" in
-remove | purge | 0) ;;
-*) exit 0 ;;
+upgrade | failed-upgrade | 1) exit 0 ;;
 esac
 if [ -f /etc/rc.common ]; then	# OpenWrt (procd)
 	[ -z "${IPKG_INSTROOT:-}" ] && [ "${PKG_UPGRADE:-}" != 1 ] || exit 0

@@ -240,13 +240,16 @@ static void ctl_gone(void)
 /* A line to the box (no channel's lock held). */
 static void ctl_send(const char *fmt, ...)
 {
-	char line[120];
+	char line[400];
 	va_list ap;
 	int n;
 
 	va_start(ap, fmt);
 	n = vsnprintf(line, sizeof(line) - 1, fmt, ap);
 	va_end(ap);
+	/* the length it would have had (a long localized error), or -1 (msvcrt): what fits */
+	if (n < 0 || n > (int)sizeof(line) - 2)
+		n = sizeof(line) - 2;
 	line[n++] = '\n';
 	EnterCriticalSection(&ctl_lock);
 	if (ctl != INVALID_SOCKET && send_all(ctl, line, n) < 0) {
@@ -261,8 +264,9 @@ static struct chan *chan_by_num(int num)
 {
 	int i;
 
+	/* opening too: a connection's "end" or "reset" can come before its channel's connect returns */
 	for (i = 0; i < MAX_CHANS; i++)
-		if ((chans[i].st == C_IDLE || chans[i].st == C_BUSY) && chans[i].num == num)
+		if ((chans[i].st == C_IDLE || chans[i].st == C_BUSY || chans[i].st == C_OPENING) && chans[i].num == num)
 			return &chans[i];
 	return NULL;
 }
@@ -283,7 +287,7 @@ static void peer_says(const char *line)
 	if (!c)
 		return;
 	EnterCriticalSection(&c->lock);
-	if (c->st == C_BUSY && c->spec) {
+	if ((c->st == C_BUSY || c->st == C_OPENING) && c->spec) {
 		if (end && !c->peer_end) {
 			c->peer_end = 1;
 			c->peer_total = n;
@@ -487,10 +491,12 @@ static void conn_init(struct chan *c, const struct fwd_spec *spec, SOCKET net, S
  * started, C_BUSY. 0, or -1 (e). */
 static int chan_open(struct chan *c, int num, int *e)
 {
+	EnterCriticalSection(&pool_lock);
+	c->num = num;		/* before the connect: what the box says of it meanwhile finds it */
+	LeaveCriticalSection(&pool_lock);
 	c->bt = bt_connect(num, e);
 	if (c->bt == INVALID_SOCKET)
 		return -1;
-	c->num = num;
 	if (!c->ubuf)
 		c->ubuf = malloc(2 * 65536 + 2);
 	EnterCriticalSection(&pool_lock);
@@ -519,6 +525,8 @@ static int get_chan(struct chan **out, const struct fwd_spec *spec, SOCKET net, 
 		if (chans[i].st == C_FREE)
 			c = &chans[i];
 	if (c) {
+		if (!reuse)
+			c->num = 0;	/* none until the box names one */
 		c->st = reuse ? C_BUSY : C_OPENING;
 		c->refs++;
 	}
@@ -724,6 +732,8 @@ static DWORD WINAPI rev_conn(void *ud)
 		if (chans[i].st == C_FREE)
 			c = &chans[i], isnew = 1;
 	if (c) {
+		if (isnew)
+			c->num = 0;	/* chan_open() sets it */
 		c->st = isnew ? C_OPENING : C_BUSY;
 		c->refs++;
 	}
@@ -796,6 +806,7 @@ struct pending {
 };
 
 #define MAX_UDP 64
+#define UDP_BUF 65536
 static struct pending *udp_conns[MAX_UDP];
 static CRITICAL_SECTION table_lock;
 
@@ -884,16 +895,19 @@ out:
 static DWORD WINAPI udp_listen(void *ud)
 {
 	struct fwd_listener *l = ud;
-	static unsigned char buf[65536];
+	unsigned char *buf = malloc(UDP_BUF);	/* one per listener thread: each recvfrom()s into its own */
+
+	if (!buf)
+		return 0;
 
 	for (;;) {
 		struct sockaddr_in from;
 		int flen = sizeof(from), n, i, slot = -1;
 		struct pending *p = NULL;
 
-		n = recvfrom(l->sock, (char *)buf, sizeof(buf), 0, (struct sockaddr *)&from, &flen);
+		n = recvfrom(l->sock, (char *)buf, UDP_BUF, 0, (struct sockaddr *)&from, &flen);
 		if (n < 0 && (WSAGetLastError() == WSAENOTSOCK || WSAGetLastError() == WSAEINTR))
-			return 0;	/* closed: forwarding stopped */
+			break;		/* closed: forwarding stopped */
 		if (n < 0 || n > 65535)
 			continue;
 		EnterCriticalSection(&table_lock);
@@ -933,6 +947,7 @@ static DWORD WINAPI udp_listen(void *ud)
 		}
 		LeaveCriticalSection(&table_lock);
 	}
+	free(buf);
 	return 0;
 }
 

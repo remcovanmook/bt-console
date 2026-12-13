@@ -606,6 +606,8 @@ void session(int sk, const char *peer, const char *link, char **command, int ses
 			_exit(0);
 		}
 		first_input = 0;	/* the passkey prompt had the client's first byte */
+		first_end = 0;		/* and someone typed it: no first-input timeout */
+		last_input = now_ms();	/* the idle timeout counts from here, not from connecting */
 	}
 
 	master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);

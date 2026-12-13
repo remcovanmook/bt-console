@@ -814,6 +814,8 @@ ssize_t gatt_recv(struct gatt *g, void *buf, size_t len)
 			return 0;
 		return n > 0 ? n : -1;
 	}
+	if (g->telnet && len > ATT_MAX_MTU)
+		len = ATT_MAX_MTU;	/* what telnet_decode below takes at once: the rest stays queued */
 	if (g->qlen) {
 		n = g->qlen < len ? g->qlen : len;
 		memcpy(buf, g->q, n);

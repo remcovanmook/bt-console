@@ -98,7 +98,7 @@ install-sdp:
 uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/btconsole $(DESTDIR)/usr/bin/btconsole
 	rm -f $(DESTDIR)$(UNITDIR)/btconsole.service $(DESTDIR)$(UNITDIR)/bluetooth.service.d/btconsole-compat.conf
-	rm -f $(DESTDIR)/etc/init.d/btconsole $(DESTDIR)$(RUNIT_SVDIR)/btconsole/run $(DESTDIR)$(RUNIT_SVDIR)/btconsole/log/run
+	rm -f $(DESTDIR)/etc/init.d/btconsole $(DESTDIR)$(SYSCONFDIR)/init.d/btconsole $(DESTDIR)$(RUNIT_SVDIR)/btconsole/run $(DESTDIR)$(RUNIT_SVDIR)/btconsole/log/run
 
 # Unit tests (no Bluetooth needed).
 check: tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test

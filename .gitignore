@@ -5,8 +5,10 @@ dist/
 build/
 release/
 /macos/.Info.plist
-/macos/tests/kmsg-test
-/tests/kmsg-test.dSYM
+/tests/kmsg-test
+/tests/*.dSYM
 /tests/peers-test
 /tests/access-test
 /tests/hosts-test
+.DS_Store
+/macos/.btconsole-*

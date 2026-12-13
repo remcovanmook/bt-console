@@ -905,11 +905,16 @@ static void describe(const struct target *t, const struct conn *c, char *out, si
 		snprintf(out, len, "%s, its %s service, %u bytes a packet", t->le, c->g.profile, (unsigned)c->g.chunk);
 }
 
-/* The forwards' control channel, over LE or classic (the box's address for it, from adapter SRC). */
-static int forwards_connect(struct target *t, struct extra *x, int le, int console)
+/*
+ * The forwards' control channel, over LE or classic. Classic goes from adapter t->from[FROM], the
+ * one the console's RFCOMM connected from (the race can fall back to another); LE from the first.
+ */
+static int forwards_connect(struct target *t, struct extra *x, int le, int from, int console)
 {
 	const char *src = t->le_from ? t->from[0] : NULL;
 
+	if (!le && strcmp(t->from[from], "00:00:00:00:00:00"))
+		src = t->from[from];
 	if (le)
 		return forward_connect(t->le, t->le_random ? 2 : 1, t->who, src, DEFAULT_FORWARD_LE_PSM, console);
 	if (!t->h.classic[0]) {
@@ -942,7 +947,7 @@ static int client(struct target *t, struct extra *x)
 	describe(t, &c, desc, sizeof(desc));
 	if (client_verbose)
 		fprintf(stderr, "[btconsole] connected to %s; ~. to quit\r\n", desc);
-	if ((x->nf || x->nrf) && forwards_connect(t, x, c.how != RFCOMM, 1) == 0)	/* over the console's link */
+	if ((x->nf || x->nrf) && forwards_connect(t, x, c.how != RFCOMM, c.how == RFCOMM ? c.from : 0, 1) == 0)	/* over the console's link */
 		forward_announce(0);
 
 	link_local(c.g.fd, &console_link);
@@ -1247,7 +1252,7 @@ static int forwards(struct target *t, const char *who, struct extra *x)
 		return 2;
 	le = !t->no_ble && t->le[0] && (t->no_rfcomm || !strcmp(t->h.last, "l2cap") || !t->h.classic[0]);
 	forward_reverse(x->rf, x->nrf);
-	if ((r = forward_listen(x->f, x->nf)) || (r = forwards_connect(t, x, le, 0)))
+	if ((r = forward_listen(x->f, x->nf)) || (r = forwards_connect(t, x, le, 0, 0)))
 		return r;
 	return forward_run();
 }

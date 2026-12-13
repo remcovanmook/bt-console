@@ -237,10 +237,19 @@ private final class Chan {
     var reading = false, writing = false
     var sent = 0, rcvd = 0, peerTotal = 0
     var netEOF = false, endSent = false, peerEnd = false, shut = false, discard = false
+    var peerReset = false              // the box said "reset": it needn't hear one back
     var last = Date()
     var dropped = 0
     var rev = false                    // -R: the connection came in at the box
     var label: String { spec.map { "\($0.remote)/\($0.proto)" } ?? "channel \(num)" }
+
+    // The channel's events stop coming here. Its Pipe outlives the Chan (the opener holds every one, and
+    // IOBluetooth or CoreBluetooth can still say it closed, or that a write completed): they go nowhere.
+    func detach() {
+        channel?.onData = { _ in }
+        channel?.onClosed = {}
+        channel?.onWritable = {}
+    }
 }
 
 private final class Reverse {           // -R: what the box listens on for us
@@ -377,7 +386,7 @@ final class Forwarder: NSObject {
         stopped = true
         for l in listeners { l.source?.cancel(); Darwin.close(l.fd) }
         listeners = []
-        for c in chans { closeLocal(c); c.state = .closed }
+        for c in chans { closeLocal(c); c.detach(); c.state = .closed }
         chans = []
     }
 
@@ -426,8 +435,9 @@ final class Forwarder: NSObject {
         trace("from the box: \(text)")
         let f = text.split(separator: " ", maxSplits: 2).map(String.init)
         guard f.count >= 2 else { return }
-        if f[0] == "end", f.count == 3, let n = number(f[1]), let total = Int(f[2]), let c = chan(n) { peerEnded(c, total); return }
-        if f[0] == "reset", let n = number(f[1]), let c = chan(n) { peerReset(c); return }
+        // a connection's end can beat its data channel's open (the box's service closed at once): it counts
+        if f[0] == "end", f.count == 3, let n = number(f[1]), let total = Int(f[2]), let c = conn(n) { peerEnded(c, total); return }
+        if f[0] == "reset", let n = number(f[1]), let c = conn(n) { peerReset(c); return }
         if f[0] == "incoming", f.count == 3, let n = number(f[1]), let port = Int(f[2]) { incoming(n, port); return }
         if let id = Int(f[1]), let r = reverses.first(where: { $0.id == id && !$0.up }) {
             if f[0] == "no" {           // what -R asked for isn't there: btconsole fails
@@ -468,9 +478,9 @@ final class Forwarder: NSObject {
                     forget(c); return
                 }
                 c.channel = p
-                p.onData = { [unowned self, unowned c] in chanData(c, $0) }
-                p.onClosed = { [unowned self, unowned c] in chanClosed(c) }
-                p.onWritable = { [unowned self, unowned c] in pump(c); progress(c) }
+                p.onData = { [weak self, weak c] in if let self = self, let c = c { self.chanData(c, $0) } }
+                p.onClosed = { [weak self, weak c] in if let self = self, let c = c { self.chanClosed(c) } }
+                p.onWritable = { [weak self, weak c] in if let self = self, let c = c { self.pump(c); self.progress(c) } }
                 relay(c)
             }
         }
@@ -480,6 +490,11 @@ final class Forwarder: NSObject {
     private func number(_ s: String) -> Int? { s.hasPrefix("0x") ? Int(s.dropFirst(2), radix: 16) : Int(s) }
 
     private func chan(_ n: Int) -> Chan? { chans.first { $0.num == n && $0.channel != nil && $0.state != .closed } }
+
+    // The connection on channel n, also while its data channel is still opening
+    private func conn(_ n: Int) -> Chan? {
+        chans.first { $0.num == n && ($0.state == .connecting || $0.state == .relay || ($0.state == .asked && $0.channel != nil)) }
+    }
 
     // ---- local side ----
 
@@ -507,10 +522,10 @@ final class Forwarder: NSObject {
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         c.fd = fd
         let rs = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
-        rs.setEventHandler { [unowned self, unowned c] in self.netRead(c) }
+        rs.setEventHandler { [weak self, weak c] in if let self = self, let c = c { self.netRead(c) } }
         c.readSource = rs                // started once the connection is relaying
         let ws = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: .main)
-        ws.setEventHandler { [unowned self, unowned c] in self.netWrite(c) }
+        ws.setEventHandler { [weak self, weak c] in if let self = self, let c = c { self.netWrite(c) } }
         c.writeSource = ws
     }
 
@@ -651,7 +666,7 @@ final class Forwarder: NSObject {
     private func relay(_ c: Chan) {
         c.state = .relay
         c.last = Date()
-        if c.discard, c.num != 0 { send("reset \(c.num)") }   // the local side went while we waited
+        if c.discard, !c.peerReset, c.num != 0 { send("reset \(c.num)") }   // the local side went while we waited
         if c.fd >= 0 && !c.netEOF { setReading(c, true) }
         if !c.toNet.isEmpty { if c.spec?.udp == true { udpOut(c) } else { netWrite(c) } }   // what came before the "ok"
         pump(c)
@@ -668,8 +683,10 @@ final class Forwarder: NSObject {
         progress(c)
     }
 
+    // Before the data channel is up too: relay() then acts on it.
     private func peerReset(_ c: Chan) {
-        guard c.state == .relay else { return }
+        guard c.state != .idle, c.state != .closed else { return }
+        c.peerReset = true
         closeLocal(c)
         c.toNet = []; c.toBT = []
         c.discard = true
@@ -678,7 +695,7 @@ final class Forwarder: NSObject {
     }
 
     private func peerEnded(_ c: Chan, _ total: Int) {
-        guard c.state == .relay, !c.peerEnd else { return }
+        guard c.state != .idle, c.state != .closed, !c.peerEnd else { return }
         c.peerEnd = true
         c.peerTotal = total
         progress(c)
@@ -719,7 +736,7 @@ final class Forwarder: NSObject {
         c.toBT = []; c.toNet = []
         c.sent = 0; c.rcvd = 0; c.peerTotal = 0
         c.netEOF = false; c.endSent = false; c.peerEnd = false; c.shut = false; c.discard = false
-        c.dropped = 0; c.src = sockaddr_in()
+        c.peerReset = false; c.dropped = 0; c.src = sockaddr_in()
         c.state = .idle
     }
 
@@ -727,6 +744,7 @@ final class Forwarder: NSObject {
     private func forget(_ c: Chan) {
         if opening === c { opening = nil; openNext() }
         idle(c)
+        c.detach()
         c.state = .closed
         chans.removeAll { $0 === c }
     }

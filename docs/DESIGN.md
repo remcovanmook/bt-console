@@ -241,7 +241,7 @@ A name found among the paired devices is appended to the hosts file under the na
 
 ## The clients
 
-All three clients connect to RFCOMM channel 22 directly, answer the server's size query for the terminal, and quit on `~.` at the start of a line. Escape sequences in what is typed (arrow keys, the terminal's own replies) don't count as typing for `~.`.
+All three clients connect to RFCOMM channel 22 directly, or over LE where that wins the race ([BLE.md](BLE.md)), answer the server's size query for the terminal, and quit on `~.` at the start of a line. Escape sequences in what is typed (arrow keys, the terminal's own replies) don't count as typing for `~.`.
 
 - **Linux** (`btconsole NAME`, in `src/btconsole.c`): with several adapters it connects from the one paired with the box; `-i hci1` picks one. It looks names up among the paired devices through BlueZ over D-Bus; without bluetoothd it knows only addresses and the hosts file.
 - **macOS** (`macos/src/btconsole/main.swift`, IOBluetooth): `/dev/cu.<name>` doesn't work on macOS 26: the port opens but no channel is ever set up. The client opens the channel itself; the header of the Swift file lists what macOS 26 needs for that. macOS asks once per terminal app for Bluetooth access. `-vv` (or `BTCONSOLE_DEBUG=1`) traces the SDP query and channel open. `--probe NAME` prints the prompt and exits. The first connection after the box restarted can time out ("no RFCOMM connection within 30 s"); the next one works.

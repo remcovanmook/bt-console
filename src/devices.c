@@ -628,12 +628,12 @@ int devices_main(int argc, char **argv)
 				continue;
 			}
 			if (!yes) {
-				char answer[16] = "";
+				char yn[16] = "";
 
 				printf("remove %s (%s)? It loses console access until it pairs again. [y/N] ",
 				       devs[k].name, devs[k].address);
 				fflush(stdout);
-				if (!fgets(answer, sizeof(answer), stdin) || (answer[0] != 'y' && answer[0] != 'Y'))
+				if (!fgets(yn, sizeof(yn), stdin) || (yn[0] != 'y' && yn[0] != 'Y'))
 					continue;
 			}
 			if (own || (!strcmp(cmd, "remove") && via_daemon)) {

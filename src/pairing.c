@@ -36,6 +36,7 @@
 #include <unistd.h>
 
 #include "daemon.h"
+#include "devices.h"
 #include "ev.h"
 #include "util.h"
 
@@ -83,7 +84,7 @@ static int parse_key(const char *s)
  * colons themselves, so only a suffix that is a key, or that isn't part of an existing path, is
  * split off. 0, or -1 with why.
  */
-int pairing_parse_button(const char *spec, char *dev, size_t len, int *key, char *why, size_t wlen)
+static int pairing_parse_button(const char *spec, char *dev, size_t len, int *key, char *why, size_t wlen)
 {
 	const char *colon = strrchr(spec, ':');
 
