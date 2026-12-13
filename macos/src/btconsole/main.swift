@@ -675,8 +675,8 @@ if leOpts.service != nil || leOpts.write != nil || leOpts.notify != nil {
     leOpts.notify = leOpts.notify ?? leOpts.write
 }
 if noBLE && (noRFCOMM || leOnly) { fail("btconsole: --no-ble with --no-rfcomm, or with an option for a BLE adapter, leaves nothing") }
-if (mode == .probe || !forwardSpecs.isEmpty) && leOnly { fail("btconsole: --probe and -L go over RFCOMM, not to a BLE serial adapter") }
-if (mode == .probe || mode == .forward) && noRFCOMM { fail("btconsole: --probe and -N go over RFCOMM") }
+if (mode == .probe || !forwardSpecs.isEmpty) && leOnly { fail("btconsole: --probe and -L need a btconsole server, not a BLE serial adapter") }
+if mode == .probe && noRFCOMM { fail("btconsole: --probe goes over RFCOMM") }
 
 if mode == .scan {
     guard positional.isEmpty else { fail(usage) }

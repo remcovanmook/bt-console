@@ -37,6 +37,8 @@ struct options {
 	int rfcomm, channel, sdp, connectable;
 	/* BLE: the L2CAP channel's PSM (0: none), the advertised name (NULL: the adapter's) */
 	int ble, psm;
+	/* the LE connection interval asked of the devices that connect, in 1.25 ms units (0: the adapter's own) */
+	int le_int_min, le_int_max;
 	const char *name;
 	/* pairing mode: the button (DEVICE[:KEY]) that opens it, held for hold_ms; an LED; the window */
 	const char *button, *led;
