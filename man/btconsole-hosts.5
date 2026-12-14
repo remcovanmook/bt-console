@@ -1,0 +1,129 @@
+.\" SPDX-License-Identifier: GPL-2.0-or-later
+.Dd December 14, 2026
+.Dt BTCONSOLE-HOSTS 5
+.Os
+.Sh NAME
+.Nm btconsole-hosts
+.Nd the boxes the btconsole client knows
+.Sh SYNOPSIS
+.Nm ~/.btconsole/hosts
+.Sh DESCRIPTION
+The hosts file names the boxes and adapters
+.Xr btconsole 1
+connects to, and keeps what it learned connecting to them.
+.Nm btconsole Ar name
+looks
+.Ar name
+up here first.
+.Pp
+The client writes it: a box found among the paired devices or in an LE scan
+is added, and each connection updates what was learned.
+It may also be edited by hand, for
+.Cm user=
+and
+.Cm identity=
+in particular.
+Lines and keys the client doesn't know, and comments, are kept as they are.
+.Sh FORMAT
+A line per box:
+.Bd -literal -offset indent
+name   key=value ...
+.Ed
+.Pp
+Fields are separated by spaces or tabs; a
+.Ql #
+starts a comment, to the end of the line.
+.Ar name
+is compared without case, and a space or
+.Ql #
+in it matches a
+.Ql -
+here: the client writes
+.Ql living room
+as
+.Ql living-room .
+The first line with the name counts.
+.Ss Keys
+.Bl -tag -width Ds
+.It Cm classic= Ns Ar address
+The box's classic address, for RFCOMM.
+.It Cm channel= Ns Ar n
+Its RFCOMM channel; default 22.
+.It Cm le= Ns Ar address Ns Op / Ns Cm public | random
+Its LE address, and the address's type.
+On a Linux box this is its classic address, public.
+The macOS client writes the UUID macOS gives the device here instead.
+.It Cm profile= Ns Ar name
+A BLE serial adapter's kind, from
+.Nm btconsole Fl -profiles ;
+the client sets it when it finds one by its services.
+.It Cm user= Ns Ar name
+The user to log in as, as
+.Xr ssh_config 5 Ns 's
+.Cm User .
+.Ar user Ns @ Ns Ar name
+and
+.Fl l
+win over it.
+.It Cm identity= Ns Ar file
+A key file to offer first, as
+.Cm IdentityFile ;
+.Ql ~/
+is the home directory.
+.Fl I
+wins over it.
+.It Cm box=btconsole
+The box is
+.Nm btconsole serve :
+it sent its link report on an earlier connection.
+The client then sends a key login over RFCOMM and GATT too; without it, only
+over the L2CAP channel, or when a user is named, so that a serial adapter is
+never sent one.
+The client writes it.
+.It Cm last= Ns Cm rfcomm | l2cap | gatt
+The transport that won the last connection.
+.It Cm rfcomm_ms= Ns Ar ms , Cm l2cap_ms= Ns Ar ms
+How long each transport usually takes to connect, smoothed: each new time
+counts for a quarter.
+The race starts the L2CAP channel first where
+.Cm l2cap_ms
+is set, and gives the first a head start of one and a half times its time,
+between 250 and 750 ms.
+.El
+.Pp
+.Cm last=
+and the times are the client's; editing them only changes which transport
+starts first.
+.Ss Short forms
+Also read, never written:
+.Bd -literal -offset indent
+name   address   [channel]
+.Ed
+.Pp
+a classic address and channel; and the lines of
+.Pa ~/.bleconsole/hosts ,
+the LE client's older file:
+.Bd -literal -offset indent
+name   address   [public|random]   [profile]
+.Ed
+.Pp
+An entry in both files is merged, this file's keys first.
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa ~/.btconsole/hosts
+This file; on Windows
+.Pa %USERPROFILE%\e.btconsole\ehosts .
+The client makes the directory, mode 0700, and the file with a commented
+header.
+.It Pa ~/.bleconsole/hosts
+The older LE hosts file, read where it exists.
+.El
+.Sh EXAMPLES
+.Bd -literal -offset indent
+nanopi  classic=AA:BB:CC:DD:EE:FF channel=22 le=AA:BB:CC:DD:EE:FF/public box=btconsole last=l2cap l2cap_ms=310 rfcomm_ms=1150
+aircon  le=11:22:33:44:55:66/random profile=airconsole
+lab     classic=11:22:33:44:55:77 user=ops identity=~/.ssh/lab_ed25519
+.Ed
+.Sh SEE ALSO
+.Xr btconsole 1 ,
+.Xr ssh_config 5

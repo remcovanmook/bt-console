@@ -1,0 +1,203 @@
+.\" SPDX-License-Identifier: GPL-2.0-or-later
+.Dd December 14, 2026
+.Dt BTCONSOLE.CONF 5
+.Os
+.Sh NAME
+.Nm btconsole.conf
+.Nd the Bluetooth console server's settings
+.Sh SYNOPSIS
+.Nm /etc/btconsole/btconsole.conf
+.Sh DESCRIPTION
+.Nm
+holds the options of
+.Xr btconsole-serve 8 ,
+on every init system.
+.Bl -bullet
+.It
+.Sy One option a line :
+its long name without the dashes, then its value if it takes one, after
+spaces or
+.Ql = .
+.It
+.Sy Comments and blank lines :
+a line whose first non-blank character is
+.Ql #
+is a comment.
+.It
+.Sy The command line wins :
+an option given there too keeps the command line's value, and the log says so.
+.It
+.Sy Strict :
+a name it doesn't know is an error: the server doesn't start, and a reload
+changes nothing.
+.It
+.Sy "No file"
+is no error: every option has its default.
+.El
+.Pp
+.Nm btconsole reload ,
+or
+.Dv SIGHUP ,
+reads the file again; new sessions get the new settings.
+.Cm adapter
+and
+.Cm storage
+need a restart.
+.Sh SETTINGS
+Each is the option of the same name in
+.Xr btconsole-serve 8 ,
+which says more.
+.Ss The console
+.Bl -tag -width Ds
+.It Cm adapter Ar hciN Ns | Ns Ar address
+Only this adapter.
+Default: every adapter.
+.It Cm max-sessions Ar n
+Sessions open at once, on every transport together, 1 to 1000.
+Default 8.
+.It Cm insecure
+Accept any device, paired or not, and unencrypted links.
+.It Cm storage Ar dir
+bluetoothd's state directory.
+Default
+.Pa /var/lib/bluetooth .
+.It Cm idle-timeout Ar time
+Log a session out after
+.Ar time
+with no input:
+seconds, or a number with
+.Ql s ,
+.Ql m
+or
+.Ql h .
+Default 0, never.
+.It Cm first-input-timeout Ar time
+Drop a connection that sends no key within
+.Ar time .
+Default 30s; 0 is never.
+.It Cm no-winsize
+Don't ask the client's terminal for its size.
+.It Cm no-pubkey
+No key logins: passwords only.
+.It Cm kmsg Op Ar level
+The kernel log on every console connection, at
+.Ar level
+.Pq Cm emerg No to Cm debug , No or 0 to 7
+and more urgent.
+Default level
+.Cm info .
+.El
+.Ss RFCOMM
+.Bl -tag -width Ds
+.It Cm no-rfcomm
+No console over RFCOMM.
+.It Cm channel Ar n
+The RFCOMM channel, 1 to 30.
+Default 22.
+.It Cm no-connectable
+Don't manage the adapter's connectable setting.
+.It Cm no-sdp
+Don't publish the Serial Port SDP record.
+.El
+.Ss Bluetooth LE
+.Bl -tag -width Ds
+.It Cm no-ble
+No console over LE.
+.It Cm psm Ar psm
+The L2CAP channel's PSM, 0x80 to 0xff; 0 for the GATT service only.
+Default 0xc3.
+.It Cm name Ar name
+The name to advertise.
+Default: the adapter's.
+.It Cm le-interval Ar min Ns - Ns Ar max
+The LE connection interval to ask for, in ms; 0 leaves the adapter's.
+Default
+.Ql 15-15 .
+.El
+.Ss Pairing mode
+.Bl -tag -width Ds
+.It Cm button Ar device Ns Op : Ns Ar key
+An input device's key that opens pairing mode when held.
+.It Cm hold Ar seconds
+How long to hold it, 0.1 to 60.
+Default 3.
+.It Cm no-grab
+Let others see the button too.
+.It Cm led Ar name
+The LED, under
+.Pa /sys/class/leds ,
+to blink while pairing mode is open.
+.It Cm pairing-window Ar seconds
+How long it stays open, 10 to 3600.
+Default 120.
+.It Cm pairing-classic
+Discoverable over Classic too.
+.El
+.Ss Forwarding
+.Bl -tag -width Ds
+.It Cm forward-psm Ar psm
+The classic L2CAP PSM, for Linux clients; 0 for none.
+Default 0x1001.
+.It Cm forward-channel Ar n
+The RFCOMM channel, for macOS and Windows clients; 0 for none.
+Default 23.
+.It Cm forward-le-psm Ar psm
+The LE PSM; 0 for none.
+Default 0xc5.
+.El
+.Pp
+Which user may reach which port is the access list's
+.Cm forward= ,
+not a setting here; see
+.Xr btconsole-access 5 .
+.Ss The daemon
+.Bl -tag -width Ds
+.It Cm control Ar path
+The control socket.
+Default
+.Pa /run/btconsole/control .
+.It Cm control-group Ar group
+A group that may ask for the status.
+.It Cm command Ar command Op Ar arg ...
+The session command, split at spaces;
+.Ql {pty}
+is the pty's name.
+A command after
+.Fl -
+on the command line wins.
+Default: agetty, OpenWrt's
+.Pa login.sh ,
+busybox getty, or login.
+.El
+.Pp
+.Cm config
+and
+.Cm help
+are command-line options only.
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /etc/btconsole/btconsole.conf
+This file; elsewhere with
+.Fl -config ,
+or under another
+.Ev SYSCONFDIR
+at build time.
+.It Pa /etc/config/btconsole
+OpenWrt: only whether the server runs.
+.El
+.Sh EXAMPLES
+.Bd -literal -offset indent
+# the kernel log, warnings and worse
+kmsg warn
+idle-timeout 30m
+
+# pairing mode on the WPS button, with its LED
+button /dev/input/by-path/platform-gpio-keys-event:KEY_WPS_BUTTON
+led blue:wps
+
+# a serial bridge instead of a login
+command /usr/bin/picocom -b 115200 /dev/ttyUSB0
+.Ed
+.Sh SEE ALSO
+.Xr btconsole-access 5 ,
+.Xr btconsole-serve 8

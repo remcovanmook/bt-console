@@ -139,7 +139,7 @@ btconsole -I ~/.ssh/lab_ed25519 nanopi   # offer this key first
 - **The hosts file** keeps a box's user and key: `nanopi classic=... user=kim identity=~/.ssh/lab_ed25519`.
 - **The client asks, the box answers.** The client's first bytes name the user and a key; the box answers with a challenge only for a key that would log in, so a FIDO key or a confirming agent is asked only for a signature that counts. The signature covers the box's address, the purpose and a fresh nonce, and is an ssh signature in its own namespace (`btconsole`), so it can't be replayed elsewhere, nor an ssh login's here. A box before 0.7 never sees it: its getty discards it.
 - **The client goes by the box's report** to tell a btconsole box from a serial adapter, which must not be sent anything: over the box's LE channel it knows; over RFCOMM or GATT, once the box has sent its link report on an earlier connection (`box=btconsole` in the hosts file), or when you named a user.
-- **On the box:** sshd's rules for `authorized_keys`: the file, `~/.ssh` and the home directory must belong to the user (or root) and not be writable by others; lines with `command=`, `from=`, `principals=`, `cert-authority` or `expiry-time=` are skipped, since btconsole can't honour them; a locked account (`!` in `/etc/shadow`) is refused. For root on OpenWrt, `/etc/dropbear/authorized_keys` counts too. `btconsole serve --no-pubkey` turns keys off.
+- **On the box:** sshd's rules for `authorized_keys`: the file, `~/.ssh` and the home directory must belong to the user (or root) and not be writable by others; lines with `command=`, `from=`, `principals=`, `cert-authority`, `expiry-time=`, `no-pty` or an option btconsole doesn't know are skipped, since it can't honour them (`restrict` and the other `no-` options are fine); a locked account (`!` in `/etc/shadow`) is refused. For root on OpenWrt, `/etc/dropbear/authorized_keys` counts too. `btconsole serve --no-pubkey` turns keys off.
 - **The box's log names the key:** `logged in as kim with ED25519 key SHA256:... (/home/kim/.ssh/authorized_keys:3; access list line 2)`; `-v` on the client says which key it used.
 
 ## Bluetooth Low Energy
@@ -337,7 +337,7 @@ $ sudo btconsole devices allow "*" --users "*,!root"   # every other device: any
 $ btconsole devices                                    # the access column shows each device's line
 ```
 
-It's a plain file. A device may have several lines, one per set of users; the device's own lines count if it has any, else the `*` lines, and among those the first line that allows the user:
+It's a plain file. A device may have several lines, one per set of users. The first line that matches the device, by its address or `*`, says which lines count: the device's own, or the `*` lines (so put the `*` lines last). Among those, the first line that allows the user is that user's line:
 
 ```
 # device            users        options
@@ -396,6 +396,7 @@ The own backend runs on one adapter: `hci0`, unless `adapter` says otherwise. It
 - **[docs/BLE.md](docs/BLE.md):** the console over BLE: the adapters the client knows, the client on each platform, and the server.
 - **[docs/FORWARDING.md](docs/FORWARDING.md):** port forwarding, `btconsole -L` and `-R`.
 - **[docs/DESIGN.md](docs/DESIGN.md):** how it works, why not BlueZ's `rfcomm`, and the hardware it runs on.
+- **The man pages,** in [`man/`](man) and installed with btconsole: `btconsole(1)`, `btconsole-serve(8)`, `btconsole-devices(8)`, `btconsole.conf(5)`, `btconsole-access(5)` and `btconsole-hosts(5)`, every option and every file.
 - **[docs/BUILDING.md](docs/BUILDING.md):** building from source, and making a release.
 
 ## Licence

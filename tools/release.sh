@@ -13,7 +13,7 @@
 #                                  .../releases/latest/download/btconsole-install.ps1 always
 #                                  serves the newest release's copy.
 #   btconsole-linux-ARCH.sh        Linux self-installers: the static binary, the service files and
-#                                  the configuration file
+#                                  the configuration file, and the man pages
 #   btconsole-macos.sh             the macOS client, as a self-installer (with --macos)
 #   btconsole-windows-ARCH.exe     the Windows client (x64, arm64), and
 #   btconsole-windows-install.ps1  what installs it for the user
@@ -96,6 +96,13 @@ c=$stage/common
 mkdir -p "$c/doc/licenses"
 cp -R init/* "$c/"
 cp README.md LICENSE "$c/doc/"
+# the man pages, gzipped, laid out as under /usr/share/man (the packages; the self-installer)
+tools/check-man.sh >&2 || die "the man pages don't check out (tools/check-man.sh)"
+for f in man/*.[158]; do
+	n=${f#man/}
+	mkdir -p "$c/man/man${n##*.}"
+	gzip -9nc "$f" > "$c/man/man${n##*.}/$n.gz"
+done
 cp "$BASU_SRC/LICENSE.LGPL2.1" "$c/doc/licenses/basu-LICENSE.LGPL2.1"
 # zig env: JSON from older zigs, ZON (.lib_dir = "...", relative to here) from newer ones
 zig_lib=$(${ZIG:-zig} env | sed -n -e 's/.*"lib_dir": *"\([^"]*\)".*/\1/p' -e 's/.*\.lib_dir = "\([^"]*\)".*/\1/p')

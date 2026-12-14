@@ -56,7 +56,18 @@ INIT      ?= $(shell if [ -f /etc/rc.common ]; then echo procd; \
 # runit service definitions; enable one by linking it into the service directory
 RUNIT_SVDIR ?= $(SYSCONFDIR)/sv
 
-install: btconsole install-$(INIT) install-conf
+install: btconsole install-$(INIT) install-conf install-man
+
+# The man pages (man/): the client in section 1, the files in 5, the server and the admin
+# commands in 8
+MANDIR    ?= $(PREFIX)/share/man
+MAN1      := man/btconsole.1
+MAN5      := man/btconsole.conf.5 man/btconsole-access.5 man/btconsole-hosts.5
+MAN8      := man/btconsole-serve.8 man/btconsole-devices.8
+install-man:
+	for f in $(MAN1); do install -D -m 644 $$f $(DESTDIR)$(MANDIR)/man1/$${f#man/}; done
+	for f in $(MAN5); do install -D -m 644 $$f $(DESTDIR)$(MANDIR)/man5/$${f#man/}; done
+	for f in $(MAN8); do install -D -m 644 $$f $(DESTDIR)$(MANDIR)/man8/$${f#man/}; done
 
 install-bin: btconsole
 	install -D -m 755 btconsole $(DESTDIR)$(PREFIX)/bin/btconsole
@@ -115,6 +126,8 @@ uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/btconsole $(DESTDIR)/usr/bin/btconsole
 	rm -f $(DESTDIR)$(UNITDIR)/btconsole.service $(DESTDIR)$(UNITDIR)/bluetooth.service.d/btconsole-compat.conf
 	rm -f $(DESTDIR)/etc/init.d/btconsole $(DESTDIR)$(SYSCONFDIR)/init.d/btconsole $(DESTDIR)$(RUNIT_SVDIR)/btconsole/run $(DESTDIR)$(RUNIT_SVDIR)/btconsole/log/run
+	rm -f $(addprefix $(DESTDIR)$(MANDIR)/man1/,$(notdir $(MAN1))) $(addprefix $(DESTDIR)$(MANDIR)/man5/,$(notdir $(MAN5))) \
+		$(addprefix $(DESTDIR)$(MANDIR)/man8/,$(notdir $(MAN8)))
 
 # Unit tests (no Bluetooth needed).
 check: tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test tests/term-test tests/sshkey-test tests/login-test
@@ -125,6 +138,7 @@ check: tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test tests
 	tests/term-test
 	tests/sshkey-test
 	tests/login-test
+	tools/check-man.sh
 
 tests/kmsg-test: tests/kmsg-test.c src/kmsg.c src/kmsg.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ tests/kmsg-test.c src/kmsg.c
@@ -156,4 +170,4 @@ tests/peers-test: tests/peers-test.c src/peers.c $(HDRS)
 clean:
 	rm -f btconsole btconsole.service.tmp bluetooth-compat.conf.tmp tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test tests/term-test tests/sshkey-test tests/login-test
 
-.PHONY: all check install install-bin install-conf install-systemd install-procd install-openrc install-sysvinit install-runit install-sdp uninstall clean
+.PHONY: all check install install-bin install-conf install-systemd install-procd install-openrc install-sysvinit install-runit install-sdp install-man uninstall clean

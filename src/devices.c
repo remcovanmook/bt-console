@@ -4,12 +4,15 @@
  *
  * Server side:
  *   btconsole devices                      list paired devices: who has console access, who's trusted
- *   btconsole devices untrust WHO|--all    take away trust (other profiles without asking)
- *   btconsole devices remove WHO           delete the bond: no more console access
- *   btconsole devices allow WHO [--users LIST] [--sc] [--mitm] [--nopasswd] [--forward PORTS] [--command CMD]
- *   btconsole devices deny WHO             the access list (access.c): who gets which console
- *   btconsole devices unlist WHO
- * WHO is a number from the list, a name or a unique part of one, or an address.
+ *   btconsole devices untrust WHO...|--all take away trust (other profiles without asking)
+ *   btconsole devices remove [--yes] WHO...  delete the bond: no more console access
+ *   btconsole devices enrol WHO...         enrol without the passkey (enrol.c)
+ *   btconsole devices allow WHO... [--users LIST] [--key] [--sc] [--mitm] [--nopasswd] [--noconsole]
+ *                                  [--forward PORTS] [--command CMD]
+ *   btconsole devices deny WHO...          the access list (access.c): who gets which console
+ *   btconsole devices unlist WHO...
+ * WHO is a number from the list, a name or a unique part of one, or an address. man/btconsole-devices.8
+ * documents them.
  *
  * Client side: dbus_find_paired() resolves a name to an address from this machine's paired devices,
  * and dbus_paired_adapters() says which local adapter(s) hold the pairing, to connect from.
@@ -389,10 +392,10 @@ static void devices_usage(FILE *f)
 		"       btconsole devices untrust WHO... | --all       take away trust\n"
 		"       btconsole devices remove [--yes] WHO...        delete the bond: no more console access\n"
 		"       btconsole devices enrol WHO...                 enrol without the passkey\n"
-		"       btconsole devices allow WHO [--users LIST] [--key] [--sc] [--mitm] [--nopasswd]\n"
+		"       btconsole devices allow WHO... [--users LIST] [--key] [--sc] [--mitm] [--nopasswd]\n"
 		"                                   [--noconsole] [--forward PORTS] [--command CMD]\n"
-		"       btconsole devices deny WHO                     no console for it\n"
-		"       btconsole devices unlist WHO                   take its lines out of the access list\n"
+		"       btconsole devices deny WHO...                  no console, no forwards\n"
+		"       btconsole devices unlist WHO...                take its lines out of the access list\n"
 		"\n"
 		"WHO is a number from the list, an address, a name, or a unique part of a name\n"
 		"(3 characters or more). remove asks first when run at a terminal.\n"
