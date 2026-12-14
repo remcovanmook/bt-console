@@ -4,6 +4,10 @@
  * far end sends goes to the terminal as is, and keys arrive as the escape sequences a Linux terminal
  * would send. Terminal size works as in src/term.h: we answer CSI 18 t and send the CSI 48 reports
  * for mode 2048 ourselves.
+ *
+ * Typing after a pause can take a second or more to reach the far end while the Bluetooth link wakes
+ * up. Keys that got no answer yet (nothing at all has come back since) change the cursor's shape
+ * after PENDING_MS, back as soon as anything arrives.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -45,11 +49,33 @@ static int link_shown = -1, link_done;
 /* Windows says nothing of the link's encryption here: the server's report does */
 static const struct link_info link_local_none = LINK_UNKNOWN;
 
+/* Keys the far end hasn't answered yet: all below under out_lock, which also orders what we write. */
+#define PENDING_MS 300
+static CRITICAL_SECTION out_lock;
+static HANDLE pending_ev;		/* auto-reset: keys went out with nothing pending before */
+static int show_pending;		/* a console with VT output and keyboard input */
+static int pending, pending_shown;
+static ULONGLONG pending_since;
+static int far_shape;			/* the cursor shape the far end last asked for (CSI Ps SP q), 0: the user's */
+static int out_state, out_utf8;		/* where the output stream is: 0, 0 between characters and sequences */
+static void cursor_shape(int shape);
+
 void wincon_restore(void)
 {
 	if (!console_set)
 		return;
 	console_set = 0;
+	if (show_pending) {	/* no waiting: a thread ExitProcess ended may have held it */
+		int locked = TryEnterCriticalSection(&out_lock);
+
+		pending = 0;	/* and the cursor stays as it was */
+		if (pending_shown) {
+			pending_shown = 0;
+			cursor_shape(far_shape);
+		}
+		if (locked)
+			LeaveCriticalSection(&out_lock);
+	}
 	if (in_console)
 		SetConsoleMode(hin, in_mode);
 	if (out_console)
@@ -58,7 +84,7 @@ void wincon_restore(void)
 	SetConsoleOutputCP(out_cp);
 }
 
-static void out_bytes(const void *buf, size_t n)
+static void out_raw(const void *buf, size_t n)
 {
 	DWORD w;
 	const char *p = buf;
@@ -67,6 +93,112 @@ static void out_bytes(const void *buf, size_t n)
 		p += w;
 		n -= w;
 	}
+}
+
+/* Follow the stream far enough to know when a sequence of ours wouldn't land inside one of its. */
+static void out_track(const uint8_t *p, size_t n)
+{
+	for (; n; p++, n--) {
+		uint8_t c = *p;
+
+		switch (out_state) {
+		case 0:		/* text */
+			if (c == 0x1b)
+				out_state = 1, out_utf8 = 0;
+			else if (out_utf8 && (c & 0xc0) == 0x80)
+				out_utf8--;
+			else
+				out_utf8 = c >= 0xf0 && c <= 0xf4 ? 3 : c >= 0xe0 && c <= 0xef ? 2 : c >= 0xc2 && c <= 0xdf;
+			break;
+		case 1:		/* after ESC */
+			out_state = c == '[' ? 2 : c == ']' || c == 'P' || c == '_' || c == '^' || c == 'X' ? 3 :
+				    c >= 0x20 && c <= 0x2f ? 1 : 0;
+			break;
+		case 2:		/* CSI */
+			if (c == 0x1b)
+				out_state = 1;
+			else if (c >= 0x40 && c <= 0x7e)
+				out_state = 0;
+			break;
+		case 3:		/* OSC, DCS and the like, to BEL or ST */
+			if (c == 7)
+				out_state = 0;
+			else if (c == 0x1b)
+				out_state = 4;
+			break;
+		default:	/* ESC inside one */
+			out_state = c == '\\' ? 0 : 3;
+		}
+	}
+}
+
+static void cursor_shape(int shape)
+{
+	char seq[16];
+
+	out_raw(seq, snprintf(seq, sizeof(seq), "\033[%d q", shape));
+}
+
+/* What arrived goes out, under out_lock. */
+static void out_bytes(const void *buf, size_t n)
+{
+	out_raw(buf, n);
+	out_track(buf, n);
+}
+
+/* Something arrived: the keys got through. Under out_lock. */
+static void answered(void)
+{
+	pending = 0;
+	if (pending_shown) {
+		pending_shown = 0;
+		cursor_shape(far_shape);	/* the stream was between sequences when it changed, and nothing came since */
+	}
+}
+
+static DWORD WINAPI pending_thread(void *arg)
+{
+	(void)arg;
+	for (;;) {
+		WaitForSingleObject(pending_ev, INFINITE);
+		for (;;) {
+			ULONGLONG age;
+
+			EnterCriticalSection(&out_lock);
+			if (!pending || pending_shown) {
+				LeaveCriticalSection(&out_lock);
+				break;
+			}
+			age = GetTickCount64() - pending_since;
+			if (age >= PENDING_MS) {
+				if (!out_state && !out_utf8) {	/* else the far end stopped inside a sequence: leave it */
+					pending_shown = 1;
+					/* a blinking block; a blinking underline where the far end asked for a block */
+					cursor_shape(far_shape == 1 || far_shape == 2 ? 3 : 1);
+				}
+				LeaveCriticalSection(&out_lock);
+				break;
+			}
+			LeaveCriticalSection(&out_lock);
+			Sleep((DWORD)(PENDING_MS - age));
+		}
+	}
+	return 0;
+}
+
+/* Keys going out. */
+static void key_send(const char *buf, size_t n)
+{
+	if (show_pending) {
+		EnterCriticalSection(&out_lock);
+		if (!pending) {
+			pending = 1;
+			pending_since = GetTickCount64();
+			SetEvent(pending_ev);
+		}
+		LeaveCriticalSection(&out_lock);
+	}
+	con_send(buf, n);
 }
 
 /* ---- terminal size (src/term.h) ---- */
@@ -93,6 +225,10 @@ static void send_size(int report)
 static int client_csi(void *ud, const struct csi *c)
 {
 	(void)ud;
+	if (!c->priv && c->inter && c->final == 'q') {	/* DECSCUSR: the shape to go back to */
+		far_shape = c->nparam ? c->param[0] : 0;
+		return 0;
+	}
 	if (!c->priv && !c->inter && c->final == 't' && c->nparam == 1 && c->param[0] == 18) {
 		send_size(8);
 		return 1;
@@ -130,7 +266,7 @@ static int typed(const char *buf, size_t n)
 			tilde = 0;
 			at_line_start = 0;
 			if (c == '.') {
-				con_send(out, o);
+				key_send(out, o);
 				return 1;
 			}
 			if (c != '~')
@@ -143,12 +279,12 @@ static int typed(const char *buf, size_t n)
 		if (!esc_track(&et, (uint8_t)c))
 			at_line_start = (c == '\r' || c == '\n');
 		if (o >= sizeof(out) - 2) {
-			con_send(out, o);
+			key_send(out, o);
 			o = 0;
 		}
 	}
 	if (o)
-		con_send(out, o);
+		key_send(out, o);
 	return 0;
 }
 
@@ -255,6 +391,7 @@ static BOOL WINAPI ctrl_handler(DWORD type)
 void wincon_setup(const char *name, int (*send)(const void *buf, size_t n), void (*hangup)(void))
 {
 	prog = name;
+	InitializeCriticalSection(&out_lock);
 	con_send = send;
 	con_hangup = hangup;
 	hin = GetStdHandle(STD_INPUT_HANDLE);
@@ -271,6 +408,10 @@ void wincon_setup(const char *name, int (*send)(const void *buf, size_t n), void
 	if (out_console && !SetConsoleMode(hout, out_mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING |
 					      DISABLE_NEWLINE_AUTO_RETURN))
 		fprintf(stderr, "[%s] this console has no VT mode (Windows 10 1809 or later, or Windows Terminal, has)\r\n", prog);
+	else if (out_console && in_console) {
+		pending_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+		show_pending = pending_ev && CreateThread(NULL, 0, pending_thread, NULL, 0, NULL);
+	}
 	if (in_console)
 		SetConsoleMode(hin, ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_WINDOW_INPUT | ENABLE_EXTENDED_FLAGS |
 				    (in_mode & ENABLE_QUICK_EDIT_MODE));
@@ -347,6 +488,8 @@ void wincon_receive(const void *buf, size_t n)
 {
 	const char *p = buf;
 
+	EnterCriticalSection(&out_lock);
+	answered();
 	while (n) {	/* the buffers above hold a piece of at most RECEIVE_PIECE */
 		size_t k = n < RECEIVE_PIECE ? n : RECEIVE_PIECE;
 
@@ -354,6 +497,7 @@ void wincon_receive(const void *buf, size_t n)
 		p += k;
 		n -= k;
 	}
+	LeaveCriticalSection(&out_lock);
 }
 
 int wincon_held(void)
@@ -365,10 +509,13 @@ void wincon_flush(void)
 {
 	char lbuf[LINK_SCAN_SLACK];
 	uint8_t obuf[LINK_SCAN_SLACK + CSI_SCAN_SLACK];
-	size_t n = link_scan_flush(&ls, lbuf);
+	size_t n;
 
+	EnterCriticalSection(&out_lock);
+	n = link_scan_flush(&ls, lbuf);
 	out_bytes(obuf, csi_feed(&scan, (uint8_t *)lbuf, n, obuf, client_csi, NULL));
 	out_bytes(obuf, csi_flush(&scan, obuf));
+	LeaveCriticalSection(&out_lock);
 }
 
 /* Case-insensitive substring, ASCII only. */
