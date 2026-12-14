@@ -543,7 +543,7 @@ static int tx_acquire_notify(sd_bus_message *m, void *ud, sd_bus_error *err)
 		return sd_bus_reply_method_errorf(m, "org.bluez.Error.Failed", "no sockets");
 	}
 	link_describe(link, sizeof(link), opt.storage, a->index, &la, &pa, -1, -1);
-	pid = session_start(sp[0], peer, link, T_SERVICE);
+	pid = session_start(sp[0], peer, &la, link, T_SERVICE);
 	close(sp[0]);
 	if (pid < 0) {
 		close(sp[1]);

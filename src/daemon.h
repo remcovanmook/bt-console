@@ -32,6 +32,7 @@ struct options {
 	const char *storage;
 	char **command;
 	int insecure, max_sessions, winsize, kmsg_level;
+	int pubkey;			/* key logins (--no-pubkey: 0) */
 	long idle_ms, first_input_ms;
 	/* RFCOMM */
 	int rfcomm, channel, sdp, connectable;
@@ -73,7 +74,7 @@ typedef void (*say_fn)(void *ud, const char *fmt, ...) __attribute__((format(pri
  * Start a session on sk for peer, if the peer table allows it: its process, or -1 (then sk has
  * been told why). The caller closes sk either way.
  */
-pid_t session_start(int sk, const char *peer, const char *link, enum transport t);
+pid_t session_start(int sk, const char *peer, const bdaddr_t *local, const char *link, enum transport t);
 
 /* Re-read the configuration and apply what changed; 0, or -1 if it didn't parse (nothing changed). */
 int daemon_reload(say_fn say, void *ud);

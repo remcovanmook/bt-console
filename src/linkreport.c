@@ -195,30 +195,53 @@ void link_warn(int verdict, const char *why)
 
 /* ---- the report in the output ---- */
 
+/* Which of the prefixes C goes on (at position AT, of those in MAYBE). */
+static int prefixes_with(int maybe, size_t at, char c)
+{
+	static const char link_prefix[] = LINK_OSC, auth_prefix[] = LINK_AUTH_OSC;
+	int m = 0;
+
+	if ((maybe & LINK_FOUND) && link_prefix[at] == c)
+		m |= LINK_FOUND;
+	if ((maybe & AUTH_FOUND) && auth_prefix[at] == c)
+		m |= AUTH_FOUND;
+	return m;
+}
+
 size_t link_scan_feed(struct link_scan *st, const char *in, size_t n, char *out, int *found)
 {
-	static const char prefix[] = LINK_OSC;
-	const size_t plen = sizeof(prefix) - 1;
+	const size_t plen = sizeof(LINK_OSC) - 1;	/* LINK_AUTH_OSC's too */
 	size_t o = 0, i;
+	int m;
 
+	*found = 0;
 	for (i = 0; i < n; i++) {
 		char c = in[i];
 
 		if (st->in_report) {
 			if (c == '\a') {
-				st->report[st->have] = 0;
+				st->cur[st->have] = 0;
+				if (st->in_report == LINK_FOUND) {
+					snprintf(st->report, sizeof(st->report), "%s", st->cur);
+				} else if (st->nauth < (int)(sizeof(st->auth) / sizeof(st->auth[0]))) {
+					memcpy(st->auth[st->nauth++], st->cur, sizeof(st->cur));
+				}	/* else: more than the box ever sends at once */
+				*found |= st->in_report;
 				st->in_report = 0;
 				st->have = 0;
-				*found = 1;
-			} else if (st->have + 1 < sizeof(st->report)) {
-				st->report[st->have++] = c;
+			} else if (st->have + 1 < sizeof(st->cur)) {
+				st->cur[st->have++] = c;
 			}	/* else: too long, the rest is dropped until BEL */
 			continue;
 		}
-		if (c == prefix[st->have]) {
+		if (!st->have)
+			st->maybe = LINK_FOUND | AUTH_FOUND;
+		m = prefixes_with(st->maybe, st->have, c);
+		if (m) {
+			st->maybe = m;
 			st->held[st->have++] = c;
 			if (st->have == plen) {
-				st->in_report = 1;
+				st->in_report = m & LINK_FOUND ? LINK_FOUND : AUTH_FOUND;
 				st->have = 0;
 			}
 			continue;
@@ -227,7 +250,8 @@ size_t link_scan_feed(struct link_scan *st, const char *in, size_t n, char *out,
 			memcpy(out + o, st->held, st->have);
 			o += st->have;
 			st->have = 0;
-			if (c == prefix[0]) {
+			if (c == '\033') {
+				st->maybe = LINK_FOUND | AUTH_FOUND;
 				st->held[st->have++] = c;
 				continue;
 			}
@@ -235,6 +259,15 @@ size_t link_scan_feed(struct link_scan *st, const char *in, size_t n, char *out,
 		out[o++] = c;
 	}
 	return o;
+}
+
+int link_scan_auth(struct link_scan *st, char *out, size_t len)
+{
+	if (!st->nauth)
+		return 0;
+	snprintf(out, len, "%s", st->auth[0]);
+	memmove(st->auth[0], st->auth[1], sizeof(st->auth[0]) * (size_t)--st->nauth);
+	return 1;
 }
 
 size_t link_scan_flush(struct link_scan *st, char *out)

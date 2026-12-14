@@ -29,11 +29,24 @@ struct console_io console_stream(int *fd);
 int console_loop(const struct console_io *io, const char *no_output_hint);
 
 /*
+ * Before console_loop, while something else has the terminal (the forwards' login): read what the
+ * far end sent, answering its key-login messages, and keep the rest for console_loop. 0, or -1:
+ * the far end is gone.
+ */
+int console_prefetch(const struct console_io *io);
+
+/*
  * What the client saw of the link itself (link_local), for console_loop: it warns at once if that
  * says unencrypted, and again when the server's report (link.h) says it's weak.
  */
 struct link_info;
 extern struct link_info console_link;
+
+/* The key login (clientauth.h) the box's auth messages go to; NULL: none was started. */
+struct client_auth;
+extern struct client_auth *console_auth;
+/* The box sent its link report: it's btconsole serve, not some other serial device. */
+extern int console_saw_box;
 void restore_tty(void);
 
 /* "btconsole-pong k=v ..." -> a readable description. */

@@ -16,6 +16,7 @@
 #include <termios.h>
 #include <unistd.h>
 
+#include "clientauth.h"
 #include "console.h"
 #include "ev.h"
 #include "link.h"
@@ -131,6 +132,76 @@ static int client_csi(void *ud, const struct csi *c)
 #define CONSOLE_EV_MAX	384	/* the forwards' descriptors: as many as the event loop holds */
 
 struct link_info console_link = LINK_UNKNOWN;
+struct client_auth *console_auth;
+int console_saw_box;
+
+/*
+ * What console_prefetch() read before console_loop(): kept as it came, for console_loop to take
+ * first; the auth messages in it already answered (pre_answered of them, which it then skips).
+ */
+static struct {
+	char buf[16384];
+	size_t len, off;
+	int gone;		/* the far end closed after it */
+	struct link_scan ls;
+	int answered;
+} pre;
+
+/* The box's key-login messages (clientauth.h): the answers go back as they came, in AUTH_OSC. */
+static void auth_messages(const struct console_io *io, struct link_scan *ls)
+{
+	char msg[200], reply[1100], osc[1200];
+	int n;
+
+	while (link_scan_auth(ls, msg, sizeof(msg))) {
+		if (ls != &pre.ls && pre.answered > 0) {
+			pre.answered--;	/* answered before console_loop() */
+			continue;
+		}
+		if (ls == &pre.ls)
+			pre.answered++;
+		if (!console_auth)
+			continue;
+		switch (ca_answer(console_auth, msg, reply, sizeof(reply))) {
+		case CA_REPLY:
+			if (!strcmp(reply, "none") && console_auth->hint[0])
+				fprintf(stderr, "\r\n[%s] %s\r\n", prog, console_auth->hint);
+			n = snprintf(osc, sizeof(osc), AUTH_OSC "%s\a", reply);
+			if (n > 0 && (size_t)n < sizeof(osc))
+				io->send(io->ud, osc, (size_t)n);
+			break;
+		case CA_OK:
+			if (client_verbose)
+				fprintf(stderr, "\r\n[%s] logged in as %s with %s\r\n", prog, console_auth->user, reply);
+			break;
+		default:
+			break;
+		}
+	}
+}
+
+int console_prefetch(const struct console_io *io)
+{
+	char lbuf[sizeof(pre.buf) + LINK_SCAN_SLACK];
+	size_t room = sizeof(pre.buf) - pre.len;
+	ssize_t n;
+	int found = 0;
+
+	if (pre.gone)
+		return -1;
+	if (room == 0)
+		return 0;	/* it waits in the link until console_loop() */
+	n = io->recv(io->ud, pre.buf + pre.len, room);
+	if (n < 0) {
+		pre.gone = 1;
+		return -1;
+	}
+	link_scan_feed(&pre.ls, pre.buf + pre.len, (size_t)n, lbuf, &found);
+	pre.len += (size_t)n;
+	if (found & AUTH_FOUND)
+		auth_messages(io, &pre.ls);
+	return 0;
+}
 
 int console_loop(const struct console_io *io, const char *no_output_hint)
 {
@@ -180,7 +251,8 @@ int console_loop(const struct console_io *io, const char *no_output_hint)
 			{ .fd = io->fd, .events = POLLIN },
 			{ .fd = wfd, .events = POLLIN },
 		};
-		int more = io->pending && io->pending(io->ud);
+		int stashed = pre.off < pre.len || pre.gone;
+		int more = stashed || (io->pending && io->pending(io->ud));
 		int wait = more ? 0 : scan.len || (ls.have && !ls.in_report) ? FLUSH_MS : -1, timeout = wait;
 		int nev;
 
@@ -228,7 +300,13 @@ int console_loop(const struct console_io *io, const char *no_output_hint)
 				send_size(io, 48);
 		}
 		if (p[1].revents || more) {
-			n = io->recv(io->ud, buf, sizeof(buf));
+			if (pre.off < pre.len) {	/* what console_prefetch() read, first */
+				n = pre.len - pre.off < sizeof(buf) ? pre.len - pre.off : sizeof(buf);
+				memcpy(buf, pre.buf + pre.off, (size_t)n);
+				pre.off += (size_t)n;
+			} else {
+				n = pre.gone ? -1 : io->recv(io->ud, buf, sizeof(buf));
+			}
 			if (n < 0) {
 				restore_tty();
 				if (client_verbose)
@@ -251,9 +329,12 @@ int console_loop(const struct console_io *io, const char *no_output_hint)
 				pend = 0;	/* the keys got through */
 				cursor_back();
 				n = link_scan_feed(&ls, buf, n, lbuf, &found);
-				if (found) {
+				if (found & AUTH_FOUND)
+					auth_messages(io, &ls);
+				if (found & LINK_FOUND) {
 					link_news(prog, &console_link, ls.report, &link_shown);
 					link_done = 1;
+					console_saw_box = 1;	/* only btconsole serve sends it */
 				} else if (!link_done && !ls.have && !ls.in_report) {
 					/* output, and no report before it: all we know is what we saw */
 					link_news(prog, &console_link, NULL, &link_shown);

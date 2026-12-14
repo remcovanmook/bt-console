@@ -23,6 +23,8 @@
 #include <linux/sockios.h>
 
 #include "access.h"
+#include "auth.h"
+#include "forward.h"
 #include "enrol.h"
 #include "kmsg.h"
 #include "link.h"
@@ -69,15 +71,21 @@ static const char *find_login(void)
 }
 
 /*
- * An access list line with user names (access.c): ask the name here, as a getty would, and hand
- * only an allowed one to login(1), which asks the password. A name that isn't allowed gets the
- * same "Login incorrect" as a wrong password; the log says which it was. LOGFD: the server's log.
+ * How the session logs in, once the key login (key_login(), below) has had its say: as before (the
+ * session command, or the name prompt of login_as()), or straight into login(1) as one user:
+ * with its password, or with none (-f: a key, or nopasswd).
  */
-static void login_as(const struct access_rule *r, const char *peer, const char *login, int logfd)
+enum login_how { LOGIN_AS_BEFORE, LOGIN_PASSWORD, LOGIN_NO_PASSWORD };
+
+struct login_plan {
+	enum login_how how;
+	char user[33];
+};
+
+/* The pty as a getty leaves it: login(1) and its password prompt read lines. */
+static void cooked(void)
 {
-	char host[256] = "", name[128];
 	struct termios t;
-	int tries = 0;
 
 	if (tcgetattr(STDIN_FILENO, &t) == 0) {
 		t.c_lflag |= ICANON | ECHO | ECHOE | ECHOK | ISIG;
@@ -85,9 +93,44 @@ static void login_as(const struct access_rule *r, const char *peer, const char *
 		t.c_oflag |= OPOST | ONLCR;
 		tcsetattr(STDIN_FILENO, TCSANOW, &t);
 	}
+}
+
+/* login(1) for one user, as LP says: doesn't return. */
+static void __attribute__((noreturn)) login_plan_exec(const struct login_plan *lp, const char *login, int logfd)
+{
+	cooked();
+	if (lp->how == LOGIN_NO_PASSWORD)
+		execl(login, "login", "-p", "-f", lp->user, (char *)NULL);
+	else
+		execl(login, "login", "-p", lp->user, (char *)NULL);
+	dprintf(logfd, "exec %s: %s\n", login, strerror(errno));
+	_exit(127);
+}
+
+/*
+ * An access list line with user names (access.c): ask the name here, as a getty would, and hand
+ * only an allowed one to login(1), which asks the password. A name that isn't allowed gets the
+ * same "Login incorrect" as a wrong password; the log says which it was. LOGFD: the server's log.
+ */
+static void login_as(const struct access_rule *r, const char *peer, const char *login, int logfd)
+{
+	char host[256] = "", name[128];
+	struct access_rule ur;
+	int tries = 0;
+
+	cooked();
 	gethostname(host, sizeof(host) - 1);
-	if (r->forced[0]) {
+	if (r->forced[0] && r->nlines <= 1) {
 		snprintf(name, sizeof(name), "%s", r->forced);
+		ur = *r;
+		if (ur.key) {
+			dprintf(logfd, "%s: user %s logs in with a key only, and gave none (access list line %d)\n",
+				peer, name, ur.line);
+			printf("\nThis user logs in with a key only.\n");
+			fflush(stdout);
+			sleep(1);
+			_exit(0);
+		}
 	} else {
 		for (;;) {
 			char *nl;
@@ -101,11 +144,14 @@ static void login_as(const struct access_rule *r, const char *peer, const char *
 				*nl = 0;
 			if (!name[0])
 				continue;	/* Enter on its own: ask again, as a getty does */
-			if (access_user_ok(r, name))
-				break;
-			if (access_valid_user(name))
-				dprintf(logfd, "%s: user %s isn't allowed from this device (access list line %d)\n",
-					peer, name, r->line);
+			/* the name's own line: the device may have one per user (access.c) */
+			if (access_valid_user(name) && access_lookup(ACCESS_FILE, peer, name, &ur)) {
+				if (!ur.key && !ur.command[0])
+					break;
+				dprintf(logfd, "%s: user %s %s (access list line %d)\n", peer, name,
+					ur.key ? "logs in with a key only" : "has a line that runs a command", ur.line);
+			} else if (access_valid_user(name))
+				dprintf(logfd, "%s: %s\n", peer, ur.why);
 			else
 				dprintf(logfd, "%s: not a user name: refused\n", peer);
 			sleep(3);
@@ -114,9 +160,9 @@ static void login_as(const struct access_rule *r, const char *peer, const char *
 				_exit(0);
 		}
 	}
-	if (r->nopasswd) {
+	if (ur.nopasswd) {
 		/* the access list vouches for this device: no password (login -f, as a getty's autologin) */
-		dprintf(logfd, "%s: logged in as %s without a password (access list line %d)\n", peer, name, r->line);
+		dprintf(logfd, "%s: logged in as %s without a password (access list line %d)\n", peer, name, ur.line);
 		execl(login, "login", "-p", "-f", name, (char *)NULL);
 	} else {
 		dprintf(logfd, "%s: login as %s\n", peer, name);
@@ -126,7 +172,8 @@ static void login_as(const struct access_rule *r, const char *peer, const char *
 	_exit(127);
 }
 
-static void exec_command(char **command, const char *pty_path, const struct access_rule *users, const char *peer)
+static void exec_command(char **command, const char *pty_path, const struct access_rule *users,
+			 const struct login_plan *lp, const char *peer)
 {
 	const char *pty_name = pty_path + strlen("/dev/");
 	char *argv[64];
@@ -156,6 +203,8 @@ static void exec_command(char **command, const char *pty_path, const struct acce
 		if (i > STDERR_FILENO)
 			close(i);
 	}
+	if (lp->how != LOGIN_AS_BEFORE)
+		login_plan_exec(lp, find_login(), logfd);
 	if (users)
 		login_as(users, peer, find_login(), logfd);
 	execv(argv[0], argv);
@@ -255,16 +304,28 @@ static int output_csi(void *ud, const struct csi *c)
  * What isn't a ping is handed back in PRE for the session to use as its first input. (Not
  * MSG_PEEK: after a peek on RFCOMM, a read can block for good once the client hangs up.)
  * KMSG_REPLAY_MARKER in front is taken out, and sets *REPLAY.
+ *
+ * A client that logs in with a key starts with its "auth" message (auth.h) instead; that is kept in
+ * AUTH for after the access list, and what came after it, up to and with the wake-up CR, dropped.
  */
 #define PING_WAIT_MS	300
+#define AUTH_WAIT_MS	2000	/* for the rest of an auth message once it has begun (LE: in pieces) */
+#define AUTH_MSG_MAX	1024
 
 static const char marker[] = PING_MARKER, replay_marker[] = KMSG_REPLAY_MARKER;
 #define MLEN	(sizeof(marker) - 1)
 #define RLEN	(sizeof(replay_marker) - 1)
 
-/* 1: a ping, 2: the replay marker, 0: can't tell yet, -1: neither */
+static const char auth_osc[] = AUTH_OSC;
+#define ALEN	(sizeof(auth_osc) - 1)
+
+/* 1: a ping, 2: the replay marker, 3: an auth message (to its BEL), 0: can't tell yet, -1: none of them */
 static int classify(const char *b, size_t n)
 {
+	if (n >= ALEN && !memcmp(b, auth_osc, ALEN))
+		return memchr(b, '\a', n) ? 3 : 0;
+	if (n < ALEN && !memcmp(b, auth_osc, n))
+		return 0;
 	if (n >= RLEN && !memcmp(b, replay_marker, RLEN))
 		return 2;
 	if (n >= MLEN && !memcmp(b, marker, MLEN))
@@ -275,15 +336,16 @@ static int classify(const char *b, size_t n)
 }
 
 static int ping_check(int sk, const char *peer, const char *link, int sessions, char *pre, size_t prelen, ssize_t *npre,
-		      int *replay)
+		      int *replay, char *auth, size_t authlen)
 {
 	char host[256] = "?", msg[512];
 	long end = now_ms() + PING_WAIT_MS;
 	struct sysinfo si;
 	size_t have = 0;
-	int len, c;
+	int len, c, scrubbed = 0;
 
 	*npre = 0;
+	auth[0] = 0;
 	for (;;) {
 		struct pollfd p = { .fd = sk, .events = POLLIN };
 		long left = end - now_ms();
@@ -291,6 +353,10 @@ static int ping_check(int sk, const char *peer, const char *link, int sessions, 
 
 		if (left <= 0 || poll(&p, 1, left) <= 0)
 			break;
+		if (have == prelen) {
+			have = 0;	/* a full buffer that's still an auth message: not one of ours */
+			continue;
+		}
 		n = recv(sk, pre + have, prelen - have, MSG_DONTWAIT);
 		if (n == 0)
 			break;			/* gone: the session's own read sees that */
@@ -300,16 +366,38 @@ static int ping_check(int sk, const char *peer, const char *link, int sessions, 
 			break;
 		}
 		have += n;
-		while ((c = classify(pre, have)) == 2) {
-			memmove(pre, pre + RLEN, have - RLEN);
-			have -= RLEN;
-			*replay = 1;
+		while ((c = classify(pre, have)) >= 2) {
+			if (c == 2) {
+				memmove(pre, pre + RLEN, have - RLEN);
+				have -= RLEN;
+				*replay = 1;
+			} else {
+				size_t m = (char *)memchr(pre, '\a', have) - pre;
+
+				snprintf(auth, authlen, "%.*s", (int)(m - ALEN), pre + ALEN);
+				memmove(pre, pre + m + 1, have - m - 1);
+				have -= m + 1;
+			}
 		}
+		if (c == 0 && have >= ALEN && end - now_ms() < AUTH_WAIT_MS)
+			end = now_ms() + AUTH_WAIT_MS;	/* an auth message on its way */
 		if (c == 1)
 			goto pong;
+		if (c < 0 && auth[0]) {
+			char *cr = memchr(pre, '\r', have);
+
+			if (!cr)
+				continue;	/* the wake-up CR: the rest is dropped up to it */
+			memmove(pre, cr + 1, have - (cr + 1 - pre));
+			have -= cr + 1 - pre;
+			scrubbed = 1;
+			break;
+		}
 		if (c < 0)
 			break;			/* not a ping */
 	}
+	if (auth[0] && !scrubbed)
+		have = 0;	/* no wake-up CR (--no-cr), or not yet: what came after the message goes too */
 	*npre = have;
 	return 0;
 
@@ -357,6 +445,174 @@ static void __attribute__((noreturn)) deny(int sk, const char *peer, const char 
 	sleep(1);		/* let it arrive before the link goes */
 	shutdown(sk, SHUT_RDWR);
 	_exit(0);
+}
+
+/* ---- logging in with a key (auth.c) ---- */
+
+int pubkey_enabled = 1;
+
+#define AUTH_NEXT_MS	10000	/* for the client's next key, after a "no" */
+
+static void auth_send(int sk, const char *msg)
+{
+	char b[300];
+	int n = snprintf(b, sizeof(b), AUTH_OSC "%s\a", msg);
+
+	write_all(sk, b, n);
+}
+
+/*
+ * The client's next auth message into MSG, by DEADLINE (ms): 1; 0: none came; -1: it's gone.
+ * Whatever else comes meanwhile is dropped: keys typed ahead of the login.
+ */
+static int auth_read(int sk, char *msg, size_t len, long deadline)
+{
+	static char buf[AUTH_MSG_MAX + 64];
+	static size_t have;
+
+	for (;;) {
+		char *esc = memchr(buf, 0x1b, have), *bel;
+		struct pollfd p = { .fd = sk, .events = POLLIN };
+		long left;
+		ssize_t n;
+
+		while (esc && (size_t)(buf + have - esc) >= ALEN && memcmp(esc, auth_osc, ALEN))
+			esc = memchr(esc + 1, 0x1b, buf + have - esc - 1);
+		if (!esc || ((size_t)(buf + have - esc) < ALEN && memcmp(esc, auth_osc, buf + have - esc))) {
+			have = 0;	/* nothing of ours here */
+		} else {
+			memmove(buf, esc, buf + have - esc);
+			have -= esc - buf;
+			bel = memchr(buf, '\a', have);
+			if (bel) {
+				snprintf(msg, len, "%.*s", (int)(bel - buf - ALEN), buf + ALEN);
+				memmove(buf, bel + 1, buf + have - bel - 1);
+				have -= bel + 1 - buf;
+				return 1;
+			}
+			if (have == sizeof(buf))
+				have = 0;	/* too long to be ours */
+		}
+		left = deadline - now_ms();
+		if (left <= 0 || poll(&p, 1, left) <= 0)
+			return 0;
+		n = recv(sk, buf + have, sizeof(buf) - have, MSG_DONTWAIT);
+		if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR))
+			return -1;
+		if (n > 0)
+			have += n;
+	}
+}
+
+/*
+ * The client's key login (auth.h), FIRST its first message: the keys it offers, one by one; a
+ * challenge for one that would log in, "no" for the others. Ends with LP set, or as before
+ * (LOGIN_AS_BEFORE): no key worked and the client named no user, so the name is asked as it was.
+ * KEYS 0 (--no-pubkey): "off", and only the user name counts.
+ */
+static void key_login(int sk, const char *peer, const char *box, const char *first, const struct link_info *li, int keys,
+		      struct login_plan *lp)
+{
+	struct access_rule ur;
+	struct auth a;
+	char msg[AUTH_MSG_MAX], why[400], reply[200], desc[120];
+	int r, ok, got;
+
+	memset(&a, 0, sizeof(a));
+	lp->how = LOGIN_AS_BEFORE;
+	r = auth_offer(&a, first, why, sizeof(why));
+	if (r < 0) {
+		logmsg("%s: key login: %s", peer, why);
+		auth_send(sk, "off");
+		return;
+	}
+	if (!keys) {
+		auth_send(sk, "off");
+		r = 0;
+	}
+	while (r == 1) {
+		ok = access_lookup(ACCESS_FILE, peer, a.user, &ur);
+		if (!ok)
+			snprintf(why, sizeof(why), "%s", ur.why);
+		else if (!access_link_ok(&ur, li, why, sizeof(why)))
+			ok = 0;
+		else if (ur.command[0] && !(ok = 0))
+			snprintf(why, sizeof(why), "access list line %d runs a command", ur.line);
+		if (ok)
+			ok = auth_key_allowed(&a, why, sizeof(why));
+		auth_describe(&a, desc, sizeof(desc));
+		if (ok) {
+			auth_challenge(&a, box, reply, sizeof(reply));
+			auth_send(sk, reply);
+		} else {
+			logmsg("%s: %s for %s won't do: %s", peer, desc, a.user, why);
+			auth_send(sk, "no");
+		}
+		for (;;) {
+			got = auth_read(sk, msg, sizeof(msg), now_ms() + (a.challenged ? AUTH_SIG_MS : AUTH_NEXT_MS));
+			if (got < 0) {
+				shutdown(sk, SHUT_RDWR);
+				_exit(0);
+			}
+			if (got == 0) {
+				logmsg("%s: key login: no answer from the client%s", peer, a.challenged ? " to the challenge" : "");
+				goto fallback;
+			}
+			if (strncmp(msg, "sig=", 4))
+				break;	/* the next key, or none */
+			if (auth_check(&a, "console", box, msg + 4, why, sizeof(why))) {
+				logmsg("%s: logged in as %s with %s (%s; access list line %d)", peer, a.user, desc, a.where, ur.line);
+				auth_send(sk, "ok");
+				lp->how = LOGIN_NO_PASSWORD;
+				snprintf(lp->user, sizeof(lp->user), "%s", a.user);
+				return;
+			}
+			logmsg("%s: %s for %s: %s", peer, desc, a.user, why);
+			auth_send(sk, "no");
+		}
+		if (!strcmp(msg, "none"))
+			break;
+		r = auth_offer(&a, msg, why, sizeof(why));
+		if (r < 0) {
+			logmsg("%s: key login: %s", peer, why);
+			break;
+		}
+	}
+fallback:
+	/*
+	 * The device's forwarding channel logged in as this user (or is logging in, its password
+	 * being asked now, beside this console): that login counts here too, as ssh's shared
+	 * connections do, so the password isn't asked twice.
+	 */
+	if (a.user[0] && access_lookup(ACCESS_FILE, peer, a.user, &ur) && access_link_ok(&ur, li, why, sizeof(why)) &&
+	    !ur.command[0] && forward_logged_in(peer, a.user, FORWARD_LOGIN_WAIT_MS)) {
+		logmsg("%s: logged in as %s: its forwarding channel did (access list line %d)", peer, a.user, ur.line);
+		auth_send(sk, "ok via=forward");
+		lp->how = LOGIN_NO_PASSWORD;
+		snprintf(lp->user, sizeof(lp->user), "%s", a.user);
+		return;
+	}
+	if (!a.explicit)
+		return;		/* no user named: the name prompt, as before */
+	if (!access_lookup(ACCESS_FILE, peer, a.user, &ur))
+		deny(sk, peer, ur.why, "Login incorrect.");
+	if (!access_link_ok(&ur, li, why, sizeof(why)))
+		deny(sk, peer, why, "This console needs a better pairing from this device.");
+	if (ur.key) {
+		snprintf(why, sizeof(why), "user %s logs in with a key only (access list line %d), and no key of the client's did",
+			 a.user, ur.line);
+		deny(sk, peer, why, "This user logs in with a key only.");
+	}
+	if (ur.command[0])
+		return;		/* the line's command decides */
+	snprintf(lp->user, sizeof(lp->user), "%s", a.user);
+	if (ur.nopasswd) {
+		logmsg("%s: logged in as %s without a password (access list line %d)", peer, a.user, ur.line);
+		lp->how = LOGIN_NO_PASSWORD;
+	} else {
+		logmsg("%s: login as %s", peer, a.user);
+		lp->how = LOGIN_PASSWORD;
+	}
 }
 
 /* command= from the access list: split at spaces (no quoting), in place. */
@@ -537,12 +793,14 @@ static int kmsg_flush(struct out *o)
 	return kmsg_pending(k) > 0;
 }
 
-void session(int sk, const char *peer, const char *link, char **command, int sessions)
+void session(int sk, const char *peer, const char *box, const char *link, char **command, int sessions)
 {
 	struct winsize ws = { .ws_row = 24, .ws_col = 80 };
 	struct csi_scan in_scan = { .hold = 1 }, out_scan = { .hold = 0 };
 	struct sess st = { .peer = peer };
-	char buf[4096], pts[64], pre[256];
+	char buf[4096], pts[64], pre[AUTH_MSG_MAX + 64], auth[AUTH_MSG_MAX];
+	struct login_plan lp = { LOGIN_AS_BEFORE, "" };
+	struct link_info li = LINK_UNKNOWN;
 	struct access_rule rule;
 	const struct access_rule *users = NULL;
 	static char *own_argv[64];
@@ -575,7 +833,7 @@ void session(int sk, const char *peer, const char *link, char **command, int ses
 	sigaddset(&sigs, SIGINT);
 	sigprocmask(SIG_UNBLOCK, &sigs, NULL);
 
-	if (ping_check(sk, peer, link, sessions, pre, sizeof(pre), &npre, &replay)) {
+	if (ping_check(sk, peer, link, sessions, pre, sizeof(pre), &npre, &replay, auth, sizeof(auth))) {
 		shutdown(sk, SHUT_RDWR);
 		_exit(0);
 	}
@@ -592,12 +850,11 @@ void session(int sk, const char *peer, const char *link, char **command, int ses
 	}
 
 	/* The access list: may this device have a console, and which (access.c)? */
-	if (access_lookup(ACCESS_FILE, peer, &rule)) {
-		struct link_info li = LINK_UNKNOWN;
+	if (link)
+		link_parse(link, &li);
+	if (access_lookup(ACCESS_FILE, peer, NULL, &rule)) {
 		char why[160];
 
-		if (link)
-			link_parse(link, &li);
 		if (!access_link_ok(&rule, &li, why, sizeof(why)))
 			deny(sk, peer, why, "This console needs a better pairing from this device.");
 		if (rule.command[0]) {
@@ -626,6 +883,22 @@ void session(int sk, const char *peer, const char *link, char **command, int ses
 		first_input = 0;	/* the passkey prompt had the client's first byte */
 		first_end = 0;		/* and someone typed it: no first-input timeout */
 		last_input = now_ms();	/* the idle timeout counts from here, not from connecting */
+	}
+
+	/*
+	 * A client that said who it is (auth.h): its keys, or the user it named. Only where the session
+	 * is a login: not for a command (command=, serve's own), nor without login(1).
+	 */
+	if (auth[0]) {
+		if (command == default_command() && find_login())
+			key_login(sk, peer, box, auth, &li, pubkey_enabled, &lp);
+		else
+			auth_send(sk, "off");
+		if (lp.how != LOGIN_AS_BEFORE) {
+			users = NULL;
+			first_end = 0;	/* someone is there: the client logged in, or named its user */
+			last_input = now_ms();
+		}
 	}
 
 	sigprocmask(SIG_BLOCK, &sigs, NULL);	/* the signalfd's, below */
@@ -677,7 +950,7 @@ void session(int sk, const char *peer, const char *link, char **command, int ses
 	}
 	if (pid == 0) {
 		close(sk);
-		exec_command(command, pts, users, peer);
+		exec_command(command, pts, users, &lp, peer);
 	}
 	logmsg("%s: session started on %s (pid %d)", peer, pts, pid);
 

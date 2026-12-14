@@ -20,6 +20,12 @@ int forward_psm_valid(long psm);
 /* ---- the daemon ---- */
 
 int forward_start(void);
+/*
+ * The box, in a console's session: is a control channel from PEER logged in as USER? While one is
+ * logging in as USER, waits for it, at most WAIT_MS. Its password counts for the console too.
+ */
+int forward_logged_in(const char *peer, const char *user, long wait_ms);
+#define FORWARD_LOGIN_WAIT_MS	130000	/* the box gives a login LOGIN_MS (120 s), and a little */
 void forward_stop(void);
 void forward_reload(const struct options *old, say_fn say, void *ud);
 void forward_status(say_fn say, void *ud);
@@ -51,6 +57,20 @@ int forward_listen(struct forward_spec *f, int n);
  * box ends the forwards, not the process. 0, or the exit status.
  */
 int forward_connect(const char *address, int le, const char *name, const char *src, unsigned psm, int console);
+/*
+ * Before forward_connect: log in on the control channel (the box asks it, since 0.7) as USER
+ * (NULL: the local name; EXPLICIT: named by -l, USER@ or the hosts file), with IDENTITY's key
+ * first (NULL: none), at the box with these addresses (classic, LE; "": not known). The ports are asked for once
+ * logged in; a box before 0.7 is used as before.
+ */
+void forward_login(const char *user, int explicit, const char *identity, const char *classic, const char *le);
+/*
+ * Beside a console, before it takes the terminal: run until the login is done (a password asked
+ * on the terminal, if no key works), at most MS, reading the console IO meanwhile
+ * (console_prefetch()). 0: logged in (or no login); -1: not.
+ */
+struct console_io;
+int forward_login_wait(long ms, const struct console_io *io);
 /* btconsole -N, before forward_connect: where to try once if the control channel never comes up there (the
  * other transport). Arguments as forward_connect's. */
 void forward_fallback(const char *address, int le, const char *src, unsigned psm);

@@ -52,6 +52,7 @@
 
 #include "bt.h"
 #include "ble.h"
+#include "clientauth.h"
 #include "console.h"
 #include "enrol.h"
 #include "forward.h"
@@ -79,7 +80,7 @@ static void usage(FILE *f)
 		"                                       the console, and ports forwarded to the box's localhost\n"
 		"                                       (-L), or from it to this machine's (-R)\n"
 		"       btconsole scan [-a] [-t SECONDS] [-i ADAPTER]   what is in range, and paired\n"
-		"       btconsole -l, --list                   known hosts and paired devices\n"
+		"       btconsole --list                     known hosts and paired devices\n"
 		"       btconsole --profiles                   the BLE serial adapters it knows\n"
 		"       btconsole -V, --version\n"
 		"       btconsole serve [options] [-- command ...]   run the server (btconsole serve --help)\n"
@@ -106,6 +107,13 @@ static void usage(FILE *f)
 		"      --no-cr            don't send a CR on connecting\n"
 		"  -v, --verbose          say what it connected to and how (-vv: which connection started\n"
 		"                         when, which won and why the other lost; also BTCONSOLE_DEBUG=1)\n"
+		"logging in (as ssh: the box checks the user's ~/.ssh/authorized_keys):\n"
+		"  USER@NAME, -l, --login USER\n"
+		"                         log in as USER (default: the hosts file's user=, else your own\n"
+		"                         name, and the box's login prompt if no key works)\n"
+		"  -I, --identity FILE    offer this key first (default: the hosts file's identity=), then\n"
+		"                         ssh-agent's keys, then ~/.ssh/id_ed25519 and id_ecdsa. Ed25519\n"
+		"                         and ECDSA P-256; an encrypted key file through the agent\n"
 		"BLE serial adapters (these imply --no-rfcomm):\n"
 		"  -r, --random           ADDRESS is a random address (default: what bluetoothd saw, else public)\n"
 		"  -p, --profile NAME     the adapter's kind (default: found by its services)\n"
@@ -221,6 +229,8 @@ struct target {
 	int channel_arg, random, encrypt, no_cr, pace_ms, dmesg;
 	int no_rfcomm, no_ble;
 	struct gatt_want want;
+	const char *user;	/* -l, or USER@ in front of the name */
+	const char *identity;	/* -I */
 	/* resolved */
 	const char *who;
 	struct host h;		/* the hosts file's entry, and what connecting adds to it */
@@ -258,6 +268,8 @@ static const struct option client_opts[] = {
 	{ "pace", required_argument, NULL, 'P' },
 	{ "count", required_argument, NULL, 'c' },
 	{ "all", no_argument, NULL, 'A' },
+	{ "login", required_argument, NULL, 'l' },
+	{ "identity", required_argument, NULL, 'I' },
 	{ "help", no_argument, NULL, 'h' },
 	{ NULL, 0, NULL, 0 }
 };
@@ -288,7 +300,7 @@ static int parse_client(int argc, char **argv, int ping, struct target *t, struc
 	/* options before NAME, after it and after the channel alike: getopt stops at each word that isn't one
 	 * (musl's doesn't reorder), which goes in POS; after "--" everything does */
 	for (;;) {
-		c = getopt_long(argc, argv, "+i:kL:R:Nvrp:b:c:h", client_opts, NULL);
+		c = getopt_long(argc, argv, "+i:kL:R:Nvrp:b:c:l:I:h", client_opts, NULL);
 		if (c == -1) {
 			if (optind >= argc)
 				break;
@@ -313,6 +325,14 @@ static int parse_client(int argc, char **argv, int ping, struct target *t, struc
 		case '6': t->want.no_channel = 1; break;
 		case 'C': t->no_cr = 1; break;
 		case 'v': client_verbose++; break;
+		case 'l':
+			if (!*optarg || strlen(optarg) > 32 || strchr(optarg, ' ')) {
+				fprintf(stderr, "btconsole: -l %s: a user name\n", optarg);
+				return -1;
+			}
+			t->user = optarg;
+			break;
+		case 'I': t->identity = optarg; break;
 		case 'r': t->random = 1; le_only = 1; break;
 		case 'p':
 			if (!ble_profile_named(optarg)) {
@@ -454,6 +474,18 @@ static int resolve(struct target *t, const char *who)
 	int i, r;
 
 	hosts_files(path, old);
+	if (strchr(who, '@') && !is_address(who)) {
+		static char user[64];
+		const char *at = strrchr(who, '@');
+
+		if (at == who || at - who > 32 || !at[1]) {
+			fprintf(stderr, "btconsole: %s: USER@NAME\n", who);
+			return -1;
+		}
+		snprintf(user, sizeof(user), "%.*s", (int)(at - who), who);
+		t->user = user;
+		who = at + 1;
+	}
 	host_init(&t->h, who);
 	t->who = who;
 	if (is_address(who)) {
@@ -903,6 +935,8 @@ static void remember(struct target *t, const struct conn *c)
 	if (!h->classic[0] && !t->le_random && is_address(t->le) &&
 	    (c->how == L2CAP || (c->how == GATT && !strcmp(c->g.profile, BLE_SERVE_PROFILE))))
 		snprintf(h->classic, sizeof(h->classic), "%.17s", t->le);
+	if (c->how == L2CAP)
+		h->box = 1;	/* only btconsole serve has the channel */
 	if (c->how == GATT && !h->profile[0] && strcmp(c->g.profile, BLE_SERVE_PROFILE) &&
 	    ble_profile_named(c->g.profile))
 		snprintf(h->profile, sizeof(h->profile), "%s", c->g.profile);
@@ -962,6 +996,71 @@ static int candidates(const struct target *t)
 	return 0;
 }
 
+/* ---- logging in with a key (clientauth.h) ---- */
+
+/* The user to log in as; *EXPLICIT: named (-l, USER@, the hosts file's user=), not just the local name. */
+static const char *login_user(const struct target *t, int *explicit)
+{
+	*explicit = 1;
+	if (t->user)
+		return t->user;
+	if (t->h.user[0])
+		return t->h.user;
+	*explicit = 0;
+	return NULL;
+}
+
+/* -I, or the hosts file's identity= (~/ for the home directory). */
+static const char *login_identity(const struct target *t)
+{
+	static char path[PATH_MAX];
+
+	if (t->identity)
+		return t->identity;
+	if (!t->h.identity[0])
+		return NULL;
+	if (!strncmp(t->h.identity, "~/", 2)) {
+		home_dir(path, sizeof(path), t->h.identity + 2);
+		return path;
+	}
+	return t->h.identity;
+}
+
+/* The forwards log in too (forward.h). */
+static void forwards_login(const struct target *t)
+{
+	int explicit;
+	const char *user = login_user(t, &explicit);
+
+	forward_login(user, explicit, login_identity(t), t->h.classic, t->le);
+}
+
+/*
+ * The console's first bytes: the key login's first message (clientauth.h), for a box that is
+ * btconsole serve: over its L2CAP channel, one that sent a link report before (the hosts file's
+ * box=), or when a user was named. Not for anything else on RFCOMM or GATT: a serial adapter
+ * would put it on its serial line.
+ */
+static void console_login(struct target *t, struct conn *c)
+{
+	static struct client_auth ca;
+	char msg[1100], osc[1200];
+	int explicit, n;
+	const char *user = login_user(t, &explicit);
+
+	if (c->how != L2CAP && !t->h.box && !explicit)
+		return;
+	if (c->how == GATT && strcmp(c->g.profile, BLE_SERVE_PROFILE))
+		return;		/* a serial adapter's profile */
+	ca_init(&ca, user, explicit, t->h.classic, t->le, "console", login_identity(t));
+	ca_first(&ca, msg, sizeof(msg));
+	n = snprintf(osc, sizeof(osc), AUTH_OSC "%s\a", msg);
+	if (n > 0 && (size_t)n < sizeof(osc)) {
+		gatt_send(&c->g, osc, (size_t)n);
+		console_auth = &ca;
+	}
+}
+
 static void describe(const struct target *t, const struct conn *c, char *out, size_t len)
 {
 	if (c->how == RFCOMM)
@@ -999,7 +1098,7 @@ static int client(struct target *t, struct extra *x)
 	struct console_io io;
 	struct conn c;
 	char desc[200];
-	int r;
+	int r, fwd = 0;
 
 	if (candidates(t) < 0)
 		return 2;
@@ -1016,20 +1115,35 @@ static int client(struct target *t, struct extra *x)
 	describe(t, &c, desc, sizeof(desc));
 	if (client_verbose)
 		fprintf(stderr, "[btconsole] connected to %s; ~. to quit\r\n", desc);
-	if ((x->nf || x->nrf) && forwards_connect(t, x, c.how != RFCOMM, c.how == RFCOMM ? c.from : 0, 1) == 0)	/* over the console's link */
-		forward_announce(0);
+	if (x->nf || x->nrf) {
+		forwards_login(t);
+		fwd = forwards_connect(t, x, c.how != RFCOMM, c.how == RFCOMM ? c.from : 0, 1) == 0;	/* over the console's link */
+	}
 
 	link_local(c.g.fd, &console_link);
 	if (c.how != RFCOMM && console_link.le < 0)
 		console_link.le = 1;
+	/* first the login, then the kernel log's marker, then the wake-up CR: the box takes them in that order */
+	console_login(t, &c);
 	if (t->dmesg)
 		gatt_send(&c.g, KMSG_REPLAY_MARKER, sizeof(KMSG_REPLAY_MARKER) - 1);
 	if (!t->no_cr)
 		gatt_send(&c.g, "\r", 1);
+	/* the forwards log in before the console takes the terminal: a password is asked here */
 	io = gatt_console(&c.g);
+	if (fwd && forward_login_wait(FORWARD_LOGIN_WAIT_MS, &io) == 0)
+		forward_announce(0);
 	r = console_loop(&io, c.how == RFCOMM ?
 			 "before any output: is this device paired with the server? Its log says why" : NULL);
 	close(c.g.fd);
+	if (console_saw_box && !t->h.box && t->by_name) {
+		char path[PATH_MAX], old[PATH_MAX];
+
+		t->h.box = 1;	/* btconsole serve: the next connection logs in with a key */
+		hosts_files(path, old);
+		if (hosts_save(path, &t->h) < 0 && client_verbose)
+			fprintf(stderr, "btconsole: %s: %s\n", path, strerror(errno));
+	}
 	return r;
 }
 
@@ -1337,6 +1451,7 @@ static int forwards(struct target *t, const char *who, struct extra *x)
 	else if (!le && !t->no_ble && t->le[0])
 		forward_fallback(t->le, t->le_random ? 2 : 1, t->le_from ? t->from[0] : NULL, DEFAULT_FORWARD_LE_PSM);
 	forward_reverse(x->rf, x->nrf);
+	forwards_login(t);
 	if ((r = forward_listen(x->f, x->nf)) || (r = forwards_connect(t, x, le, 0, 0)))
 		return r;
 	return forward_run();
@@ -1347,6 +1462,7 @@ static void subcommand_first(int argc, char **argv)
 {
 	static const char *const takes_value[] = {
 		"-i", "--adapter", "-L", "--forward", "-R", "--reverse", "--forward-psm", "-p", "--profile",
+		"-l", "--login", "-I", "--identity",
 		"--service", "--write", "--notify", "-b", "--baud", "--pace", "-c", "--count", "-t", "--time",
 	};
 	char *sub;
@@ -1389,8 +1505,8 @@ int main(int argc, char **argv)
 		return serve_main(argc - 1, argv + 1);
 	if (!strcmp(argv[1], "status") || !strcmp(argv[1], "reload") || !strcmp(argv[1], "drop"))
 		return control_main(argc - 1, argv + 1);
-	if (!strcmp(argv[1], "--list") || !strcmp(argv[1], "-l"))
-		return list_hosts();
+	if (!strcmp(argv[1], "--list") || (!strcmp(argv[1], "-l") && argc == 2))
+		return list_hosts();	/* "-l" alone, as before; "-l USER" is the login */
 	if (!strcmp(argv[1], "--profiles")) {
 		for (i = 0; i < ble_n_profiles; i++)
 			printf("%-11s %s\n            service %s\n", ble_profiles[i].name, ble_profiles[i].what,

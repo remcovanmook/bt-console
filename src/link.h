@@ -91,19 +91,30 @@ extern int client_verbose;
 void link_news(const char *prog, const struct link_info *local, const char *report, int *shown);
 
 /*
- * The clients: find the report in what the server sends. Feed it every chunk before anything else
- * looks at it; what isn't the report is passed on in OUT (size: n + LINK_SCAN_SLACK), and *FOUND is
- * set when the report is complete (in st->report).
+ * The clients: find the report, and the box's key-login messages (AUTH_OSC, sshkey.h: same
+ * length, same start), in what the server sends. Feed it every chunk before anything else looks
+ * at it; what isn't one of them is passed on in OUT (size: n + LINK_SCAN_SLACK), and *FOUND says
+ * what was complete in it: LINK_FOUND (the report, in st->report) and AUTH_FOUND (link_scan_auth()
+ * has them, in order).
  */
+#define LINK_AUTH_OSC	"\033]btconsole;auth "	/* = AUTH_OSC */
+enum { LINK_FOUND = 1, AUTH_FOUND = 2 };
+
 struct link_scan {
-	size_t have;		/* bytes of LINK_OSC matched, or of the report after it */
-	int in_report;
-	char report[160];
+	size_t have;		/* bytes of a prefix matched, or of the report after it */
+	int in_report;		/* LINK_FOUND or AUTH_FOUND: in that message */
+	int maybe;		/* which prefixes still match (LINK_FOUND | AUTH_FOUND) */
+	char report[200];	/* the last link report */
+	char cur[200];		/* the message coming in */
+	char auth[4][200];	/* auth messages not yet taken */
+	int nauth;
 	char held[24];
 };
 #define LINK_SCAN_SLACK	sizeof(((struct link_scan *)0)->held)
 size_t link_scan_feed(struct link_scan *st, const char *in, size_t n, char *out, int *found);
 /* Pass on what was held back (a lone ESC, say), into OUT; how many bytes. */
 size_t link_scan_flush(struct link_scan *st, char *out);
+/* The next auth message the box sent (without AUTH_OSC and BEL), into OUT; 0 when there's none. */
+int link_scan_auth(struct link_scan *st, char *out, size_t len);
 
 #endif

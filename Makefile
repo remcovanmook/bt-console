@@ -17,13 +17,21 @@ override CFLAGS += -DSYSCONFDIR='"$(SYSCONFDIR)"'
 # finds that out when it runs.
 BASU      ?= build/native/prefix
 LIBBASU   := $(BASU)/lib/libbasu.a
+# SSH keys (sshkey.c) and what checks and makes their signatures: Monocypher (Ed25519, SHA-512)
+# and micro-ecc (P-256), in src/vendor, with their licences there.
+CRYPTO    := src/sshkey.c src/sha256.c src/uecc.c src/vendor/monocypher/monocypher.c \
+	     src/vendor/monocypher/monocypher-ed25519.c
+# The client's keys (ssh-agent, key files) and its side of a key login
+CLIENTKEYS := src/sshagent.c src/clientauth.c
+# The box's logins with a key or, for forwarding, a password: auth.c, pubkey.c, passwd.c, crypt.c
+LOGIN     := src/auth.c src/pubkey.c src/passwd.c src/crypt.c
 # The server (serve.c and what it runs), the client (btconsole.c: RFCOMM, and gatt.c, telnet.c,
 # blescan.c for Bluetooth LE; hosts.c) and what both use.
 SRCS      := src/btconsole.c src/serve.c src/rfcomm.c src/control.c src/ev.c src/adapter.c src/peers.c \
 	     src/links.c src/own.c src/gattd.c src/sdp.c src/ble.c src/bluez.c src/pairing.c src/devices.c \
 	     src/forward.c src/gatt.c src/telnet.c src/blescan.c src/hosts.c \
 	     src/access.c src/console.c src/enrol.c src/kmsg.c src/link.c src/linkreport.c src/session.c \
-	     src/sha512crypt.c src/term.c src/util.c
+	     src/sha512crypt.c src/term.c src/util.c $(CRYPTO) $(LOGIN) $(CLIENTKEYS)
 override CFLAGS += -I$(BASU)/include -pthread
 override LDLIBS += $(LIBBASU) -pthread -lrt -lm
 
@@ -109,12 +117,14 @@ uninstall:
 	rm -f $(DESTDIR)/etc/init.d/btconsole $(DESTDIR)$(SYSCONFDIR)/init.d/btconsole $(DESTDIR)$(RUNIT_SVDIR)/btconsole/run $(DESTDIR)$(RUNIT_SVDIR)/btconsole/log/run
 
 # Unit tests (no Bluetooth needed).
-check: tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test tests/term-test
+check: tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test tests/term-test tests/sshkey-test tests/login-test
 	tests/kmsg-test
 	tests/peers-test
 	tests/access-test
 	tests/hosts-test
 	tests/term-test
+	tests/sshkey-test
+	tests/login-test
 
 tests/kmsg-test: tests/kmsg-test.c src/kmsg.c src/kmsg.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ tests/kmsg-test.c src/kmsg.c
@@ -131,11 +141,19 @@ tests/hosts-test: tests/hosts-test.c src/hosts.c src/hosts.h
 tests/term-test: tests/term-test.c src/term.c src/term.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $(LDFLAGS) -o $@ tests/term-test.c src/term.c
 
+# SSH keys and signatures, against ssh-keygen's (tests/sshkey-test.c, tests/sshkey/)
+tests/sshkey-test: tests/sshkey-test.c $(CRYPTO) src/sshagent.c $(HDRS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $(LDFLAGS) -o $@ tests/sshkey-test.c $(CRYPTO) src/sshagent.c
+
+# the box's login checks: shadow formats and rules, authorized_keys, a signed login (tests/login-test.c)
+tests/login-test: tests/login-test.c $(LOGIN) $(CRYPTO) src/access.c src/util.c src/sha512crypt.c $(HDRS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $(LDFLAGS) -o $@ tests/login-test.c $(LOGIN) $(CRYPTO) src/access.c src/util.c src/sha512crypt.c
+
 # the peer table against a fake loop and backend (tests/peers-test.c)
 tests/peers-test: tests/peers-test.c src/peers.c $(HDRS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $(LDFLAGS) -o $@ tests/peers-test.c src/peers.c
 
 clean:
-	rm -f btconsole btconsole.service.tmp bluetooth-compat.conf.tmp tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test tests/term-test
+	rm -f btconsole btconsole.service.tmp bluetooth-compat.conf.tmp tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test tests/term-test tests/sshkey-test tests/login-test
 
 .PHONY: all check install install-bin install-conf install-systemd install-procd install-openrc install-sysvinit install-runit install-sdp uninstall clean

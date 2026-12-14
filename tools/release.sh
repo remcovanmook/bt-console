@@ -101,10 +101,14 @@ cp "$BASU_SRC/LICENSE.LGPL2.1" "$c/doc/licenses/basu-LICENSE.LGPL2.1"
 zig_lib=$(${ZIG:-zig} env | sed -n -e 's/.*"lib_dir": *"\([^"]*\)".*/\1/p' -e 's/.*\.lib_dir = "\([^"]*\)".*/\1/p')
 [ -f "$zig_lib/libc/musl/COPYRIGHT" ] || die "musl's COPYRIGHT not found under zig's lib_dir ($zig_lib)"
 cp "$zig_lib/libc/musl/COPYRIGHT" "$c/doc/licenses/musl-COPYRIGHT"
+cp src/vendor/monocypher/LICENCE.md "$c/doc/licenses/monocypher-LICENCE.md"
+cp src/vendor/uecc/LICENSE.txt "$c/doc/licenses/micro-ecc-LICENSE.txt"
 cat > "$c/doc/licenses/README" <<-EOF
 	btconsole is GPL-2.0-or-later (../LICENSE). The binaries are statically linked with:
 	  basu $BASU_TAG (sd-bus without systemd), LGPL-2.1: basu-LICENSE.LGPL2.1
 	  musl libc, MIT: musl-COPYRIGHT
+	  Monocypher 4.0.3 (Ed25519), BSD-2-Clause or CC0-1.0: monocypher-LICENCE.md
+	  micro-ecc 1.1 (P-256), BSD-2-Clause: micro-ecc-LICENSE.txt
 	The source of both btconsole and basu is published with each release.
 EOF
 

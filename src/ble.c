@@ -56,7 +56,7 @@ static void on_chan(int fd, short revents, void *ud)
 	}
 	link_describe(link, sizeof(link), opt.storage, backend == BACKEND_OWN ? (int)own_index : -1, &local.l2_bdaddr,
 		      &peer.l2_bdaddr, -1, s);
-	if (session_start(s, who, link, T_CHANNEL) > 0)
+	if (session_start(s, who, &local.l2_bdaddr, link, T_CHANNEL) > 0)
 		logmsg("%s: connected on the L2CAP channel", who);
 	close(s);
 }

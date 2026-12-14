@@ -53,6 +53,7 @@ static const struct option long_opts[] = {
 	{ "psm", required_argument, NULL, 'P' },
 	{ "name", required_argument, NULL, 'N' },
 	{ "no-winsize", no_argument, NULL, 'W' },
+	{ "no-pubkey", no_argument, NULL, 'k' },
 	{ "idle-timeout", required_argument, NULL, 'T' },
 	{ "first-input-timeout", required_argument, NULL, 'F' },
 	{ "kmsg", optional_argument, NULL, 'K' },
@@ -136,6 +137,8 @@ static void serve_usage(FILE *f)
 		"                        connecting, without a warning (default 30s; 0 = never)\n"
 		"      --no-winsize      don't ask the client's terminal for its size (for clients\n"
 		"                        that aren't terminals)\n"
+		"      --no-pubkey       no logins with the users' ssh keys (~/.ssh/authorized_keys):\n"
+		"                        passwords only, on the console and for forwarding\n"
 		"      --kmsg[=LEVEL]    put the kernel log (/dev/kmsg) on every console connection,\n"
 		"                        at the login prompt and in sessions, as a serial console\n"
 		"                        with console=ttyS0 would: LEVEL and more urgent (emerg,\n"
@@ -230,6 +233,7 @@ static void defaults(struct options *o)
 	o->storage = "/var/lib/bluetooth";
 	o->max_sessions = DEFAULT_MAX_SESSIONS;
 	o->winsize = 1;
+	o->pubkey = 1;
 	o->kmsg_level = -1;
 	o->first_input_ms = 30000;
 	o->rfcomm = 1;
@@ -417,6 +421,7 @@ static int parse_options(struct options *o, char *err, size_t errlen, int *help)
 			o->name = a;
 			break;
 		case 'W': o->winsize = 0; break;
+		case 'k': o->pubkey = 0; break;
 		case 'T': case 'F':
 			if ((*(c == 'T' ? &o->idle_ms : &o->first_input_ms) = parse_duration_ms(a)) < 0)
 				return snprintf(err, errlen, "--%s %s: give seconds, or a number with s, m or h",
@@ -474,6 +479,7 @@ static int parse_options(struct options *o, char *err, size_t errlen, int *help)
 static void apply_session_options(void)
 {
 	winsize_enabled = opt.winsize;
+	pubkey_enabled = opt.pubkey;
 	idle_ms = opt.idle_ms;
 	first_input_ms = opt.first_input_ms;
 	kmsg_level = opt.kmsg_level;
@@ -511,9 +517,9 @@ static void close_from(int low)
 	closedir(d);
 }
 
-pid_t session_start(int sk, const char *peer, const char *link, enum transport t)
+pid_t session_start(int sk, const char *peer, const bdaddr_t *local, const char *link, enum transport t)
 {
-	char why[128];
+	char why[128], box[18];
 	pid_t pid;
 
 	if (peers_may_start(peer, t, why, sizeof(why)) < 0) {
@@ -530,7 +536,8 @@ pid_t session_start(int sk, const char *peer, const char *link, enum transport t
 		if (sk != 3 && dup3(sk, 3, O_CLOEXEC) == 3)
 			sk = 3;
 		close_from(sk + 1);	/* and everything else; stdio and the session's socket stay */
-		session(sk, peer, link, opt.command, peers_sessions());
+		ba2str(local, box);
+		session(sk, peer, box, link, opt.command, peers_sessions());
 	}
 	if (pid < 0) {
 		logmsg("fork: %s", strerror(errno));
@@ -617,6 +624,10 @@ int daemon_reload(say_fn say, void *ud)
 	}
 	if (opt.winsize != old.winsize) {
 		say(ud, "window size: %s, for new sessions", opt.winsize ? "asked" : "not asked");
+		changes++;
+	}
+	if (opt.pubkey != old.pubkey) {
+		say(ud, "keys: %s, for new logins", opt.pubkey ? "the users' authorized_keys" : "off (--no-pubkey)");
 		changes++;
 	}
 	if (opt.kmsg_level != old.kmsg_level) {

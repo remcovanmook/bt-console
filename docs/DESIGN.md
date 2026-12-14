@@ -271,6 +271,26 @@ The daemon serves the console over Bluetooth Low Energy too, with the same sessi
 
 **Access list:** `src/access.c` reads `/etc/btconsole/access` in the session process, at each connection, before the enrolment passkey. The whole file is parsed every time; a line that doesn't parse refuses everyone, so a mistake can't let anyone in. For a line with user names, the session process asks the name itself on the pty (canonical mode, so the line discipline does the editing), checks it, and execs `login -p NAME` (`login -p -f NAME` for `nopasswd`); a name that isn't allowed gets the same `Login incorrect` as a wrong password. The device's address is what it goes by: the sessions need an encrypted link, and a device using a bonded device's address can't encrypt it without that bond's key.
 
+## Key logins
+
+`src/auth.c` (the box), `src/clientauth.c` (the C clients), `src/sshkey.c` (both). The exchange goes in-band on the console, as `ESC ] btconsole;auth MSG BEL`, and as `auth MSG` lines on the forwards' control channel:
+
+```
+client: auth user=NAME explicit=0|1 [key=BLOB]     (forwarding: want=L|R|LR first)
+box:    auth challenge nonce=HEX addr=BOX          the key would log in: sign
+        auth no                                    it wouldn't: the next key, if any
+        auth off                                   keys aren't taken here
+client: auth sig=SIG | key=BLOB | none
+box:    auth ok [via=forward]                      (forwarding: password, no wrong password, refused WHY)
+```
+
+- **The client initiates;** the box announces nothing. The console's first bytes are the `auth` sequence, then the wake-up CR. The box reads them in the window in which it looks for a ping, and takes out everything up to the CR, as it always took out the CR. A client that sends no `auth` gets the session as before, with the same timing.
+- **One challenge per key, only for one that would log in:** the access list allows the user from this device over this link, the key is in the user's `authorized_keys`, the account isn't locked. A challenge stands for 60 s (an agent's confirmation, a FIDO touch); the box waits 10 s for the next key. At most 6 keys.
+- **What is signed:** ssh's SSHSIG over `string "btconsole-auth-v1", string purpose ("console" or "forward"), string nonce, string box address, string user`, in the `btconsole` namespace, by the key or by ssh-agent. Ed25519 with Monocypher, P-256 with micro-ecc (`src/vendor/`), both vendored: the static builds have no OpenSSL. FIDO keys' flags are checked as sshd checks them (`no-touch-required`, `verify-required`).
+- **After a key:** the session execs `login -p -f NAME`. Without one, an explicit user gets `login -p NAME`, a `key` line is refused, `nopasswd` logs in, and an implicit user gets the name prompt as before.
+- **The console and the forwards:** the box's forward login runs in the daemon's event loop; the console's session is a process of its own, forked before that login ends. The daemon keeps a note per control channel in `/run/btconsole/logins` (root's alone; `pending USER` or `in USER`), and a console that would ask a password for the user a control channel of the same device is logging in as waits for it, and goes by it (`auth ok via=forward`).
+- **The password for forwarding** is checked in a child: `unix_chkpwd USER nonull` with the password on stdin, as root (`src/passwd.c`), or, without it, `/etc/shadow` with `$6$`, `$5$` and `$1$` (`src/crypt.c`). The child waits 3 s before it says no.
+
 ## Hardware
 
 **Servers:**
