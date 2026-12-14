@@ -145,23 +145,31 @@ func linkWarn(_ v: LinkVerdict, _ why: String) {
     FileHandle.standardError.write(("\r\n" + bar + row(title) + row("") + lines.map(row).joined() + bar + "\r\n").data(using: .utf8)!)
 }
 
-// The report in the output: kept back while it may be one, taken out when it is.
+// The report in the output, and the box's key-login messages (the same length of prefix): kept back while
+// they may be one, taken out when they are. The login messages wait in auths, in order.
 final class LinkScanner {
     static let prefix = Array("\u{1b}]btconsole;link ".utf8)
-    var held: [UInt8] = [], report: [UInt8] = [], inReport = false
+    static let authPrefix = Array("\u{1b}]btconsole;auth ".utf8)
+    var held: [UInt8] = [], report: [UInt8] = [], inReport = false, isAuth = false
+    var auths: [String] = []
     var holding: Bool { !held.isEmpty && !inReport }
+
+    private func ours(_ h: [UInt8]) -> Bool { LinkScanner.prefix.starts(with: h) || LinkScanner.authPrefix.starts(with: h) }
 
     func feed(_ input: [UInt8]) -> (out: [UInt8], report: String?) {
         var out: [UInt8] = [], found: String?
         for c in input {
             if inReport {
-                if c == 7 { found = String(decoding: report, as: UTF8.self); report = []; inReport = false }
-                else if report.count < 159 { report.append(c) }
+                if c == 7 {
+                    let text = String(decoding: report, as: UTF8.self)
+                    if isAuth { if auths.count < 8 { auths.append(text) } } else { found = text }
+                    report = []; inReport = false
+                } else if report.count < 299 { report.append(c) }
                 continue
             }
-            if c == LinkScanner.prefix[held.count] {
+            if ours(held + [c]) {
                 held.append(c)
-                if held.count == LinkScanner.prefix.count { inReport = true; held = [] }
+                if held.count == LinkScanner.prefix.count { isAuth = held == LinkScanner.authPrefix; inReport = true; held = [] }
                 continue
             }
             if !held.isEmpty {   // not ours after all
@@ -179,8 +187,9 @@ final class LinkScanner {
 // Say how the link is protected once the report comes, or the first output without one. LOCAL is what this
 // client saw itself, completed by the report (linkMerge). At most one warning of a kind.
 final class LinkWatch {
-    var local = LinkInfo(), shown = -1, done = false
+    var local = LinkInfo(), shown = -1, done = false, sawReport = false
     func news(_ report: String?) {
+        if report != nil { sawReport = true }
         let (v, what, why) = linkVerdict(report.map { linkMerge(withReport(local), parseLink($0)) } ?? local)
         if v == .good {
             if report != nil { info("[btconsole] link \(what)\r\n") }

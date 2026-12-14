@@ -58,6 +58,9 @@ struct Target {
     var profile: String?
     var last: Transport?
     var ms: [Transport: Int] = [:]
+    var user: String?               // user=: who logs in
+    var identity: String?           // identity=: a key to offer first
+    var box = false                 // box=btconsole: it sent a link report, so it takes a key login
 }
 
 // IOBluetooth can list a device twice (e.g. after re-pairing); one entry per address.
@@ -90,6 +93,9 @@ func resolve(_ who: String, leOnly: Bool) -> Target {
         t.le = h["le"].flatMap { UUID(uuidString: $0) }
         t.profile = h["profile"]
         t.last = h["last"].flatMap { Transport(rawValue: $0) }
+        t.user = h["user"].flatMap { $0.isEmpty ? nil : $0 }
+        t.identity = h["identity"].map { $0.hasPrefix("~/") ? NSHomeDirectory() + "/" + $0.dropFirst(2) : $0 }
+        t.box = h["box"] == "btconsole"
         for tr in [Transport.rfcomm, .l2cap] { if let v = h["\(tr.rawValue)_ms"].flatMap({ Int($0) }), v > 0 { t.ms[tr] = v } }
     }
     var known = t.classic.map { device($0).name } ?? nil
@@ -276,6 +282,9 @@ func newRace(only: Transport? = nil, announce: Bool) -> Race {
 final class Session {
     let link: Link
     var gotData = false, mode2048 = false, flushGeneration = 0
+    var login: KeyLogin?                // the console's key login, if it was started (consoleLogin())
+    private var holding = false         // the forwards are logging in: the terminal is theirs, output waits
+    private var heldOut: [UInt8] = []
     let linkScanner = LinkScanner(), watch = LinkWatch()
     lazy var scanner = CSIScanner { [unowned self] c in
         pendingCursor.sequence(c)
@@ -293,11 +302,28 @@ final class Session {
 
     init(_ link: Link) { self.link = link }
 
-    func start() {
+    // HOLD: the forwards log in first (a password may be asked on the terminal); takeTerminal() then
+    func start(hold: Bool = false) {
         info("[btconsole] connected to \(target.name) over \(link.what); ~. to quit\r\n")
         watch.local = link.local
         link.onData = { [unowned self] in incoming($0) }
         link.onClosed = { [unowned self] in closed() }
+        // first the login, then the kernel log's marker, then the wake-up CR: the box takes them in that order
+        if let l = login { link.send(Array((authOSC + l.first() + (forwarder != nil ? " forward=1" : "") + "\u{07}").utf8)) }
+        if dmesg { link.send(Array("\u{1b}]btconsole;kmsg-replay\u{07}".utf8)) }
+        // ^U: a box before 0.7 hands the login to its getty as a typed user name; this kills that line, and the
+        // CR gets a fresh prompt. A box from 0.7 on drops it with the rest up to the CR (src/sshkey.h AUTH_KILL)
+        if login != nil { link.send([0x15]) }
+        if sendCR { link.send([13]) }
+        holding = hold
+        if !hold { takeTerminal() }
+    }
+
+    // Raw mode, the keyboard, and what came meanwhile
+    func takeTerminal() {
+        guard !terminalTaken else { return }
+        terminalTaken = true
+        holding = false
         if isatty(STDIN_FILENO) != 0 {
             tcgetattr(STDIN_FILENO, &savedTermios); termiosSaved = true
             var raw = savedTermios
@@ -306,8 +332,7 @@ final class Session {
             restoreTerminalOnSignals()
             pendingCursor.enabled = isatty(STDOUT_FILENO) != 0
         }
-        if dmesg { link.send(Array("\u{1b}]btconsole;kmsg-replay\u{07}".utf8)) }
-        if sendCR { link.send([13]) }
+        if !heldOut.isEmpty { FileHandle.standardOutput.write(Data(heldOut)); heldOut = [] }
         signal(SIGWINCH, SIG_IGN)
         winchSource = DispatchSource.makeSignalSource(signal: SIGWINCH, queue: .main)
         winchSource?.setEventHandler { [unowned self] in if mode2048, let r = sizeReport(48) { link.send(r) } }
@@ -333,6 +358,29 @@ final class Session {
         exit(0)
     }
 
+    private var terminalTaken = false
+
+    private func output(_ b: [UInt8]) {
+        if holding { if heldOut.count < 1 << 20 { heldOut += b }; return }
+        FileHandle.standardOutput.write(Data(b)); pendingCursor.track(b)
+    }
+
+    // The box's key-login messages: the answers go back as they came, in its OSC
+    private func authMessages() {
+        while !linkScanner.auths.isEmpty {
+            let msg = linkScanner.auths.removeFirst()
+            guard let l = login else { continue }
+            let (r, out) = l.answer(msg)
+            if r == CA_REPLY {
+                if out == "none" && !l.hint.isEmpty { err("\r\n[btconsole] \(l.hint)\r\n") }
+                link.send(Array((authOSC + out + "\u{07}").utf8))
+            } else if r == CA_OK {
+                info("\r\n[btconsole] logged in as \(l.user) with \(out)\r\n")
+                l.wipe()
+            }
+        }
+    }
+
     // The box's END_MARKER (src/session.h): the session is over, whatever macOS says of the channel
     static let endMarker = Array("\u{1b}]btconsole;end\u{07}".utf8)
     var endTail: [UInt8] = []
@@ -349,7 +397,12 @@ final class Session {
         }
         endTail = Array(seen.suffix(Session.endMarker.count - 1))
         let out = scanner.feed(watch.feed(linkScanner, bytes))
-        if !out.isEmpty { FileHandle.standardOutput.write(Data(out)); pendingCursor.track(out) }
+        authMessages()
+        if watch.done && watch.sawReport && !target.box, let e = target.entry {
+            target.box = true   // btconsole serve: the next connection logs in with a key
+            saveHost(e) { $0["box"] = "btconsole" }
+        }
+        if !out.isEmpty { output(out) }
         if ended { closed(); return }
         if !scanner.buf.isEmpty || linkScanner.holding {   // unfinished: if nothing follows soon, it wasn't one of ours (e.g. a lone ESC)
             flushGeneration += 1
@@ -357,7 +410,7 @@ final class Session {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [unowned self] in
                 guard gen == flushGeneration else { return }
                 let b = scanner.feed(linkScanner.flush()) + scanner.flush()
-                if !b.isEmpty { FileHandle.standardOutput.write(Data(b)); pendingCursor.track(b) }
+                if !b.isEmpty { output(b) }
             }
         }
     }
@@ -370,6 +423,7 @@ final class Session {
 
     // The far end closed the channel, or the link dropped.
     func closed() {
+        if !heldOut.isEmpty { FileHandle.standardOutput.write(Data(heldOut)); heldOut = [] }
         restoreTerminal()
         err(verbose >= 1 ? "\r\n[btconsole] connection closed\r\n" : "\r\n")
         if !gotData {
@@ -378,6 +432,16 @@ final class Session {
         }
         exit(0)
     }
+}
+
+// The console's key login, for a box that is btconsole serve: over its L2CAP channel, one that sent a link
+// report before (the hosts file's box=), or when a user was named. Not for a serial adapter, which would put
+// it on its serial line.
+func consoleLogin(_ link: Link) -> KeyLogin? {
+    let user = loginUser ?? target.user
+    guard link.transport == .l2cap || target.box || user != nil, target.profile == nil, !leOnly else { return nil }
+    return KeyLogin(purpose: "console", user: user, explicit: user != nil, classic: target.classic,
+                    identity: loginIdentity ?? target.identity)
 }
 
 // --probe: one CR, and what comes back within 8 s.
@@ -563,7 +627,7 @@ let usage = """
                                                       the console, and ports forwarded to the box's localhost
                                                       (-L), or from it to this Mac's (-R)
            btconsole --probe NAME|ADDRESS [channel]   send one CR, print what comes back for 8 s
-           btconsole -l, --list                       ~/.btconsole/hosts and the Mac's paired devices
+           btconsole --list                           ~/.btconsole/hosts and the Mac's paired devices
            btconsole --profiles                       the BLE serial adapters it knows
            btconsole -V, --version
     NAME is a name from ~/.btconsole/hosts, of a device paired with this Mac, or one a device advertises over
@@ -572,6 +636,13 @@ let usage = """
     It tries RFCOMM and the box's L2CAP channel over LE, the one that won the last time first, and uses the
     first that opens; the box's GATT service only if RFCOMM doesn't. A box not paired with this Mac: the GATT
     service alone, so that macOS pairs over LE during the box's pairing mode, which covers RFCOMM too.
+    logging in (as ssh: the box checks the user's ~/.ssh/authorized_keys):
+      USER@NAME, -l, --login USER
+                           log in as USER (default: the hosts file's user=, else your own name, and the
+                           box's login prompt if no key works)
+      -I, --identity FILE  offer this key first (default: the hosts file's identity=), then ssh-agent's
+                           keys, then ~/.ssh/id_ed25519 and id_ecdsa. Ed25519 and ECDSA P-256; an
+                           encrypted key file through the agent
     options:
       --no-rfcomm, --no-ble  only the other
       --no-channel         over LE, the GATT service, not the L2CAP channel
@@ -615,7 +686,8 @@ if args.isEmpty { fail(usage) }
 // scan and ping after options too (btconsole -v ping box): the first word that isn't an option or its value
 do {
     let takesValue: Set<String> = ["-p", "--profile", "--service", "--write", "--notify", "-b", "--baud", "--pace",
-                                   "-L", "-R", "--forward-channel", "-t", "--time", "-c", "--count"]
+                                   "-L", "-R", "--forward-channel", "-t", "--time", "-c", "--count",
+                                   "-l", "--login", "-I", "--identity"]
     var j = 0
     while j < args.count, args[j].hasPrefix("-") { j += takesValue.contains(args[j]) ? 2 : 1 }
     if j > 0, j < args.count, args[j] == "scan" || args[j] == "ping" { args.insert(args.remove(at: j), at: 0) }
@@ -623,7 +695,8 @@ do {
 switch args[0] {
 case "-h", "--help": print(usage); exit(0)
 case "-V", "--version": print("btconsole \(btconsoleVersion) (macOS client)"); exit(0)
-case "-l", "--list": list()
+case "--list": list()
+case "-l" where args.count == 1: list()   // "-l" alone, as before; "-l USER" is the login
 case "--profiles":
     for p in profiles { print("\(p.name.padding(toLength: 11, withPad: " ", startingAt: 0)) \(p.what)\n            service \(p.service.uuidString.lowercased())") }
     exit(0)
@@ -676,6 +749,11 @@ while i < args.count {
         }
         reverseSpecs.append(f)
     case "-N", "--no-console": noConsole = true
+    case "-l", "--login":
+        let u = value()
+        guard !u.isEmpty, u.count <= 32, !u.contains(" ") else { fail("btconsole: -l \(u): a user name") }
+        loginUser = u
+    case "-I", "--identity": loginIdentity = value()
     case "--forward-channel":
         let v = value()
         guard let c = Int(v), (1...30).contains(c) else { fail("btconsole: --forward-channel \(v): 1-30") }
@@ -719,7 +797,13 @@ if mode == .scan {
     RunLoop.main.run()
 }
 
-guard let who = positional.first, positional.count <= (mode == .forward ? 1 : 2) else { fail(usage) }
+guard var who = positional.first, positional.count <= (mode == .forward ? 1 : 2) else { fail(usage) }
+if let at = who.lastIndex(of: "@"), !isAddress(who) {
+    let u = String(who[..<at])
+    guard !u.isEmpty, u.count <= 32, at < who.index(before: who.endIndex) else { fail("btconsole: \(who): USER@NAME") }
+    loginUser = u
+    who = String(who[who.index(after: at)...])
+}
 var target = resolve(who, leOnly: leOnly || noRFCOMM)
 if positional.count > 1 {
     guard let c = Int(positional[1]), (1...30).contains(c) else { fail("btconsole: channel must be 1-30") }
@@ -746,6 +830,9 @@ let forwardOverLE = mode == .forward && !noBLE && !leOnly && (target.le != nil |
 if !forwardSpecs.isEmpty || !reverseSpecs.isEmpty {
     if mode == .forward && !forwardOverLE && target.classic == nil { fail("btconsole: -N: no Bluetooth address known for \"\(who)\" (btconsole --list)") }
     forwarder = Forwarder(name: who, withConsole: mode != .forward)
+    let u = loginUser ?? target.user
+    forwarder!.login = KeyLogin(purpose: "forward", user: u, explicit: u != nil, classic: target.classic,
+                                identity: loginIdentity ?? target.identity)
     signal(SIGPIPE, SIG_IGN)
     forwarder!.listen(forwardSpecs)
     forwarder!.reverse(reverseSpecs)
@@ -843,9 +930,12 @@ DispatchQueue.main.async {
         remember(link, ms, raced: first.both)
         if mode == .probe { probe(link); return }
         session = Session(link)
-        session!.start()
+        session!.login = consoleLogin(link)
+        // the forwards log in before the console takes the terminal: a password is asked there
+        session!.start(hold: forwarder != nil)
         if let f = forwarder {
-            f.announce()
+            f.onLogin = { f.announce(); session?.takeTerminal() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 130) { session?.takeTerminal() }   // whatever became of it
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { startForwards(over: link) }
         }
     }

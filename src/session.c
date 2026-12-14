@@ -516,10 +516,12 @@ static void key_login(int sk, const char *peer, const char *box, const char *fir
 	struct access_rule ur;
 	struct auth a;
 	char msg[AUTH_MSG_MAX], why[400], reply[200], desc[120];
-	int r, ok, got;
+	int r, ok, got, fwd;
 
 	memset(&a, 0, sizeof(a));
 	lp->how = LOGIN_AS_BEFORE;
+	/* forward=1: the client's forwards log in beside this console (their login counts here) */
+	fwd = auth_field(first, "forward", reply, sizeof(reply)) && !strcmp(reply, "1");
 	r = auth_offer(&a, first, why, sizeof(why));
 	if (r < 0) {
 		logmsg("%s: key login: %s", peer, why);
@@ -585,7 +587,7 @@ fallback:
 	 * connections do, so the password isn't asked twice.
 	 */
 	if (a.user[0] && access_lookup(ACCESS_FILE, peer, a.user, &ur) && access_link_ok(&ur, li, why, sizeof(why)) &&
-	    !ur.command[0] && forward_logged_in(peer, a.user, FORWARD_LOGIN_WAIT_MS)) {
+	    !ur.command[0] && forward_logged_in(peer, a.user, FORWARD_LOGIN_WAIT_MS, fwd ? FORWARD_EXPECT_MS : 0)) {
 		logmsg("%s: logged in as %s: its forwarding channel did (access list line %d)", peer, a.user, ur.line);
 		auth_send(sk, "ok via=forward");
 		lp->how = LOGIN_NO_PASSWORD;

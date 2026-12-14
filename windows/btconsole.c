@@ -33,6 +33,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../src/clientauth.h"
 #include "../src/link.h"
 #include "forward.h"
 #include "gatt.h"
@@ -115,6 +116,9 @@ struct host {
 	char profile[40];
 	char last[16];
 	long rfcomm_ms;		/* 0: not known */
+	char user[33];		/* who logs in; "": the local user */
+	char identity[260];	/* a key to offer first, as written (~/ for the home directory) */
+	int box;		/* box=btconsole: it sent a link report, so it takes a key login */
 	char extra[512];	/* the keys this client doesn't use, as they were, each with a space before it */
 	char comment[256];	/* a trailing "# comment", without the # */
 };
@@ -183,6 +187,12 @@ static int parse_line(const char *line, struct host *h, int ble)
 				snprintf(h->last, sizeof(h->last), "%s", v);
 			else if (v && !strcmp(tok[i], "rfcomm_ms"))
 				h->rfcomm_ms = atol(v);
+			else if (v && !strcmp(tok[i], "user") && strlen(v) < sizeof(h->user))
+				snprintf(h->user, sizeof(h->user), "%s", v);
+			else if (v && !strcmp(tok[i], "identity") && strlen(v) < sizeof(h->identity))
+				snprintf(h->identity, sizeof(h->identity), "%s", v);
+			else if (v && !strcmp(tok[i], "box") && !strcmp(v, "btconsole"))
+				h->box = 1;
 			else
 				append(h->extra, sizeof(h->extra), v ? " %s=%s" : " %s", tok[i], v);
 		}
@@ -220,6 +230,12 @@ static void format_host(const struct host *h, char *out, size_t len)
 		append(out, len, " last=%s", h->last);
 	if (h->rfcomm_ms > 0)
 		append(out, len, " rfcomm_ms=%ld", h->rfcomm_ms);
+	if (h->box)
+		append(out, len, " box=btconsole");
+	if (h->user[0])
+		append(out, len, " user=%s", h->user);
+	if (h->identity[0])
+		append(out, len, " identity=%s", h->identity);
 	append(out, len, "%s", h->extra);
 	if (h->comment[0])
 		append(out, len, "    # %s", h->comment);
@@ -938,6 +954,64 @@ static int ping_rounds(const char *who, const struct opts *o, struct target *t, 
 
 /* ---- main ---- */
 
+/* ---- the key login (clientauth.h) ---- */
+
+static struct client_auth cauth;
+static int cauth_on;
+static struct target *cur_target;
+
+/* The console's: the box's messages, answered in AUTH_OSC as they came. */
+static void console_auth(const char *msg)
+{
+	char reply[1100], osc[1200];
+	int n;
+
+	if (!cauth_on)
+		return;
+	switch (ca_answer(&cauth, msg, reply, sizeof(reply))) {
+	case CA_REPLY:
+		if (!strcmp(reply, "none") && cauth.hint[0])
+			fprintf(stderr, "\r\n[btconsole] %s\r\n", cauth.hint);
+		n = snprintf(osc, sizeof(osc), LINK_AUTH_OSC "%s\a", reply);
+		if (n > 0 && (size_t)n < sizeof(osc))
+			link_send(osc, (size_t)n);
+		break;
+	case CA_OK:
+		if (verbose)
+			fprintf(stderr, "\r\n[btconsole] logged in as %s with %s\r\n", cauth.user, reply);
+		ca_wipe(&cauth);
+		break;
+	default:
+		break;
+	}
+}
+
+/* A link report: it's btconsole serve, so the next connection logs in with a key (the hosts file's box=). */
+static void saw_report(void)
+{
+	if (cur_target && cur_target->h.name[0] && !cur_target->h.box) {
+		cur_target->h.box = 1;
+		hosts_save(&cur_target->h);
+	}
+}
+
+/* -I, or the hosts file's identity= (~/ for the home directory); NULL: none. */
+static const char *login_identity(const char *given, const struct host *h)
+{
+	static char path[MAX_PATH + 300];
+	const char *home = getenv("USERPROFILE");
+
+	if (given)
+		return given;
+	if (!h->identity[0])
+		return NULL;
+	if ((!strncmp(h->identity, "~/", 2) || !strncmp(h->identity, "~\\", 2)) && home) {
+		snprintf(path, sizeof(path), "%s\\%s", home, h->identity + 2);
+		return path;
+	}
+	return h->identity;
+}
+
 static void usage(FILE *f)
 {
 	fprintf(f, "usage: btconsole [options] NAME|ADDRESS [channel]   connect (\"~.\" at the start of a line quits)\n"
@@ -952,6 +1026,13 @@ static void usage(FILE *f)
 		   "Add the device first: Settings > Bluetooth & devices > Add device > Bluetooth > Show all devices\n"
 		   "(a btconsole box while it is in pairing mode). It connects over RFCOMM (channel %d unless\n"
 		   "given), or the GATT service when no classic address is known or with --no-rfcomm.\n"
+		   "Logging in, as ssh (the box checks the user's ~/.ssh/authorized_keys):\n"
+		   "  USER@NAME, -l, --login USER\n"
+		   "                       log in as USER (default: the hosts file's user=, else your own name,\n"
+		   "                       and the box's login prompt if no key works)\n"
+		   "  -I, --identity FILE  offer this key first (default: the hosts file's identity=), then\n"
+		   "                       ssh-agent's keys (OpenSSH for Windows), then ~/.ssh/id_ed25519 and\n"
+		   "                       id_ecdsa. Ed25519 and ECDSA P-256; an encrypted key file through the agent\n"
 		   "options:\n"
 		   "  -k, --dmesg          a server run with --kmsg: start with the kernel log it has buffered\n"
 		   "  --no-cr              don't send a CR on connecting\n"
@@ -989,7 +1070,9 @@ int main(int argc, char **argv)
 	struct fwd_listener fl[FWD_MAX_SPECS];
 	struct fwd_spec rf[FWD_MAX_SPECS];
 	int nrf = 0;
-	const char *who = NULL, *chan = NULL, *s = NULL, *w = NULL, *n = NULL;
+	const char *who = NULL, *chan = NULL, *s = NULL, *w = NULL, *n = NULL, *user = NULL, *identity = NULL;
+	static char whobuf[256];
+	int explicit;
 	int i = 1, do_ping = 0, all = 0, count = 1, nfl = 0, no_console = 0, fchannel = DEFAULT_FORWARD_CHANNEL, received = 0, mask, tr;
 	char buf[4096];
 	static const char refused[] = "\r\nbtconsole: refused: ";
@@ -1009,7 +1092,7 @@ int main(int argc, char **argv)
 		printf("btconsole %s (Windows client)\n", VERSION);
 		return 0;
 	}
-	if (!strcmp(argv[1], "--list") || !strcmp(argv[1], "-l"))
+	if (!strcmp(argv[1], "--list") || (!strcmp(argv[1], "-l") && argc == 2))	/* -l USER: the login */
 		return list_hosts();
 	if (!strcmp(argv[1], "--profiles")) {
 		gatt_print_profiles(stdout);
@@ -1104,6 +1187,14 @@ int main(int argc, char **argv)
 					FWD_MAX_SPECS);
 				return 2;
 			}
+		} else if (!do_ping && (!strcmp(a, "-l") || !strcmp(a, "--login")) && i + 1 < argc) {
+			user = argv[++i];
+			if (!*user || strlen(user) > 32 || strchr(user, ' ')) {
+				fprintf(stderr, "btconsole: -l %s: a user name\n", user);
+				return 2;
+			}
+		} else if (!do_ping && (!strcmp(a, "-I") || !strcmp(a, "--identity")) && i + 1 < argc) {
+			identity = argv[++i];
 		} else if (!do_ping && (!strcmp(a, "-N") || !strcmp(a, "--no-console"))) {
 			no_console = 1;
 		} else if (!do_ping && !strcmp(a, "--forward-channel") && i + 1 < argc) {
@@ -1135,6 +1226,22 @@ int main(int argc, char **argv)
 		else
 			usage(stderr);
 		return 2;
+	}
+	if (!do_ping && strchr(who, '@') && !is_address(who)) {	/* USER@NAME */
+		const char *at = strrchr(who, '@');
+
+		if (at == who || at - who > 32 || !at[1] || strlen(at + 1) >= sizeof(whobuf)) {
+			fprintf(stderr, "btconsole: %s: USER@NAME\n", who);
+			return 2;
+		}
+		snprintf(whobuf, sizeof(whobuf), "%s", at + 1);
+		if (!user) {
+			static char ubuf[33];
+
+			snprintf(ubuf, sizeof(ubuf), "%.*s", (int)(at - who), who);
+			user = ubuf;
+		}
+		who = whobuf;
 	}
 	if (chan) {
 		o.channel = atoi(chan);
@@ -1197,6 +1304,13 @@ int main(int argc, char **argv)
 			fprintf(stderr, "btconsole: -L and -R forward over RFCOMM, and no classic address is known for %s\n", who);
 		return 2;
 	}
+	cur_target = &t;
+	if (!user && t.h.user[0])
+		user = t.h.user;
+	explicit = user != NULL;
+	identity = login_identity(identity, &t.h);
+	if (nfl || nrf)
+		fwd_login(user, explicit, identity, t.classic);
 	fwd_reverse(rf, nrf);
 	if (no_console)
 		return fwd_main(parse_address(t.classic), who, fchannel, fl, nfl);
@@ -1229,15 +1343,34 @@ int main(int argc, char **argv)
 	else
 		fprintf(stderr, "[btconsole] connected to %s (%s, GATT %s); ~. to quit\r\n", link_dev->name,
 			link_dev->address, gatt_profile());
-	if (nfl || nrf) {	/* beside the console: over RFCOMM, whichever way the console went (Windows has no LE channels) */
-		fwd_announce(who, 0);
-		fwd_start(parse_address(t.classic), who, fchannel, 1);
+	/* the console's key login, for btconsole serve: one that sent a link report before (box=), or when a
+	 * user was named; not a serial adapter's, which would put it on its serial line. First the login, then
+	 * the kernel log's marker, then the wake-up CR: the box takes them in that order. */
+	if (!o.le_only && !t.h.profile[0] && (t.h.box || explicit)) {
+		char first[1100], osc[1200];
+		int k;
+
+		ca_init(&cauth, user, explicit, t.classic, t.le >= 0 ? le_dev[t.le].address : NULL, "console", identity);
+		cauth_on = 1;
+		ca_first(&cauth, first, sizeof(first));
+		k = snprintf(osc, sizeof(osc), LINK_AUTH_OSC "%s%s\a", first, nfl || nrf ? " forward=1" : "");
+		if (k > 0 && (size_t)k < sizeof(osc))
+			link_send(osc, (size_t)k);
 	}
-	wincon_setup("btconsole", link_send, link_hangup);
+	wincon_auth = console_auth;
+	wincon_report = saw_report;
 	if (o.dmesg)
 		link_send(KMSG_REPLAY_MARKER, sizeof(KMSG_REPLAY_MARKER) - 1);
+	if (cauth_on)	/* ^U: a box before 0.7 takes the login as a typed user name; this kills it (sshkey.h AUTH_KILL) */
+		link_send("\025", 1);
 	if (!o.no_cr)
 		link_send("\r", 1);
+	if (nfl || nrf) {	/* beside the console: over RFCOMM, whichever way the console went (Windows has no LE channels) */
+		/* they log in first: a password is asked before the console takes the keyboard */
+		if (!fwd_start(parse_address(t.classic), who, fchannel, 1))
+			fwd_announce(who, 0);
+	}
+	wincon_setup("btconsole", link_send, link_hangup);
 	if (wincon_start_input() < 0) {
 		fprintf(stderr, "btconsole: no input thread\n");
 		return 1;

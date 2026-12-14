@@ -32,6 +32,11 @@ void fwd_reverse(const struct fwd_spec *f, int n);
 /* Listen on 127.0.0.1 for each; a LOCAL of 0 becomes the port taken. 0, or 1 (said why). */
 int fwd_listen(struct fwd_listener *ls, int n);
 
+/* The forwards log in (docs/FORWARDING.md "Logging in") as USER (NULL: the local user's name; EXPLICIT:
+ * given, not just that name), with IDENTITY's key first (NULL: none), at the box CLASSIC. Before fwd_start
+ * or fwd_main: they log in first, a password asked on the console if no key works. */
+void fwd_login(const char *user, int explicit, const char *identity, const char *classic);
+
 /* The control channel to the box at ADDRESS, RFCOMM CHANNEL, and the listeners' threads. CONSOLE: beside a
  * console, which goes on when the forwards stop. 0, or 1 (said why). With -R, a control channel that can't
  * be opened ends btconsole with exit 1, console or not. */

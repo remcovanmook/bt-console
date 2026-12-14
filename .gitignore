@@ -15,3 +15,4 @@ release/
 /tests/term-test
 /tests/sshkey-test
 /tests/login-test
+/macos/.c-*

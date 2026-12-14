@@ -19,6 +19,10 @@
  * Each data channel has a reader thread, for as long as it lives; each connection a thread that
  * sends toward the box (from the TCP connection, or from a UDP sender's bounded queue: the oldest
  * datagram goes when it's full). The control channel has a reader thread.
+ *
+ * Logging in comes first (docs/FORWARDING.md "Logging in"): "auth want=L|R|LR user=..." and the key
+ * exchange, or a password, on the main thread before anything is asked; the reader thread answers the
+ * box's pings meanwhile and hands it the "auth" lines.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -30,7 +34,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../src/clientauth.h"
 #include "../src/link.h"
+#include "../src/sshkey.h"
 #include "forward.h"
 
 #define Q_MAX		(256 * 1024)
@@ -211,9 +217,26 @@ static volatile LONG next_id;
 
 /* The control channel went: btconsole -N ends (the box closes our data channels). Beside a console the
  * listeners close and the console goes on. */
+static volatile LONG fl_state;
+enum { FL_NONE, FL_SENT, FL_IN };
+static HANDLE fl_ev;		/* auto-reset: a line in fl_msgs, or the channel closed */
+static char fl_msgs[4][200];
+static int fl_n, fl_closed;	/* under ctl_lock */
+
 static void ctl_gone(void)
 {
 	int i;
+
+	if (fl_state == FL_SENT) {	/* logging in: the main thread decides (fwd_start) */
+		EnterCriticalSection(&ctl_lock);
+		if (ctl != INVALID_SOCKET)
+			closesocket(ctl);
+		ctl = INVALID_SOCKET;
+		fl_closed = 1;
+		LeaveCriticalSection(&ctl_lock);
+		SetEvent(fl_ev);
+		return;
+	}
 
 	for (i = 0; i < nrspecs; i++)
 		if (!rup[i]) {		/* what -R asked for never came: btconsole fails */
@@ -356,6 +379,16 @@ static DWORD WINAPI ctl_reader(void *ud)
 			ctl_send("pong");
 			continue;
 		}
+		if (fl_state == FL_SENT) {	/* logging in: its answers to the main thread, nothing else counts */
+			if (!strncmp(line, "auth ", 5)) {
+				EnterCriticalSection(&ctl_lock);
+				if (fl_n < 4)
+					snprintf(fl_msgs[fl_n++], sizeof(fl_msgs[0]), "%s", line + 5);
+				LeaveCriticalSection(&ctl_lock);
+				SetEvent(fl_ev);
+			}
+			continue;
+		}
 		if (!strncmp(line, "end ", 4) || !strncmp(line, "reset ", 6)) {
 			peer_says(line);
 			continue;
@@ -381,7 +414,11 @@ static DWORD WINAPI ctl_reader(void *ud)
 			}
 		LeaveCriticalSection(&ctl_lock);
 	}
-	ctl_gone();
+	EnterCriticalSection(&ctl_lock);
+	i = ctl == s;		/* not one closed before (a box that took no login: there's a new one) */
+	LeaveCriticalSection(&ctl_lock);
+	if (i)
+		ctl_gone();
 	return 0;
 }
 
@@ -1002,14 +1039,162 @@ void fwd_announce(const char *name, int ports_to_stdout)
 	fflush(stdout);
 }
 
-int fwd_start(BTH_ADDR address, const char *name, int channel, int console)
+/* ---- logging in ---- */
+
+static struct client_auth fca;
+static int fl_wanted;
+static HANDLE pw_in = INVALID_HANDLE_VALUE;
+static DWORD pw_mode;
+
+static BOOL WINAPI pw_ctrl(DWORD type)
+{
+	(void)type;
+	if (pw_in != INVALID_HANDLE_VALUE)
+		SetConsoleMode(pw_in, pw_mode);	/* echo back on; then the default: the process ends */
+	return FALSE;
+}
+
+/* PROMPT on stderr, and a line from the console without echo, in UTF-8: 0, or -1 (stdin isn't a console). */
+static int read_password(const char *prompt, char *out, size_t len)
+{
+	HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+	WCHAR w[256];
+	DWORD mode, got = 0;
+	BOOL ok;
+	int n;
+
+	if (in == INVALID_HANDLE_VALUE || !in || !GetConsoleMode(in, &mode))
+		return -1;
+	fputs(prompt, stderr);
+	fflush(stderr);
+	pw_in = in;
+	pw_mode = mode;
+	SetConsoleCtrlHandler(pw_ctrl, TRUE);
+	SetConsoleMode(in, (mode | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT) & ~(DWORD)ENABLE_ECHO_INPUT);
+	ok = ReadConsoleW(in, w, sizeof(w) / sizeof(w[0]) - 1, &got, NULL);
+	SetConsoleMode(in, mode);
+	SetConsoleCtrlHandler(pw_ctrl, FALSE);
+	pw_in = INVALID_HANDLE_VALUE;
+	fputs("\n", stderr);
+	if (!ok)
+		got = 0;
+	w[got] = 0;
+	w[wcscspn(w, L"\r\n")] = 0;
+	n = WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)len, NULL, NULL);
+	SecureZeroMemory(w, sizeof(w));
+	if (n <= 0)
+		out[0] = 0;
+	return 0;
+}
+
+void fwd_login(const char *user, int explicit, const char *identity, const char *classic)
+{
+	fl_wanted = 1;
+	ca_init(&fca, user, explicit, classic, NULL, "forward", identity);
+}
+
+/* Logging in failed: forwarding stops (btconsole too for -N, or -R). 1. */
+static int login_failed(const char *why)
+{
+	int i;
+
+	fl_state = FL_NONE;
+	ca_wipe(&fca);
+	say("%s: %s%s", box_name, why, with_console ? "; forwarding stopped" : "");
+	if (!with_console || nrspecs)
+		exit(1);
+	EnterCriticalSection(&ctl_lock);
+	if (ctl != INVALID_SOCKET)
+		closesocket(ctl);
+	ctl = INVALID_SOCKET;
+	LeaveCriticalSection(&ctl_lock);
+	for (i = 0; i < nlisteners; i++)
+		closesocket(listeners[i].sock);
+	return 1;
+}
+
+#define LOGIN_WAIT_MS	130000	/* the box gives up after 120 s */
+
+/* The login on the control channel (its reader runs): 0 logged in, 1 not (said why), 2 the box took no login. */
+static int login(void)
+{
+	char first[1100], msg[200], out[1100], pw[400], b64[600], why[220];
+	ULONGLONG end = GetTickCount64() + LOGIN_WAIT_MS;
+	int heard = 0;
+
+	if (!fl_ev)
+		fl_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+	EnterCriticalSection(&ctl_lock);
+	fl_n = fl_closed = 0;
+	LeaveCriticalSection(&ctl_lock);
+	fl_state = FL_SENT;
+	ca_first(&fca, first, sizeof(first));
+	ctl_send("auth want=%s%s %s", nlisteners ? "L" : "", nrspecs ? "R" : "", first);
+	for (;;) {
+		ULONGLONG now = GetTickCount64();
+		int have = 0, closed;
+
+		EnterCriticalSection(&ctl_lock);
+		if (fl_n) {
+			memcpy(msg, fl_msgs[0], sizeof(msg));
+			memmove(fl_msgs[0], fl_msgs[1], sizeof(fl_msgs[0]) * (size_t)--fl_n);
+			have = 1;
+		}
+		closed = fl_closed;
+		LeaveCriticalSection(&ctl_lock);
+		if (!have && closed) {
+			if (heard)
+				return login_failed("closed during the login");
+			fl_state = FL_NONE;
+			return 2;
+		}
+		if (!have) {
+			if (now >= end)
+				return login_failed("not logged in: no answer");
+			WaitForSingleObject(fl_ev, (DWORD)(end - now));
+			continue;
+		}
+		heard = 1;
+		switch (ca_answer(&fca, msg, out, sizeof(out))) {
+		case CA_REPLY:
+			if (!strcmp(out, "none") && fca.hint[0])
+				say("%s", fca.hint);
+			ctl_send("auth %s", out);
+			break;
+		case CA_OK:
+			if (client_verbose)
+				say("forwarding: logged in as %s with %s", fca.user, out);
+			ca_wipe(&fca);
+			fl_state = FL_IN;
+			return 0;
+		case CA_WRONG:
+			say("%s", out[0] ? out : "wrong password");
+			/* FALLTHROUGH */
+			__attribute__((fallthrough));
+		case CA_PASSWORD:
+			snprintf(why, sizeof(why), "%.32s@%.120s's password (for forwarding): ", fca.user, box_name);
+			if (read_password(why, pw, sizeof(pw)) < 0)
+				return login_failed("not logged in: no key worked, and there's no terminal to ask the password at");
+			b64_encode((const uint8_t *)pw, strlen(pw), b64, sizeof(b64));
+			SecureZeroMemory(pw, sizeof(pw));
+			ctl_send("auth password=%s", b64);
+			SecureZeroMemory(b64, sizeof(b64));
+			end = GetTickCount64() + LOGIN_WAIT_MS;
+			break;
+		case CA_REFUSED:
+			snprintf(why, sizeof(why), "refused: %.180s", out);
+			return login_failed(why);
+		default:
+			break;
+		}
+	}
+}
+
+/* The control channel, and its reader: 0, or 1 (said why; -R: exits). */
+static int ctl_open(int console)
 {
 	int i, e;
 
-	box = address;
-	box_name = name;
-	box_channel = channel;
-	with_console = console;
 	ctl = bt_connect(box_channel, &e);
 	if (ctl == INVALID_SOCKET) {
 		say("can't reach %s on channel %d: %s%s%s", box_name, box_channel, win_error(e),
@@ -1026,6 +1211,30 @@ int fwd_start(BTH_ADDR address, const char *name, int channel, int console)
 	if (client_verbose)
 		say("forwards: connected to %s", box_name);
 	CloseHandle(CreateThread(NULL, 0, ctl_reader, (void *)ctl, 0, NULL));
+	return 0;
+}
+
+int fwd_start(BTH_ADDR address, const char *name, int channel, int console)
+{
+	int i;
+
+	box = address;
+	box_name = name;
+	box_channel = channel;
+	with_console = console;
+	if (ctl_open(console))
+		return 1;
+	if (fl_wanted && (i = login()) != 0) {
+		if (i == 1)
+			return 1;
+		/* closed at the login's first line, unanswered: a box from before 0.7, which takes no login */
+		if (client_verbose)
+			say("%s takes no login on the control channel (btconsole serve before 0.7): forwarding as before",
+			    box_name);
+		Sleep(500);
+		if (ctl_open(console))
+			return 1;
+	}
 	for (i = 0; i < nrspecs; i++) {
 		rids[i] = (unsigned)InterlockedIncrement(&next_id);
 		ctl_send("listen %u tcp %d", rids[i], rspecs[i].remote);

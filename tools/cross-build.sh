@@ -135,7 +135,8 @@ done
 make -s clean
 
 # The Windows client: Winsock (RFCOMM), the Bluetooth GATT and SetupAPI functions (LE) and the
-# Universal C Runtime (Windows 10 and later)
+# Universal C Runtime (Windows 10 and later); the key login's C (clientauth.c and what it uses), BCrypt for
+# its random numbers
 for name in win-x86_64 win-aarch64; do
 	case "$want" in *" all "* | *" $name "*) ;; *) continue ;; esac
 	target=${name#win-}-windows-gnu
@@ -143,7 +144,9 @@ for name in win-x86_64 win-aarch64; do
 	# shellcheck disable=SC2086
 	if $ZIG cc -target "$target" -Os -s -Wall -Wextra ${WERROR:+-Werror} -DVERSION="\"$VERSION\"" \
 		-o "$out" windows/btconsole.c windows/forward.c windows/gatt.c windows/wincon.c src/term.c \
-		src/linkreport.c src/telnet.c -lws2_32 -lsetupapi -lbluetoothapis -lcfgmgr32 -lshell32; then
+		src/linkreport.c src/telnet.c src/clientauth.c src/sshagent.c src/sshkey.c src/sha256.c src/uecc.c \
+		src/vendor/monocypher/monocypher.c src/vendor/monocypher/monocypher-ed25519.c \
+		-lws2_32 -lsetupapi -lbluetoothapis -lcfgmgr32 -lshell32 -lbcrypt; then
 		rm -f "${out%.exe}.pdb"
 		printf '%-11s %6s bytes  %s\n' "$name" "$(wc -c < "$out")" "$target"
 	else

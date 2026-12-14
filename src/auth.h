@@ -3,7 +3,8 @@
  * The box's side of a key login (auth.c), for the console (session.c) and the forwarding channel
  * (forward.c). The client initiates; see docs/DESIGN.md, "Logging in with a key".
  *
- *   client: auth user=NAME explicit=0|1 key=BLOB	(console; forwarding adds want=L|R|LR)
+ *   client: auth user=NAME explicit=0|1 key=BLOB	(console; forwarding adds want=L|R|LR;
+ *						 forward=1: the console's forwards log in too)
  *   box:    auth challenge nonce=HEX addr=BOX		the key would do: sign
  *           auth no					it wouldn't: the next key, if any
  *           auth off					keys aren't considered here

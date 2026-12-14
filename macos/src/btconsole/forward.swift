@@ -279,6 +279,13 @@ final class Forwarder: NSObject {
     private var attempt = 0
     // -N: what to try when the control channel never came up over this link (the other transport); once
     var fallback: (() -> Void)?
+    // The login on the control channel (login.swift): the ports are asked for once it is done. A box before
+    // 0.7 closes the channel at the login's first line: then once more, without (legacy).
+    var login: KeyLogin?
+    // Logged in, or no login, or none to be had: beside a console, it may have the terminal now. Once.
+    var onLogin: (() -> Void)?
+    private enum LoginState { case none, sent, done, failed }
+    private var loginState = LoginState.none, loginHeard = false, legacy = false
 
     init(name: String, withConsole: Bool) {
         self.name = name
@@ -382,6 +389,16 @@ final class Forwarder: NSObject {
     // (closing one can take the console's down too).
     private func controlDown(_ why: String) {
         guard !stopped else { return }
+        if loginState == .sent && !loginHeard && !legacy {
+            // closed at the login's first line, unanswered: a box from before 0.7, which takes no login
+            legacy = true
+            loginState = .none
+            if verbose >= 1 { say("\(name) takes no login on the control channel (btconsole serve before 0.7): forwarding as before") }
+            if let p = ctl { p.onData = { _ in }; p.onClosed = {}; p.onWritable = {} }
+            ctl = nil; ctlUp = false; ctlOpening = false; ctlOut = []; ctlLine = []
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [self] in openControl() }
+            return
+        }
         if !ctlUp, let next = fallback {   // never came up: the other way, quietly
             fallback = nil
             trace("control channel over \(opener?.what ?? "?"): \(why); trying the other way")
@@ -398,6 +415,8 @@ final class Forwarder: NSObject {
         }
         guard withConsole else { exit(1) }
         stopped = true
+        login?.wipe()
+        loggedIn()
         for l in listeners { l.source?.cancel(); Darwin.close(l.fd) }
         listeners = []
         for c in chans { closeLocal(c); c.detach(); c.state = .closed }
@@ -434,7 +453,25 @@ final class Forwarder: NSObject {
             if Date().timeIntervalSince(heard) > 40 { controlDown("nothing from \(name) for 40 s") }
         }
         if verbose >= 1 { say("connected to \(name)") }
+        if let l = login, !legacy {
+            send("auth want=\(listeners.isEmpty ? "" : "L")\(reverses.isEmpty ? "" : "R") \(l.first())")
+            loginState = .sent
+            loginHeard = false
+            return      // the ports once logged in
+        }
+        portsNow()
+    }
+
+    private func loggedIn() {
+        let f = onLogin
+        onLogin = nil
+        f?()
+    }
+
+    // Logged in (or no login): announce the ports, and ask for what came meanwhile
+    private func portsNow() {
         if !withConsole { announce() }   // -N: up now; a console says so when it starts
+        loggedIn()
         for c in chans where c.state == .asked { ask(c) }
         for r in reverses {
             nextID += 1
@@ -443,9 +480,49 @@ final class Forwarder: NSObject {
         }
     }
 
+    // The box's answer during the login
+    private func loginAnswer(_ msg: String) {
+        guard let l = login, loginState == .sent else { return }
+        loginHeard = true
+        var (r, out) = l.answer(msg)
+        if r == CA_WRONG {
+            say(out.isEmpty ? "wrong password" : out)
+            r = CA_PASSWORD
+        }
+        if r == CA_REPLY {
+            if out == "none" && !l.hint.isEmpty { say(l.hint) }
+            send("auth " + out)
+        } else if r == CA_OK {
+            loginState = .done
+            if verbose >= 1 { say("forwarding: logged in as \(l.user) with \(out)") }
+            l.wipe()
+            portsNow()
+        } else if r == CA_PASSWORD {
+            askPassword("\(l.user)@\(name)'s password (for forwarding): ") { [self] pw in
+                guard loginState == .sent, !stopped else { return }
+                guard let pw = pw else {
+                    loginFailed("not logged in: no key worked, and there's no terminal to ask the password at"); return
+                }
+                var b = Array(pw.utf8)
+                send("auth password=" + Data(b).base64EncodedString())
+                memset_s(&b, b.count, 0, b.count)
+            }
+        } else if r == CA_REFUSED {
+            loginFailed("refused: \(out)")
+        }
+    }
+
+    private func loginFailed(_ why: String) {
+        loginState = .failed
+        login?.wipe()
+        controlDown(why)
+    }
+
     private func line(_ text: String) {
         heard = Date()
         if text == "ping" { send("pong"); return }
+        if text.hasPrefix("auth ") { loginAnswer(String(text.dropFirst(5))); return }
+        if loginState == .sent { return }   // nothing else counts before the login is done
         trace("from the box: \(text)")
         let f = text.split(separator: " ", maxSplits: 2).map(String.init)
         guard f.count >= 2 else { return }
@@ -519,7 +596,7 @@ final class Forwarder: NSObject {
         c.id = nextID; c.spec = l.spec; c.listener = l
         c.state = .asked
         c.last = Date()
-        if ctlUp { ask(c) }
+        if ctlUp && loginState != .sent { ask(c) }   // else once logged in (portsNow)
         return c
     }
 
