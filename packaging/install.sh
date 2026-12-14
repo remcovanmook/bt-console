@@ -200,6 +200,8 @@ put_conf() {	# settings: only if not there yet
 }
 
 put "$tmp/btconsole" "$bin" 755
+# where the pairing keys go (bluetoothd's place): a box that never had bluetoothd has none
+[ $client = 1 ] || [ -d /var/lib/bluetooth ] || mkdir -p -m 700 /var/lib/bluetooth
 rm -f "$blebin"	# a release before btconsole did both
 [ $client = 1 ] || put_conf "$tmp/conf/btconsole.conf" /etc/btconsole/btconsole.conf
 case $init in

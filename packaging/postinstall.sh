@@ -4,6 +4,8 @@
 #   deb: configure [old-version]   rpm: 1 (install) or 2+ (upgrade)   apk: only on install, with the
 #   version (2.0.0-r1 is not an upgrade)   ipk (OpenWrt): configure, with PKG_UPGRADE=1 on an upgrade
 upgrade=0
+# where the pairing keys go (bluetoothd's place): a box that never had bluetoothd has none
+[ -n "${IPKG_INSTROOT:-}" ] || [ -d /var/lib/bluetooth ] || mkdir -p -m 700 /var/lib/bluetooth || true
 case "${1:-}" in
 configure) [ -n "${2:-}" ] && upgrade=1 ;;
 [2-9] | [1-9][0-9]) upgrade=1 ;;

@@ -754,16 +754,20 @@ static void adv_add(int discoverable)
 	adv_tries++;
 	adv_state = ADV_ASKED;
 	/*
-	 * --name, the bluetoothd backend's LocalName: then bluetoothd puts it in the scan response itself,
-	 * shortened if it doesn't fit, and drops the local-name flag (generate_scan_rsp(), serialize_name())
+	 * The name (--name, else the adapter's) in the scan response ourselves, as bluetoothd does with
+	 * a LocalName (generate_scan_rsp(), serialize_name()): with the local-name flag the kernel
+	 * shortens any name over 10 bytes to its first 10 (eir_append_local_name(),
+	 * HCI_MAX_SHORT_NAME_LENGTH), and "rock-5b-plus" is found as "rock-5b-pl". 29 bytes fit.
 	 */
-	if (opt.name) {
-		nl = strlen(opt.name) > 29 ? 29 : strlen(opt.name);
+	{
+		const char *nm = opt.name ? opt.name : own_name;
+
+		nl = strlen(nm) > 29 ? 29 : strlen(nm);
 		buf[1] &= ~0x40;
 		buf[10] = nl + 2;
 		buf[len++] = nl + 1;
-		buf[len++] = nl < strlen(opt.name) ? 0x08 : 0x09;
-		memcpy(buf + len, opt.name, nl);
+		buf[len++] = nl < strlen(nm) ? 0x08 : 0x09;
+		memcpy(buf + len, nm, nl);
 		len += nl;
 	}
 	if (adv_ext(buf, len) == 0 || mgmt_cmd(0x003e, buf, len, "advertising") == 0) {
@@ -1119,6 +1123,16 @@ int own_start(void)
 		return -1;
 	adapter_wait();
 	ba2str(&own_addr, adapter_str);
+	/* a box that never had bluetoothd has no /var/lib/bluetooth: the keys go there all the same */
+	snprintf(path, sizeof(path), "%s", storage);
+	for (char *sl = strchr(path + 1, '/'); ; sl = strchr(sl + 1, '/')) {
+		if (sl)
+			*sl = 0;
+		mkdir(path, 0700);
+		if (!sl)
+			break;
+		*sl = '/';
+	}
 	/* the adapter's name as bluetoothd has it: the alias it stored, or the host's name */
 	snprintf(path, sizeof(path), "%s/%s/settings", storage, adapter_str);
 	if (keyfile_get(path, "General", "Alias", name, sizeof(name)) < 0 || !name[0])

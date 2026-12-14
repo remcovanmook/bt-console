@@ -773,6 +773,29 @@ static int get_adv_name(sd_bus *b, const char *path, const char *iface, const ch
 	return sd_bus_message_append(reply, "s", (const char *)ud);
 }
 
+/*
+ * The name to advertise: --name, else the first adapter's alias (what bluetoothd calls it), as
+ * a LocalName of our own. With Includes local-name instead, the kernel shortens a name over 10
+ * bytes to its first 10 ("rock-5b-plus" is found as "rock-5b-pl"); bluetoothd puts a LocalName
+ * in the scan response itself, as much as fits (29 bytes). NULL: none known (Includes, then).
+ */
+static const char *adv_name(void)
+{
+	static char alias[249];
+	char *a = NULL;
+
+	if (opt.name)
+		return opt.name;
+	if (!n_ad || sd_bus_get_property_string(bus, "org.bluez", ad[0].path, "org.bluez.Adapter1", "Alias", NULL, &a) < 0 ||
+	    !a[0]) {
+		free(a);
+		return NULL;
+	}
+	snprintf(alias, sizeof(alias), "%s", a);
+	free(a);
+	return alias;
+}
+
 static const sd_bus_vtable adv_vtable[] = {
 	SD_BUS_VTABLE_START(0),
 	SD_BUS_PROPERTY("Type", "s", get_adv_type, 0, SD_BUS_VTABLE_PROPERTY_CONST),
@@ -1218,6 +1241,7 @@ void bluez_stop(void)
 /* The service and its advertisement: on with this PSM in it (0: none), or off. */
 void bluez_ble(int on, unsigned with_psm)
 {
+	const char *name;
 	int i;
 
 	if (!bus)
@@ -1239,8 +1263,9 @@ void bluez_ble(int on, unsigned with_psm)
 	if (psm && sd_bus_add_object_vtable(bus, &psm_slot, PSM_PATH, "org.bluez.GattCharacteristic1", psm_vtable,
 					    NULL) < 0)
 		psm = 0;
+	name = adv_name();
 	if (sd_bus_add_object_vtable(bus, &adv_slot, ADV_PATH, "org.bluez.LEAdvertisement1",
-				     opt.name ? adv_named_vtable : adv_vtable, (void *)opt.name) < 0)
+				     name ? adv_named_vtable : adv_vtable, (void *)name) < 0)
 		logmsg("BLE: can't put the advertisement on the system bus");
 	offered = 1;
 	for (i = 0; i < n_ad; i++) {
@@ -1253,6 +1278,7 @@ void bluez_ble(int on, unsigned with_psm)
 /* --name changed: the advertisement again. */
 void bluez_readvertise(void)
 {
+	const char *name;
 	int i;
 
 	if (!offered)
@@ -1260,8 +1286,9 @@ void bluez_readvertise(void)
 	for (i = 0; i < n_ad; i++)
 		advertise(&ad[i], 0);
 	adv_slot = sd_bus_slot_unref(adv_slot);
+	name = adv_name();
 	sd_bus_add_object_vtable(bus, &adv_slot, ADV_PATH, "org.bluez.LEAdvertisement1",
-				 opt.name ? adv_named_vtable : adv_vtable, (void *)opt.name);
+				 name ? adv_named_vtable : adv_vtable, (void *)name);
 	if (!busy())
 		advertise_all(1);
 }
