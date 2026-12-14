@@ -30,6 +30,7 @@ struct options {
 	const char *adapter;		/* NULL: every adapter */
 	struct adapter_sel sel;
 	const char *storage;
+	int want;			/* --backend: -1 either, or the one (enum backend) */
 	char **command;
 	int insecure, max_sessions, winsize, kmsg_level;
 	int pubkey;			/* key logins (--no-pubkey: 0) */
@@ -94,12 +95,18 @@ void ble_stop(const char *why);
 void ble_reload(const struct options *old, say_fn say, void *ud);
 void ble_status(say_fn say, void *ud);
 
-/* Did a pairing over LE leave keys for peer with this adapter? An encrypted link alone doesn't say so. */
-int ble_bonded(const bdaddr_t *local, const char *peer);
+/*
+ * Did a pairing leave a key for PEER with the adapter at LOCAL: a long-term key (le), or a link
+ * key? An encrypted link alone doesn't say so. bluetoothd's state directory says; where it has
+ * nothing for the adapter (btconsole in a container), bluetoothd itself (bluez_bonded()).
+ */
+int bonded_key(const bdaddr_t *local, const char *peer, int le);
 
 /* ---- the bluetoothd backend (bluez.c) ---- */
 
 int bluez_start(void);
+/* bluetoothd's Device1.Bonded for PEER on the adapter at LOCAL: 1 or 0, -1 if it can't say */
+int bluez_bonded(const char *local, const char *peer);
 void bluez_stop(void);
 /* The console's service and advertisement: on, with the L2CAP channel's PSM in it (0: none); or off. */
 void bluez_ble(int on, unsigned psm);

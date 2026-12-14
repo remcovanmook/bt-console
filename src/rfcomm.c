@@ -354,26 +354,16 @@ fail:
  * doesn't prove that: with no pairing agent the kernel accepts "just works" pairing without
  * bonding from any device, which gives an encrypted link with a throwaway key.
  */
-static int peer_bonded(int sk, const bdaddr_t *peer, const char *storage)
+static int peer_bonded(int sk, const bdaddr_t *peer)
 {
 	struct sockaddr_rc local;
 	socklen_t len = sizeof(local);
-	char la[18], pa[18], path[PATH_MAX], line[256];
-	int found = 0;
-	FILE *f;
+	char pa[18];
 
 	if (getsockname(sk, (struct sockaddr *)&local, &len) < 0)
 		return 0;
-	ba2str(&local.rc_bdaddr, la);
 	ba2str(peer, pa);
-	snprintf(path, sizeof(path), "%s/%s/%s/info", storage, la, pa);
-	f = fopen(path, "re");
-	if (!f)
-		return 0;
-	while (!found && fgets(line, sizeof(line), f))
-		found = !strncmp(line, "[LinkKey]", 9);
-	fclose(f);
-	return found;
+	return bonded_key(&local.rc_bdaddr, pa, 0);
 }
 
 /* ---- the transport ---- */
@@ -498,7 +488,7 @@ static void on_accept(int fd, short revents, void *ud)
 		return;
 	}
 	ba2str(&raddr.rc_bdaddr, peer);
-	if (!opt.insecure && !peer_bonded(nsk, &raddr.rc_bdaddr, opt.storage)) {
+	if (!opt.insecure && !peer_bonded(nsk, &raddr.rc_bdaddr)) {
 		logmsg("%s: refused: not paired with this adapter (no stored link key)", peer);
 		close(nsk);
 		return;

@@ -729,25 +729,6 @@ static int lsk = -1, lsk_rc = -1, lsk_le = -1, listening_channel;
 static unsigned listening_psm, listening_le_psm;
 static struct ctl ctls[CTL_MAX];
 
-/* Did a pairing leave a link key for PEER with the adapter at LOCAL? An encrypted link alone
- * doesn't say so (rfcomm.c, peer_bonded()). */
-static int bonded(const bdaddr_t *local, const bdaddr_t *peer)
-{
-	char la[18], pa[18], path[512], line[256];
-	int found = 0;
-	FILE *f;
-
-	ba2str(local, la);
-	ba2str(peer, pa);
-	snprintf(path, sizeof(path), "%s/%s/%s/info", opt.storage, la, pa);
-	f = fopen(path, "re");
-	if (!f)
-		return 0;
-	while (!found && fgets(line, sizeof(line), f))
-		found = !strncmp(line, "[LinkKey]", 9);
-	fclose(f);
-	return found;
-}
 
 /* A socket to port on localhost: TCP to 127.0.0.1, else ::1; UDP to 127.0.0.1. fd, or -1 (why). */
 static int connect_local(int udp, int port, char *why, size_t len)
@@ -1706,7 +1687,7 @@ static void on_accept(int fd, short revents, void *ud)
 	}
 	if (bt_addrs(sk, rfcomm, &la, &ra) == 0)
 		ba2str(&ra, peer);
-	if (!strcmp(peer, "?") || !(le ? ble_bonded(&la, peer) : bonded(&la, &ra))) {
+	if (!strcmp(peer, "?") || !bonded_key(&la, peer, le)) {
 		logmsg("%s: forward: refused: not paired with this adapter (no stored %s key)", peer, le ? "LE" : "link");
 		close(sk);
 		return;

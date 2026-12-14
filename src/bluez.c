@@ -376,6 +376,36 @@ static void no_autoconnect(const char *addr)
 	}
 }
 
+/* bluetoothd's Device1.Bonded for PEER on the adapter at LOCAL (bonded_key(), ble.c, for a
+ * btconsole that can't see bluetoothd's state directory): 1 or 0, -1 if bluetoothd can't say. */
+int bluez_bonded(const char *local, const char *peer)
+{
+	static int told;
+	sd_bus_error e = SD_BUS_ERROR_NULL;
+	char path[96], a[18];
+	int i, j, b = 0;
+
+	if (!bus)
+		return -1;
+	for (j = 0; j < 17 && peer[j]; j++)
+		a[j] = peer[j] == ':' ? '_' : toupper((unsigned char)peer[j]);
+	a[j] = 0;
+	for (i = 0; i < n_ad; i++) {
+		if (strcasecmp(ad[i].address, local))
+			continue;
+		snprintf(path, sizeof(path), "%.63s/dev_%.17s", ad[i].path, a);
+		if (sd_bus_get_property_trivial(bus, "org.bluez", path, "org.bluez.Device1", "Bonded", &e, 'b', &b) >= 0)
+			return !!b;
+		/* not a device bluetoothd knows: not bonded. No Bonded at all: an older bluetoothd */
+		if (sd_bus_error_has_name(&e, SD_BUS_ERROR_INVALID_ARGS) && !told++)
+			logmsg("bluetoothd doesn't say which devices are bonded (Device1.Bonded, in newer BlueZ), "
+			       "and %s/%s isn't there: no device can be checked", opt.storage, local);
+		sd_bus_error_free(&e);
+		return 0;
+	}
+	return -1;
+}
+
 /*
  * The session's device went away. bluetoothd keeps a bonded device's subscription when it
  * disconnects, so it doesn't hang up the notification socket: the link going down is the end.
@@ -521,7 +551,7 @@ static int tx_acquire_notify(sd_bus_message *m, void *ud, sd_bus_error *err)
 	}
 	if (str2ba(a->address, &la) < 0 || str2ba(peer, &pa) < 0)
 		return sd_bus_reply_method_errorf(m, "org.bluez.Error.Failed", "no address");
-	if (!opt.insecure && !ble_bonded(&la, peer)) {
+	if (!opt.insecure && !bonded_key(&la, peer, 1)) {
 		logmsg("%s: refused on the service: not paired with this adapter (no stored key)", peer);
 		links_disconnect(a->index, peer, BEARER_LE);
 		return sd_bus_reply_method_errorf(m, "org.bluez.Error.NotAuthorized", "not paired");
