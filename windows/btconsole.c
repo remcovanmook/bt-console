@@ -992,11 +992,15 @@ int main(int argc, char **argv)
 	const char *who = NULL, *chan = NULL, *s = NULL, *w = NULL, *n = NULL;
 	int i = 1, do_ping = 0, all = 0, count = 1, nfl = 0, no_console = 0, fchannel = DEFAULT_FORWARD_CHANNEL, received = 0, mask, tr;
 	char buf[4096];
+	static const char refused[] = "\r\nbtconsole: refused: ";
+	char first[sizeof(refused) - 1];	/* the start of what came: a refusal is a failure */
+	size_t nfirst = 0;
 	WSADATA wsa;
 	long ms;
 
 	t_start = GetTickCount64();
 	memset(&o, 0, sizeof(o));
+	wincon_utf8(argc, &argv);
 	if (argc < 2 || !strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")) {
 		usage(argc < 2 ? stderr : stdout);
 		return argc < 2 ? 2 : 0;
@@ -1029,6 +1033,26 @@ int main(int argc, char **argv)
 	for (; i < argc; i++) {
 		const char *a = argv[i], **value = NULL;
 
+		if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
+			usage(stdout);
+			return 0;
+		} else if (a[0] == '-' && a[1] && a[1] != '-' && a[2] && strspn(a + 1, "kvN") == strlen(a + 1)) {
+			/* -vv, -kv: short options that take no value, together */
+			const char *q;
+
+			for (q = a + 1; *q; q++)
+				if (*q == 'v')
+					verbose++;
+				else if (*q == 'k')
+					o.dmesg = 1;
+				else if (!do_ping)
+					no_console = 1;
+				else {
+					usage(stderr);
+					return 2;
+				}
+			continue;
+		}
 		if (!strcmp(a, "-p") || !strcmp(a, "--profile"))
 			value = &o.want.profile;
 		else if (!strcmp(a, "--service"))
@@ -1150,10 +1174,14 @@ int main(int argc, char **argv)
 		fprintf(stderr, "btconsole: -N is for forwards only: it needs -L or -R\n");
 		return 2;
 	}
+	if (no_console && (chan || o.dmesg)) {
+		fprintf(stderr, "btconsole: -N goes on its own channel (--forward-channel), with no console for -k\n");
+		return 2;
+	}
 	if (getenv("BTCONSOLE_DEBUG") || getenv("BLECONSOLE_DEBUG"))
 		verbose = 2;
 	wincon_debug = gatt_verbose = verbose >= 2;
-	client_verbose = verbose;
+	client_verbose = wincon_verbose = verbose;
 	setvbuf(stdout, NULL, _IONBF, 0);
 	InitializeCriticalSection(&send_lock);
 	if (WSAStartup(MAKEWORD(2, 2), &wsa)) {
@@ -1163,7 +1191,10 @@ int main(int argc, char **argv)
 	if (resolve(who, &o, &t) < 0)
 		return 2;
 	if ((nfl || nrf) && !t.classic[0]) {
-		fprintf(stderr, "btconsole: -L and -R forward over RFCOMM, and no classic address is known for %s\n", who);
+		if (o.le_only)
+			fprintf(stderr, "btconsole: -L and -R need a btconsole server over RFCOMM, not a BLE serial adapter\n");
+		else
+			fprintf(stderr, "btconsole: -L and -R forward over RFCOMM, and no classic address is known for %s\n", who);
 		return 2;
 	}
 	fwd_reverse(rf, nrf);
@@ -1217,6 +1248,10 @@ int main(int argc, char **argv)
 		if (k < 0)
 			break;
 		if (k > 0) {
+			size_t take = sizeof(first) - nfirst < (size_t)k ? sizeof(first) - nfirst : (size_t)k;
+
+			memcpy(first + nfirst, buf, take);
+			nfirst += take;
 			received = 1;
 			wincon_receive(buf, k);
 		} else if (wincon_held()) {	/* an unfinished escape sequence: it wasn't one of ours */
@@ -1227,10 +1262,9 @@ int main(int argc, char **argv)
 		Sleep(INFINITE);
 	wincon_restore();
 	fprintf(stderr, verbose ? "\r\n[btconsole] connection closed\r\n" : "\r\n");
-	if (!received)
-		fprintf(stderr, tr == T_RFCOMM
-				? "  (before any output: is this computer paired with the server? Its log says why)\n"
-				: "  (before any output: a btconsole server only talks to a device paired in its pairing mode; its log says why)\n");
+	/* as the Linux client: RFCOMM's a btconsole server, and nothing from it is a failure; a refusal is too */
+	if (!received && tr == T_RFCOMM)
+		fprintf(stderr, "  (before any output: is this computer paired with the server? Its log says why)\n");
 	link_close();
-	ExitProcess(received ? 0 : 1);
+	ExitProcess((received || tr != T_RFCOMM) && !(nfirst == sizeof(first) && !memcmp(first, refused, sizeof(first))) ? 0 : 1);
 }

@@ -203,6 +203,7 @@ final class LELink: NSObject, CBPeripheralDelegate, StreamDelegate, Link {
     var linkOnly = false                         // open once the PSM is read (macOS has paired), no console channel: -N
     var name = ""
     var connectStart = Date()                    // the connect, after a scan
+    private var linked = false                   // connected: the 20 s connect timeout is over
     private var outcome: ((Outcome) -> Void)?
     private var over = false, ready = false, waitingForService = false, scanning = false
     private var candidates: [UUID: (CBPeripheral, String)] = [:]
@@ -211,7 +212,8 @@ final class LELink: NSObject, CBPeripheralDelegate, StreamDelegate, Link {
     private var writeChar: CBCharacteristic?, notifyChar: CBCharacteristic?
     private var profileName = "", withResponse = false, chunk = 20
     private var telnet: Telnet?
-    private var outQueue: [UInt8] = [], writing = false, pacing = false
+    private var outQueue: [UInt8] = [], writing = false, pacing = false, writeFailed = false
+    var unsent: Int { outQueue.count }
 
     init(id: UUID?, names: [String], opts: LEOptions, useChannel: Bool, useService: Bool) {
         self.id = id; self.names = names; self.opts = opts; self.useChannel = useChannel; self.useService = useService
@@ -302,14 +304,16 @@ final class LELink: NSObject, CBPeripheralDelegate, StreamDelegate, Link {
         p.delegate = self
         connectStart = Date()
         central.manager.connect(p, options: nil)
+        linked = false
         DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [self] in   // a connect never times out by itself
-            guard !ready, peripheral === p else { return }
+            guard !ready, !linked, peripheral === p else { return }   // connected: pairing may take its time
             failed("no connection within 20 s (out of range, switched off, or connected to someone else)")
         }
     }
 
     func connected(_ p: CBPeripheral) {
         dbg("ble: connected")
+        linked = true
         p.discoverServices(nil)
     }
 
@@ -510,7 +514,10 @@ final class LELink: NSObject, CBPeripheralDelegate, StreamDelegate, Link {
     }
 
     func peripheral(_ p: CBPeripheral, didWriteValueFor c: CBCharacteristic, error: Error?) {
-        if let e = error { dbg("ble: write: \(e.localizedDescription)") }
+        if let e = error {   // once: what was typed is lost, and that shouldn't go unsaid
+            if !writeFailed { err("\r\n[btconsole] writing to \(name) failed: \(e.localizedDescription)\r\n") }
+            writeFailed = true
+        }
         writing = false
         pump()
     }

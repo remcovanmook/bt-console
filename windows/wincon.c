@@ -7,6 +7,7 @@
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <shellapi.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,7 +27,8 @@
 #define DISABLE_NEWLINE_AUTO_RETURN 0x0008
 #endif
 
-int wincon_debug;
+int wincon_debug, wincon_verbose;
+static UINT first_out_cp;		/* the console's own, before wincon_utf8 */
 volatile LONG wincon_quit;
 
 static const char *prog = "btconsole";
@@ -158,7 +160,7 @@ static void stop(void)
 {
 	InterlockedExchange(&wincon_quit, 1);
 	wincon_restore();
-	fprintf(stderr, "\r\n[%s] closed\r\n", prog);
+	fprintf(stderr, wincon_verbose ? "\r\n[%s] closed\r\n" : "\r\n", prog);
 	fflush(stderr);
 	con_hangup();
 	ExitProcess(0);
@@ -207,8 +209,14 @@ static DWORD WINAPI input_thread(void *arg)
 				WCHAR w[2], ch = rec[i].Event.KeyEvent.uChar.UnicodeChar;
 				int len = 0, k, rep = rec[i].Event.KeyEvent.wRepeatCount;
 
-				if (!ch)
+				if (!ch) {	/* Ctrl+Space or Ctrl+2: NUL (Emacs' set-mark), as a terminal sends it */
+					WORD vk = rec[i].Event.KeyEvent.wVirtualKeyCode;
+
+					if ((rec[i].Event.KeyEvent.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) &&
+					    (vk == VK_SPACE || vk == '2') && o < sizeof(buf))
+						buf[o++] = 0;
 					continue;
+				}
 				if (ch >= 0xd800 && ch <= 0xdbff) {
 					high = ch;
 					continue;
@@ -254,7 +262,7 @@ void wincon_setup(const char *name, int (*send)(const void *buf, size_t n), void
 	in_console = GetConsoleMode(hin, &in_mode);
 	out_console = GetConsoleMode(hout, &out_mode);
 	in_cp = GetConsoleCP();
-	out_cp = GetConsoleOutputCP();
+	out_cp = first_out_cp ? first_out_cp : GetConsoleOutputCP();
 	console_set = 1;
 	atexit(wincon_restore);
 	SetConsoleCtrlHandler(ctrl_handler, TRUE);
@@ -268,14 +276,47 @@ void wincon_setup(const char *name, int (*send)(const void *buf, size_t n), void
 				    (in_mode & ENABLE_QUICK_EDIT_MODE));
 }
 
+/* Windows' message for E, in UTF-8 (what the console shows, and the box takes): a buffer per thread */
 const char *win_error(int e)
 {
-	static char buf[256];
+	static _Thread_local char buf[512];
+	WCHAR w[256];
 
-	if (!FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, e, 0, buf, sizeof(buf), NULL))
+	if (!FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, e, 0, w,
+			    sizeof(w) / sizeof(w[0]), NULL) ||
+	    !WideCharToMultiByte(CP_UTF8, 0, w, -1, buf, sizeof(buf), NULL, NULL))
 		snprintf(buf, sizeof(buf), "error %d", e);
 	buf[strcspn(buf, "\r\n")] = 0;
 	return buf;
+}
+
+static void first_cp_restore(void)
+{
+	if (first_out_cp)
+		SetConsoleOutputCP(first_out_cp);
+}
+
+void wincon_utf8(int argc, char ***argv)
+{
+	int n, i;
+	WCHAR **w = CommandLineToArgvW(GetCommandLineW(), &n);
+	char **u;
+
+	first_out_cp = GetConsoleOutputCP();
+	if (first_out_cp && SetConsoleOutputCP(CP_UTF8))
+		atexit(first_cp_restore);
+	else
+		first_out_cp = 0;
+	if (!w || n != argc || !(u = calloc(n + 1, sizeof(*u))))
+		return;
+	for (i = 0; i < n; i++) {
+		int len = WideCharToMultiByte(CP_UTF8, 0, w[i], -1, NULL, 0, NULL, NULL);
+
+		if (len <= 0 || !(u[i] = malloc(len)))
+			return;
+		WideCharToMultiByte(CP_UTF8, 0, w[i], -1, u[i], len, NULL, NULL);
+	}
+	*argv = u;
 }
 
 int wincon_start_input(void)

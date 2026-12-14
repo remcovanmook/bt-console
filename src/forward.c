@@ -1615,6 +1615,42 @@ static struct sockaddr_l2 box;	/* its address; the PSM is the control channel's 
 static bdaddr_t client_src;
 static const char *box_name;
 static int cc_up;
+static int client_le;		/* over LE, as the console: box's address is an LE one */
+
+static void cc_open(void);
+
+static struct {
+	int set, le;
+	unsigned psm;
+	char address[18], src[18];
+} alt;
+
+void forward_fallback(const char *address, int le, const char *src, unsigned psm)
+{
+	alt.set = 1;
+	alt.le = le;
+	alt.psm = psm;
+	snprintf(alt.address, sizeof(alt.address), "%s", address);
+	snprintf(alt.src, sizeof(alt.src), "%s", src ? src : "");
+}
+
+/* The control channel to the box, at ADDRESS (LE 0: classic; 1, 2: LE public, random) PSM, from SRC
+ * (NULL: any adapter) */
+static int cc_target(const char *address, int le, const char *src, unsigned psm)
+{
+	client_le = le != 0;
+	memset(&box, 0, sizeof(box));
+	box.l2_family = AF_BLUETOOTH;
+	box.l2_psm = htole16(psm);
+	box.l2_bdaddr_type = le == 2 ? BDADDR_LE_RANDOM : le ? BDADDR_LE_PUBLIC : 0;
+	if (str2ba(address, &box.l2_bdaddr) < 0)
+		return -1;
+	client_src = bt_addr_any;
+	if (src && *src && str2ba(src, &client_src) < 0)
+		return -1;
+	return 0;
+}
+
 /* next to a console (not -N): the terminal is raw, and losing the box ends only the forwards */
 static int with_console;
 static unsigned next_id;
@@ -1680,7 +1716,6 @@ void forward_reverse(const struct forward_spec *f, int n)
 }
 
 /* An L2CAP socket to the box on psm, connecting. fd, or -1. */
-static int client_le;		/* over LE, as the console: box's address is an LE one */
 
 static int bt_connect(unsigned psm, int imtu)
 {
@@ -1937,6 +1972,24 @@ static void cc_down(const char *why)
 {
 	int i;
 
+	if (!cc_up && !with_console && alt.set) {	/* -N: never came up this way; the other, quietly */
+		alt.set = 0;
+		if (client_verbose >= 2)
+			say_client("control channel to %s over %s: %s; trying %s", box_name, client_le ? "LE" : "classic",
+				   why, alt.le ? "LE" : "classic");
+		if (cc.fd >= 0) {
+			ev_del(cc.fd);
+			close(cc.fd);
+		}
+		cc.fd = -1;
+		if (cc_target(alt.address, alt.le, alt.src, alt.psm) == 0) {
+			for (i = 0; i < FWD_MAX; i++)	/* asked for meanwhile: over the new way */
+				if (fw[i].used && fw[i].st == S_ASKED)
+					fw[i].le = client_le;
+			cc_open();
+			return;
+		}
+	}
 	say_client("control channel to %s: %s%s", box_name, why, with_console ? "; forwarding stopped" : "");
 	for (i = 0; i < nrv; i++)
 		if (!rv[i].up) {	/* what -R asked for never came */
@@ -2114,15 +2167,7 @@ int forward_connect(const char *address, int le, const char *name, const char *s
 	is_server = 0;
 	with_console = console;
 	box_name = name;
-	client_le = le != 0;
-	memset(&box, 0, sizeof(box));
-	box.l2_family = AF_BLUETOOTH;
-	box.l2_psm = htole16(psm);
-	box.l2_bdaddr_type = le == 2 ? BDADDR_LE_RANDOM : le ? BDADDR_LE_PUBLIC : 0;
-	if (str2ba(address, &box.l2_bdaddr) < 0)
-		return 2;
-	client_src = bt_addr_any;
-	if (src && str2ba(src, &client_src) < 0)
+	if (cc_target(address, le, src, psm) < 0)
 		return 2;
 	cc.fd = -1;
 	cc_open();

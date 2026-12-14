@@ -109,6 +109,9 @@ int console_loop(const struct console_io *io, const char *no_output_hint)
 	struct link_scan ls = { 0 };
 	int link_shown = -1, link_done = 0;
 	int at_line_start = 1, tilde = 0, received = 0, wfd;
+	static const char refused[] = "\r\nbtconsole: refused: ";
+	char first[sizeof(refused) - 1];	/* the start of what came: a refusal is a failure */
+	size_t nfirst = 0;
 	char buf[4096];
 	uint8_t obuf[sizeof(buf) + LINK_SCAN_SLACK + CSI_SCAN_SLACK];
 	char lbuf[sizeof(buf) + LINK_SCAN_SLACK];
@@ -186,11 +189,16 @@ int console_loop(const struct console_io *io, const char *no_output_hint)
 					fprintf(stderr, "\r\n");
 				if (!received && no_output_hint)
 					fprintf(stderr, "  (%s)\n", no_output_hint);
+				if (nfirst == sizeof(first) && !memcmp(first, refused, sizeof(first)))
+					return 1;
 				return received || !no_output_hint ? 0 : 1;
 			}
 			if (n > 0) {
 				int found = 0;
+				size_t take = sizeof(first) - nfirst < (size_t)n ? sizeof(first) - nfirst : (size_t)n;
 
+				memcpy(first + nfirst, buf, take);
+				nfirst += take;
 				received = 1;
 				n = link_scan_feed(&ls, buf, n, lbuf, &found);
 				if (found) {

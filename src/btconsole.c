@@ -273,7 +273,10 @@ struct extra {		/* what only one command takes */
 static int parse_client(int argc, char **argv, int ping, struct target *t, struct extra *x)
 {
 	uint8_t u[16];
-	int c, le_only = 0;
+	char *pos[3];
+	int c, k, npos = 0, le_only = 0;
+	long v;
+	char *end;
 
 	memset(t, 0, sizeof(*t));
 	memset(x, 0, sizeof(*x));
@@ -282,7 +285,26 @@ static int parse_client(int argc, char **argv, int ping, struct target *t, struc
 	client_verbose = getenv("BTCONSOLE_DEBUG") ? 2 : 0;
 	x->psm = DEFAULT_FORWARD_PSM;
 	x->count = 1;
-	while ((c = getopt_long(argc, argv, "+i:kL:R:Nvrp:b:c:h", client_opts, NULL)) != -1) {
+	/* options before NAME, after it and after the channel alike: getopt stops at each word that isn't one
+	 * (musl's doesn't reorder), which goes in POS; after "--" everything does */
+	for (;;) {
+		c = getopt_long(argc, argv, "+i:kL:R:Nvrp:b:c:h", client_opts, NULL);
+		if (c == -1) {
+			if (optind >= argc)
+				break;
+			if (!strcmp(argv[optind - 1], "--")) {
+				while (optind < argc && npos < 3)
+					pos[npos++] = argv[optind++];
+				if (optind < argc)
+					npos++;
+				break;
+			}
+			if (npos < 3)
+				pos[npos] = argv[optind];
+			npos++;
+			optind++;
+			continue;
+		}
 		switch (c) {
 		case 'i': t->adapter = optarg; break;
 		case 'k': t->dmesg = 1; break;
@@ -303,27 +325,53 @@ static int parse_client(int argc, char **argv, int ping, struct target *t, struc
 		case 'S': t->want.service = optarg; le_only = 1; break;
 		case 'W': t->want.write = optarg; le_only = 1; break;
 		case 'n': t->want.notify = optarg; le_only = 1; break;
-		case 'b': t->want.baud = atol(optarg); le_only = 1; break;
+		case 'b':
+			v = strtol(optarg, &end, 10);
+			if (end == optarg || *end || v < 1) {
+				fprintf(stderr, "btconsole: --baud %s: a number, such as 115200\n", optarg);
+				return -1;
+			}
+			t->want.baud = v;
+			le_only = 1;
+			break;
 		case 'X': t->want.raw = 1; le_only = 1; break;
 		case 'E': t->encrypt = 1; le_only = 1; break;
-		case 'P': t->pace_ms = atoi(optarg); le_only = 1; break;
+		case 'P':
+			v = strtol(optarg, &end, 10);
+			if (end == optarg || *end || v < 0 || v > 1000) {
+				fprintf(stderr, "btconsole: --pace %s: milliseconds, 0-1000\n", optarg);
+				return -1;
+			}
+			t->pace_ms = v;
+			le_only = 1;
+			break;
 		case 'L':
-			if (ping || x->nf == 16 || forward_parse(optarg, &x->f[x->nf]) < 0) {
+			if (ping) {
+				fprintf(stderr, "btconsole: ping doesn't take -L, -R or -N\n");
+				return -1;
+			}
+			if (x->nf == 16 || forward_parse(optarg, &x->f[x->nf]) < 0) {
 				fprintf(stderr, "btconsole: -L %s: LOCAL:REMOTE, LOCAL:REMOTE/udp or PORT (16 at most)\n", optarg);
 				return -1;
 			}
 			x->nf++;
 			break;
 		case 'R':
-			if (ping || x->nrf == 16 || forward_parse_reverse(optarg, &x->rf[x->nrf]) < 0) {
+			if (ping) {
+				fprintf(stderr, "btconsole: ping doesn't take -L, -R or -N\n");
+				return -1;
+			}
+			if (x->nrf == 16 || forward_parse_reverse(optarg, &x->rf[x->nrf]) < 0) {
 				fprintf(stderr, "btconsole: -R %s: BOX:LOCAL or PORT, TCP, BOX 1024 and up (16 at most)\n", optarg);
 				return -1;
 			}
 			x->nrf++;
 			break;
 		case 'N':
-			if (ping)
+			if (ping) {
+				fprintf(stderr, "btconsole: ping doesn't take -L, -R or -N\n");
 				return -1;
+			}
 			x->no_console = 1;
 			break;
 		case 'F':
@@ -334,13 +382,19 @@ static int parse_client(int argc, char **argv, int ping, struct target *t, struc
 			}
 			break;
 		case 'c':
-			if (!ping)
+			v = strtol(optarg, &end, 10);
+			if (!ping || end == optarg || *end || v < 1 || v > 100000) {
+				fprintf(stderr, ping ? "btconsole: --count %s: a number, 1 or more\n"
+					: "btconsole: --count is for btconsole ping\n", optarg);
 				return -1;
-			x->count = atoi(optarg);
+			}
+			x->count = v;
 			break;
 		case 'A':
-			if (!ping)
+			if (!ping) {
+				fprintf(stderr, "btconsole: --all is for btconsole ping\n");
 				return -1;
+			}
 			x->all = 1;
 			break;
 		case 'h':
@@ -370,10 +424,23 @@ static int parse_client(int argc, char **argv, int ping, struct target *t, struc
 		fprintf(stderr, "btconsole: --no-rfcomm and --no-ble (or an option for BLE serial adapters) leave nothing\n");
 		return -1;
 	}
-	if (t->pace_ms < 0 || t->pace_ms > 1000 || t->want.baud < 0 || x->count < 1)
+	/* NAME [CHANNEL]: put them last, where the callers look (argv[optind] on) */
+	if (npos > 2) {
+		fprintf(stderr, "btconsole: too many arguments\n");
+		usage(stderr);
 		return -1;
-	if (optind + 1 < argc)
-		t->channel_arg = atoi(argv[optind + 1]);
+	}
+	for (k = 0; k < npos; k++)
+		argv[argc - npos + k] = pos[k];
+	optind = argc - npos;
+	if (npos == 2) {
+		v = strtol(pos[1], &end, 10);
+		if (end == pos[1] || *end || v < 1 || v > 30) {
+			fprintf(stderr, "btconsole: channel %s: 1-30\n", pos[1]);
+			return -1;
+		}
+		t->channel_arg = v;
+	}
 	return 0;
 }
 
@@ -1075,12 +1142,21 @@ static int ping_once(struct target *t, int modes, long *connect_ms)
 		struct pollfd p = { .fd = c.g.fd, .events = POLLIN };
 		long left = end - now_ms();
 		ssize_t n;
+		char *why;
 
 		if (!c.g.qlen && (left <= 0 || poll(&p, 1, left) <= 0))
 			break;
 		n = gatt_recv(&c.g, line + len, sizeof(line) - 1 - len);
-		if (n < 0)
-			break;
+		if (n < 0) {	/* closed: the box said why, or didn't */
+			close(c.g.fd);
+			if ((why = strstr(line, "btconsole: refused: "))) {
+				why[strcspn(why, "\r\n")] = 0;
+				printf("  %s\n", why);
+			} else {
+				printf("  the box closed the connection without a pong\n");
+			}
+			return 0;
+		}
 		len += n;
 		line[len] = 0;
 		if ((pong = strstr(line, "btconsole-pong")) && strchr(pong, '\n')) {
@@ -1198,8 +1274,10 @@ static int scan_main(int argc, char **argv)
 			return c == 'h' ? 0 : 2;
 		}
 	}
-	if (seconds < 1 || seconds > 120)
+	if (seconds < 1 || seconds > 120) {
+		fprintf(stderr, "btconsole: scan --time: seconds, 1-120\n");
 		return 2;
+	}
 	fprintf(stderr, "scanning for %d s...\n", seconds);
 	n = ble_scan(adapter, seconds, all, devs, 128);
 	if (n < 0)
@@ -1253,10 +1331,40 @@ static int forwards(struct target *t, const char *who, struct extra *x)
 	if (resolve(t, who) < 0)
 		return 2;
 	le = !t->no_ble && t->le[0] && (t->no_rfcomm || !strcmp(t->h.last, "l2cap") || !t->h.classic[0]);
+	/* and if that doesn't work, the other: whichever works will do */
+	if (le && !t->no_rfcomm && t->h.classic[0])
+		forward_fallback(t->h.classic, 0, strcmp(t->from[0], "00:00:00:00:00:00") ? t->from[0] : NULL, x->psm);
+	else if (!le && !t->no_ble && t->le[0])
+		forward_fallback(t->le, t->le_random ? 2 : 1, t->le_from ? t->from[0] : NULL, DEFAULT_FORWARD_LE_PSM);
 	forward_reverse(x->rf, x->nrf);
 	if ((r = forward_listen(x->f, x->nf)) || (r = forwards_connect(t, x, le, 0, 0)))
 		return r;
 	return forward_run();
+}
+
+/* btconsole -v ping box: ping and scan after options too. They move to argv[1]; their options stay. */
+static void subcommand_first(int argc, char **argv)
+{
+	static const char *const takes_value[] = {
+		"-i", "--adapter", "-L", "--forward", "-R", "--reverse", "--forward-psm", "-p", "--profile",
+		"--service", "--write", "--notify", "-b", "--baud", "--pace", "-c", "--count", "-t", "--time",
+	};
+	char *sub;
+	int j = 1, k;
+	size_t i;
+
+	while (j < argc && argv[j][0] == '-' && strcmp(argv[j], "--")) {
+		for (i = 0; i < sizeof(takes_value) / sizeof(takes_value[0]); i++)
+			if (!strcmp(argv[j], takes_value[i]))
+				break;
+		j += i < sizeof(takes_value) / sizeof(takes_value[0]) ? 2 : 1;
+	}
+	if (j <= 1 || j >= argc || (strcmp(argv[j], "ping") && strcmp(argv[j], "scan")))
+		return;
+	sub = argv[j];
+	for (k = j; k > 1; k--)
+		argv[k] = argv[k - 1];
+	argv[1] = sub;
 }
 
 int main(int argc, char **argv)
@@ -1265,6 +1373,9 @@ int main(int argc, char **argv)
 	struct extra x;
 	size_t i;
 	int r;
+
+	if (argc > 2 && argv[1][0] == '-')
+		subcommand_first(argc, argv);
 
 	if (argc < 2 || !strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")) {
 		usage(argc < 2 ? stderr : stdout);

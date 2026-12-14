@@ -143,7 +143,7 @@ for name in win-x86_64 win-aarch64; do
 	# shellcheck disable=SC2086
 	if $ZIG cc -target "$target" -Os -s -Wall -Wextra ${WERROR:+-Werror} -DVERSION="\"$VERSION\"" \
 		-o "$out" windows/btconsole.c windows/forward.c windows/gatt.c windows/wincon.c src/term.c \
-		src/linkreport.c src/telnet.c -lws2_32 -lsetupapi -lbluetoothapis -lcfgmgr32; then
+		src/linkreport.c src/telnet.c -lws2_32 -lsetupapi -lbluetoothapis -lcfgmgr32 -lshell32; then
 		rm -f "${out%.exe}.pdb"
 		printf '%-11s %6s bytes  %s\n' "$name" "$(wc -c < "$out")" "$target"
 	else

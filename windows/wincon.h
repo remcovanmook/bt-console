@@ -10,6 +10,10 @@
 #include <stddef.h>
 
 extern int wincon_debug;		/* trace key events and what is typed (passwords too) */
+extern int wincon_verbose;		/* -v: "[btconsole] closed" on ~. */
+/* First thing: the console shows UTF-8 (names, Windows' messages) until the process ends, and ARGV is
+ * UTF-8 too (it comes in the ANSI code page) */
+void wincon_utf8(int argc, char ***argv);
 extern volatile LONG wincon_quit;	/* the keyboard thread is ending the process */
 
 /*

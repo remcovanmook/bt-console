@@ -51,6 +51,9 @@ int forward_listen(struct forward_spec *f, int n);
  * box ends the forwards, not the process. 0, or the exit status.
  */
 int forward_connect(const char *address, int le, const char *name, const char *src, unsigned psm, int console);
+/* btconsole -N, before forward_connect: where to try once if the control channel never comes up there (the
+ * other transport). Arguments as forward_connect's. */
+void forward_fallback(const char *address, int le, const char *src, unsigned psm);
 /* Say what each listener forwards, on stderr; PORTS_TO_STDOUT: each local port on stdout too. */
 void forward_announce(int ports_to_stdout);
 
