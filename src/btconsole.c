@@ -1041,7 +1041,7 @@ static void forwards_login(const struct target *t)
  * box=), or when a user was named. Not for anything else on RFCOMM or GATT: a serial adapter
  * would put it on its serial line.
  */
-static void console_login(struct target *t, struct conn *c)
+static void console_login(struct target *t, struct conn *c, int forwards)
 {
 	static struct client_auth ca;
 	char msg[1100], osc[1200];
@@ -1054,7 +1054,7 @@ static void console_login(struct target *t, struct conn *c)
 		return;		/* a serial adapter's profile */
 	ca_init(&ca, user, explicit, t->h.classic, t->le, "console", login_identity(t));
 	ca_first(&ca, msg, sizeof(msg));
-	n = snprintf(osc, sizeof(osc), AUTH_OSC "%s\a", msg);
+	n = snprintf(osc, sizeof(osc), AUTH_OSC "%s%s\a", msg, forwards ? " forward=1" : "");
 	if (n > 0 && (size_t)n < sizeof(osc)) {
 		gatt_send(&c->g, osc, (size_t)n);
 		console_auth = &ca;
@@ -1124,9 +1124,11 @@ static int client(struct target *t, struct extra *x)
 	if (c.how != RFCOMM && console_link.le < 0)
 		console_link.le = 1;
 	/* first the login, then the kernel log's marker, then the wake-up CR: the box takes them in that order */
-	console_login(t, &c);
+	console_login(t, &c, fwd);
 	if (t->dmesg)
 		gatt_send(&c.g, KMSG_REPLAY_MARKER, sizeof(KMSG_REPLAY_MARKER) - 1);
+	if (console_auth)
+		gatt_send(&c.g, AUTH_KILL, 1);	/* sshkey.h: for a box before 0.7 */
 	if (!t->no_cr)
 		gatt_send(&c.g, "\r", 1);
 	/* the forwards log in before the console takes the terminal: a password is asked here */

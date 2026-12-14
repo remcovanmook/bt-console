@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-/* The clients' keys: ssh-agent and key files (sshagent.h). Linux and Windows. */
+/* The clients' keys: ssh-agent and key files (sshagent.h). Linux, macOS and Windows. */
 #ifndef _WIN32
 #define _GNU_SOURCE
 #endif
@@ -12,6 +12,7 @@
 #include <windows.h>
 #include <bcrypt.h>
 #else
+#include <fcntl.h>
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -76,7 +77,9 @@ static agent_t agent_open(void)
 	if (!path || !*path || strlen(path) >= sizeof(sa.sun_path))
 		return -1;
 	strcpy(sa.sun_path, path);
-	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (fd >= 0)
+		fcntl(fd, F_SETFD, FD_CLOEXEC);	/* no SOCK_CLOEXEC on macOS */
 	if (fd >= 0 && connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
 		close(fd);
 		fd = -1;
@@ -470,6 +473,16 @@ static int rng(uint8_t *dest, unsigned size)
 {
 #ifdef _WIN32
 	return BCryptGenRandom(NULL, dest, size, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
+#elif defined(__APPLE__)
+	while (size) {		/* getentropy: 256 bytes at most a call */
+		unsigned n = size > 256 ? 256 : size;
+
+		if (getentropy(dest, n) < 0)
+			return 0;
+		dest += n;
+		size -= n;
+	}
+	return 1;
 #else
 	while (size) {
 		ssize_t r = getrandom(dest, size, 0);

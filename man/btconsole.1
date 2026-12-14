@@ -456,10 +456,6 @@ differences.
 A box may also be named by the UUID macOS gives an LE device
 .Po Cm scan No shows it Pc .
 .It
-.Fl l
-is
-.Fl -list .
-.It
 No
 .Fl i , r
 or
@@ -510,9 +506,15 @@ Forwards go over RFCOMM only:
 .Pp
 Key logins
 .Pq Ar user Ns @ , Fl l , Fl I
-are the Linux client's; see the other clients'
-.Fl -help
-for theirs.
+work the same in all three.
+On Windows the agent is OpenSSH's
+.Pq the Cm ssh-agent No service ,
+and
+.Pa ~
+in
+.Cm identity=
+is
+.Ev %USERPROFILE% .
 .Sh SEE ALSO
 .Xr ssh 1 ,
 .Xr btconsole-access 5 ,

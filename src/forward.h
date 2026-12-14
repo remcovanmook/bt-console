@@ -22,9 +22,11 @@ int forward_psm_valid(long psm);
 int forward_start(void);
 /*
  * The box, in a console's session: is a control channel from PEER logged in as USER? While one is
- * logging in as USER, waits for it, at most WAIT_MS. Its password counts for the console too.
+ * logging in as USER, waits for it, at most WAIT_MS; while none has started, for EXPECT_MS (the
+ * client said its forwards are coming). Its password counts for the console too.
  */
-int forward_logged_in(const char *peer, const char *user, long wait_ms);
+int forward_logged_in(const char *peer, const char *user, long wait_ms, long expect_ms);
+#define FORWARD_EXPECT_MS	30000	/* forward=1: the control channel's first line within this */
 #define FORWARD_LOGIN_WAIT_MS	130000	/* the box gives a login LOGIN_MS (120 s), and a little */
 void forward_stop(void);
 void forward_reload(const struct options *old, say_fn say, void *ud);

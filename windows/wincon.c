@@ -30,6 +30,8 @@
 #endif
 
 int wincon_debug, wincon_verbose;
+void (*wincon_auth)(const char *msg);
+void (*wincon_report)(void);
 static UINT first_out_cp;		/* the console's own, before wincon_utf8 */
 volatile LONG wincon_quit;
 
@@ -433,7 +435,16 @@ static void receive_piece(const char *buf, size_t n)
 	int found = 0;
 
 	n = link_scan_feed(&ls, buf, n, lbuf, &found);
+	if (found & AUTH_FOUND) {
+		char msg[200];
+
+		while (link_scan_auth(&ls, msg, sizeof(msg)))
+			if (wincon_auth)
+				wincon_auth(msg);
+	}
 	if (found & LINK_FOUND) {
+		if (wincon_report)
+			wincon_report();
 		link_news(prog, &link_local_none, ls.report, &link_shown);
 		link_done = 1;
 	} else if (!link_done && !ls.have && !ls.in_report) {

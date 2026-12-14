@@ -96,6 +96,12 @@ int ssh_ecdsa_rs(const uint8_t *p, size_t n, uint8_t rs[64]);
 /* ---- btconsole's login (auth.c, the clients) ---- */
 
 #define AUTH_OSC	"\033]btconsole;auth "	/* the console's messages: this, the message, BEL */
+/*
+ * After the client's first message (and the kernel log's marker), before the wake-up CR: a box
+ * before 0.7 hands them to its getty as a typed user name; this kills that line (VKILL, ^U), so the
+ * CR gets a fresh login prompt. A box from 0.7 on drops it with the rest up to the CR.
+ */
+#define AUTH_KILL	"\025"
 #define AUTH_VERSION	"btconsole-auth-v1"
 #define AUTH_NONCE	32
 #define AUTH_KEYS_MAX	6		/* keys a client offers for one login */

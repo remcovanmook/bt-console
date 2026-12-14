@@ -108,4 +108,4 @@ The radio sets the ceiling, about 1.2 Mbit/s over classic with this dongle; the 
 
 ## Clients
 
-`btconsole -L` and `-R` are in all three clients. Logging in on the control channel is in the Linux client from 0.7; the macOS and Windows clients follow in the same release. Over classic: Linux over L2CAP; macOS and Windows over RFCOMM, the only Bluetooth sockets Winsock has, and on macOS the one with flow control both ways (IOBluetooth opens L2CAP in basic mode only). Over LE: Linux and macOS (CoreBluetooth's L2CAP channels on the console's link). The box's side runs wherever `btconsole serve` does, and serves them all.
+`btconsole -L` and `-R` are in all three clients. Logging in on the control channel is in all three from 0.7. Over classic: Linux over L2CAP; macOS and Windows over RFCOMM, the only Bluetooth sockets Winsock has, and on macOS the one with flow control both ways (IOBluetooth opens L2CAP in basic mode only). Over LE: Linux and macOS (CoreBluetooth's L2CAP channels on the console's link). The box's side runs wherever `btconsole serve` does, and serves them all.

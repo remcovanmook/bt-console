@@ -1355,9 +1355,9 @@ static void notes_clear(void)
 		closedir(d);
 }
 
-int forward_logged_in(const char *peer, const char *user, long wait_ms)
+int forward_logged_in(const char *peer, const char *user, long wait_ms, long expect_ms)
 {
-	long end = now_ms() + wait_ms;
+	long start = now_ms(), end = start + wait_ms;
 	char dir[200], path[520], line[100], state[10], who[40];
 	size_t plen = strlen(peer);
 	struct dirent *e;
@@ -1369,6 +1369,8 @@ int forward_logged_in(const char *peer, const char *user, long wait_ms)
 	notes_dir(dir, sizeof(dir));
 	if (stat(dir, &st) < 0 || st.st_uid != 0 || (st.st_mode & 077))
 		return 0;	/* not the daemon's own */
+	if (!opt.forward_channel && !opt.forward_psm && !(opt.forward_le_psm && opt.ble))
+		expect_ms = 0;	/* it forwards nothing: no login is coming */
 	for (;;) {
 		pending = 0;
 		d = opendir(dir);
@@ -1391,7 +1393,7 @@ int forward_logged_in(const char *peer, const char *user, long wait_ms)
 		}
 		if (d)
 			closedir(d);
-		if (!pending || now_ms() >= end)
+		if ((!pending && now_ms() - start >= expect_ms) || now_ms() >= end)
 			return 0;
 		usleep(300 * 1000);
 	}

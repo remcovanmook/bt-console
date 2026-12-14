@@ -28,6 +28,9 @@ int wincon_start_input(void);
 void wincon_receive(const void *buf, size_t n);
 /* An escape sequence is held back unfinished: call wincon_flush if nothing follows in WINCON_FLUSH_MS. */
 int wincon_held(void);
+/* From wincon_receive: the box's key-login messages (without AUTH_OSC and BEL), and its link report */
+extern void (*wincon_auth)(const char *msg);
+extern void (*wincon_report)(void);
 void wincon_flush(void);
 #define WINCON_FLUSH_MS 30
 
