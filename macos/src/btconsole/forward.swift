@@ -276,6 +276,9 @@ final class Forwarder: NSObject {
     private var heard = Date()         // the last line from the box
     private let withConsole: Bool      // not -N: losing the box ends the forwards, not btconsole
     private var stopped = false
+    private var attempt = 0
+    // -N: what to try when the control channel never came up over this link (the other transport); once
+    var fallback: (() -> Void)?
 
     init(name: String, withConsole: Bool) {
         self.name = name
@@ -336,9 +339,11 @@ final class Forwarder: NSObject {
     // its channel or PSM CONTROL.
     func start(over opener: PipeOpener, control: Int) {
         self.opener = opener; ctlNum = control
+        attempt += 1
+        let a = attempt
         openControl()
         DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [self] in
-            if !ctlUp { controlDown("no answer within 20 s (out of range, or it doesn't forward)") }
+            if !ctlUp && attempt == a { controlDown("no answer within 20 s (out of range, or it doesn't forward)") }
         }
     }
 
@@ -377,6 +382,15 @@ final class Forwarder: NSObject {
     // (closing one can take the console's down too).
     private func controlDown(_ why: String) {
         guard !stopped else { return }
+        if !ctlUp, let next = fallback {   // never came up: the other way, quietly
+            fallback = nil
+            trace("control channel over \(opener?.what ?? "?"): \(why); trying the other way")
+            if let p = ctl { p.onData = { _ in }; p.onClosed = {}; p.onWritable = {} }
+            ctl = nil; ctlOpening = false; opener = nil; ctlOut = []
+            attempt += 1
+            next()
+            return
+        }
         say("control channel to \(name): \(why)\(withConsole ? "; forwarding stopped" : "")")
         if reverses.contains(where: { !$0.up }) {   // what -R asked for never came: btconsole fails
             if ctlUp { say("-R: the box closed it unanswered: it needs btconsole serve 0.6.5 or later") }

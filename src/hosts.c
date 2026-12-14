@@ -151,11 +151,26 @@ struct find {
 	struct host *out;
 };
 
+/* A name as the file has it: what format() writes for whitespace and '#' is '-', so "living room" is
+ * living-room's entry */
+static int clean_char(int c)
+{
+	return isspace(c) || c == '#' ? '-' : tolower(c);
+}
+
+static int name_eq(const char *a, const char *b)
+{
+	for (; *a && *b; a++, b++)
+		if (clean_char((unsigned char)*a) != clean_char((unsigned char)*b))
+			return 0;
+	return !*a && !*b;
+}
+
 static int find_fn(const struct host *h, void *ud)
 {
 	struct find *f = ud;
 
-	if (strcasecmp(h->name, f->name))
+	if (!name_eq(h->name, f->name))
 		return 0;
 	*f->out = *h;
 	return 1;
@@ -267,7 +282,7 @@ int hosts_save(const char *path, const struct host *h)
 		      "# added here, and what was learned connecting (last=, *_ms) is kept up to date.\n", out);
 	while (in && fgets(line, sizeof(line), in)) {
 		snprintf(copy, sizeof(copy), "%s", line);
-		if (!done && parse_line(copy, 0, &x, comment, sizeof(comment)) && !strcasecmp(x.name, h->name)) {
+		if (!done && parse_line(copy, 0, &x, comment, sizeof(comment)) && name_eq(x.name, h->name)) {
 			format(line, sizeof(line), h, comment);
 			done = 1;
 		}

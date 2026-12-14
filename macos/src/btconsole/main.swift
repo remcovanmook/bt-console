@@ -42,7 +42,9 @@ protocol Link: AnyObject {
     var onClosed: () -> Void { get set }
     func send(_ bytes: [UInt8])
     func close()                    // all of it: the channel, a pending connection, the link where this opened it
+    var unsent: Int { get }         // bytes queued here, not yet taken by the system
 }
+extension Link { var unsent: Int { 0 } }
 
 // ---- what is known of the box ----
 
@@ -310,8 +312,17 @@ final class Session {
         winchSource?.resume()
         startKeyboard(send: { [unowned self] in link.send($0) },
                       quit: { [unowned self] in restoreTerminal(); err(verbose >= 1 ? "\r\n[btconsole] closed\r\n" : "\r\n"); end() },
-                      // the end of input: give what was sent a moment to go out
-                      end: { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [unowned self] in end() } })
+                      // the end of input: what is still queued goes first (--pace can take a while), then a
+                      // moment for the rest to go out
+                      end: { [unowned self] in drained(until: Date() + 60) })
+    }
+
+    private func drained(until: Date) {
+        if link.unsent > 0 && Date() < until {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [unowned self] in drained(until: until) }
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [unowned self] in end() }
     }
 
     func end() -> Never {
@@ -598,6 +609,14 @@ var positional: [String] = []
 
 var args = Array(CommandLine.arguments.dropFirst())
 if args.isEmpty { fail(usage) }
+// scan and ping after options too (btconsole -v ping box): the first word that isn't an option or its value
+do {
+    let takesValue: Set<String> = ["-p", "--profile", "--service", "--write", "--notify", "-b", "--baud", "--pace",
+                                   "-L", "-R", "--forward-channel", "-t", "--time", "-c", "--count"]
+    var j = 0
+    while j < args.count, args[j].hasPrefix("-") { j += takesValue.contains(args[j]) ? 2 : 1 }
+    if j > 0, j < args.count, args[j] == "scan" || args[j] == "ping" { args.insert(args.remove(at: j), at: 0) }
+}
 switch args[0] {
 case "-h", "--help": print(usage); exit(0)
 case "-V", "--version": print("btconsole \(btconsoleVersion) (macOS client)"); exit(0)
@@ -618,6 +637,7 @@ func value() -> String {
 while i < args.count {
     let a = args[i]
     switch a {
+    case "-h", "--help": print(usage); exit(0)
     case "-v", "--verbose": verbose += 1
     case "-vv": verbose += 2
     case "-k", "--dmesg": dmesg = true
@@ -740,31 +760,48 @@ func startForwards(over link: Link?) {
     forwardSDP!.querySDP { status in
         dbg(String(format: "SDP query complete: 0x%08x", status))
         if status != kIOReturnSuccess {
-            info(String(format: "[btconsole] no SDP answer from %@ (0x%08x): trying anyway\n", who, status))
+            info(String(format: "[btconsole] no SDP answer from %@ (0x%08x): trying anyway\r\n", who, status))
         }
         // not inside the callback
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { f.start(over: RFCOMMOpener(dev), control: forwardChannel) }
     }
 }
-if mode == .forward && forwardOverLE {
+// -N over LE: the link alone, then the control channel on it
+var forwardLE: LELink?
+func forwardsOverLE(else other: (() -> Void)?) {
     let l = LELink(id: target.le, names: target.scanNames, opts: leOpts, useChannel: true, useService: false)
+    forwardLE = l
     l.linkOnly = true
     l.found = { id, name in
         target.le = id
         if let e = target.entry { saveHost(e, comment: name) { $0["le"] = id.uuidString } }
     }
     l.onClosed = { fail("btconsole: the LE link to \(who) dropped", 1) }
-    DispatchQueue.main.async {
-        l.open { o in
-            switch o {
-            case .open: startForwards(over: l)
-            case .noChannel(let why), .failed(let why): fail("btconsole: -N: no LE link to \(who): \(why)", 1)
-            }
+    // LE didn't work: let it go, and try RFCOMM
+    let giveUp: (() -> Void)? = other.map { o in { l.onClosed = {}; l.close(); forwardLE = nil; o() } }
+    forwarder?.fallback = giveUp
+    l.open { o in
+        switch o {
+        case .open: startForwards(over: l)
+        case .noChannel(let why), .failed(let why):
+            if let g = giveUp { forwarder?.fallback = nil; dbg("forward: no LE link to \(who): \(why); RFCOMM"); g() }
+            else { fail("btconsole: -N: no LE link to \(who): \(why)", 1) }
         }
     }
-    RunLoop.main.run()
-} else if mode == .forward {
-    DispatchQueue.main.async { startForwards(over: nil) }
+}
+// -N: one transport, then the other if the control channel never comes up over the first (Bluetooth being
+// Bluetooth, whichever works will do)
+if mode == .forward {
+    let canLE = !noBLE && !leOnly && (target.le != nil || !target.scanNames.isEmpty)
+    let canRFCOMM = !noRFCOMM && target.classic != nil
+    DispatchQueue.main.async {
+        if forwardOverLE {
+            forwardsOverLE(else: canRFCOMM ? { startForwards(over: nil) } : nil)
+        } else {
+            if canLE { forwarder?.fallback = { forwardsOverLE(else: nil) } }
+            startForwards(over: nil)
+        }
+    }
     RunLoop.main.run()
 }
 

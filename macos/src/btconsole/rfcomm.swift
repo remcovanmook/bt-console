@@ -31,7 +31,7 @@ final class RFCOMMLink: NSObject, IOBluetoothRFCOMMChannelDelegate, Link {
     var sdpMs = 0
     private var done: ((String?) -> Void)?   // the open: nil, or why it failed
     private var onSDP: ((IOReturn) -> Void)?
-    private var linkWasUp = false, over = false
+    private var linkWasUp = false, over = false, writeFailed = false
     private let maxAttempts = 4
     private var attempts = 0
     private var tries: [IOBluetoothRFCOMMChannel] = []   // strong references while the async opens run (else ARC frees them)
@@ -180,7 +180,12 @@ final class RFCOMMLink: NSObject, IOBluetoothRFCOMMChannelDelegate, Link {
         var off = 0
         while off < buf.count {
             let n = min(mtu, buf.count - off)
-            _ = buf.withUnsafeMutableBytes { p in ch.writeSync(p.baseAddress! + off, length: UInt16(n)) }
+            let r = buf.withUnsafeMutableBytes { p in ch.writeSync(p.baseAddress! + off, length: UInt16(n)) }
+            if r != kIOReturnSuccess {   // once: what was typed is lost, and that shouldn't go unsaid
+                if !writeFailed { err(String(format: "\r\n[btconsole] writing to the box failed: 0x%08x\r\n", r)) }
+                writeFailed = true
+                return
+            }
             off += n
         }
     }

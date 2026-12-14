@@ -73,7 +73,7 @@ func parseHost<S: StringProtocol>(_ line: S, ble: Bool) -> Host? {
 
 func readHostsFile(_ url: URL, ble: Bool) -> [Host] {
     guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
-    return text.split(separator: "\n").compactMap { parseHost($0, ble: ble) }
+    return text.split(whereSeparator: \.isNewline).compactMap { parseHost($0, ble: ble) }   // "\r\n" too
 }
 
 // The entries of both files.
@@ -89,14 +89,18 @@ func readHosts() -> [Host] {
     return hosts
 }
 
-func findHost(_ name: String) -> Host? { readHosts().first { $0.name.lowercased() == name.lowercased() } }
+// NAME as saved: whitespace is "-" there
+func findHost(_ name: String) -> Host? {
+    let n = String(name.map { $0.isWhitespace ? "-" : $0 }).lowercased()
+    return readHosts().first { $0.name.lowercased() == n }
+}
 
 // Change NAME's entry, or add one (with COMMENT): its line in ~/.btconsole/hosts is replaced, or appended;
 // the other lines stay as they are.
 func saveHost(_ name: String, comment: String = "", _ change: (inout Host) -> Void) {
     let clean = String(name.map { $0.isWhitespace ? "-" : $0 })
     let text = (try? String(contentsOf: hostsFile, encoding: .utf8)) ?? "# btconsole hosts: name  key=value ...\n"
-    var lines = text.components(separatedBy: "\n")
+    var lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
     if lines.last == "" { lines.removeLast() }
     let i = lines.firstIndex { parseHost($0, ble: false)?.name.lowercased() == clean.lowercased() }
     var h = findHost(clean) ?? Host(name: clean, comment: comment)
