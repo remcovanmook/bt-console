@@ -109,11 +109,12 @@ uninstall:
 	rm -f $(DESTDIR)/etc/init.d/btconsole $(DESTDIR)$(SYSCONFDIR)/init.d/btconsole $(DESTDIR)$(RUNIT_SVDIR)/btconsole/run $(DESTDIR)$(RUNIT_SVDIR)/btconsole/log/run
 
 # Unit tests (no Bluetooth needed).
-check: tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test
+check: tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test tests/term-test
 	tests/kmsg-test
 	tests/peers-test
 	tests/access-test
 	tests/hosts-test
+	tests/term-test
 
 tests/kmsg-test: tests/kmsg-test.c src/kmsg.c src/kmsg.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ tests/kmsg-test.c src/kmsg.c
@@ -126,11 +127,15 @@ tests/access-test: tests/access-test.c src/access.c $(HDRS)
 tests/hosts-test: tests/hosts-test.c src/hosts.c src/hosts.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $(LDFLAGS) -o $@ tests/hosts-test.c src/hosts.c
 
+# the clients' pending-keys cursor (tests/term-test.c)
+tests/term-test: tests/term-test.c src/term.c src/term.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $(LDFLAGS) -o $@ tests/term-test.c src/term.c
+
 # the peer table against a fake loop and backend (tests/peers-test.c)
 tests/peers-test: tests/peers-test.c src/peers.c $(HDRS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $(LDFLAGS) -o $@ tests/peers-test.c src/peers.c
 
 clean:
-	rm -f btconsole btconsole.service.tmp bluetooth-compat.conf.tmp tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test
+	rm -f btconsole btconsole.service.tmp bluetooth-compat.conf.tmp tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test tests/term-test
 
 .PHONY: all check install install-bin install-conf install-systemd install-procd install-openrc install-sysvinit install-runit install-sdp uninstall clean

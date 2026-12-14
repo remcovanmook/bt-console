@@ -220,7 +220,66 @@ func linkPingLines(_ pong: String, _ local: LinkInfo) -> String {
 var winchSource: DispatchSourceSignal?   // window size changes, for mode 2048
 var savedTermios = termios()
 var termiosSaved = false
-func restoreTerminal() { if termiosSaved { tcsetattr(STDIN_FILENO, TCSANOW, &savedTermios); termiosSaved = false } }
+func restoreTerminal() {
+    pendingCursor.restore()
+    if termiosSaved { tcsetattr(STDIN_FILENO, TCSANOW, &savedTermios); termiosSaved = false }
+}
+
+// Keys the far end hasn't answered yet (as src/term.h): typing after a pause can take a second or more to get
+// through while the Bluetooth link wakes up. Nothing at all back 0.3 s after a key: the cursor becomes a blinking
+// block (an underline where the far end set a block), and the far end's own shape comes back with the first byte
+// that arrives. Ours goes in only between the far end's characters and sequences. All on the main queue.
+final class PendingCursor {
+    var enabled = false
+    private var pending = false, shown = false, farShape = 0, generation = 0
+    private var state = 0, utf8 = 0   // where the output is, as out_track in src/term.c
+
+    private func write(_ shape: Int) { FileHandle.standardOutput.write(Data("\u{1b}[\(shape) q".utf8)) }
+
+    // a sequence from the far end, before it goes to the terminal
+    func sequence(_ c: CSI) {
+        if c.priv == 0 && c.inter && c.final == UInt8(ascii: "q") { let p = c.params.first ?? 0; farShape = p <= 6 ? p : 0 }
+    }
+
+    // what went to the terminal
+    func track(_ bytes: [UInt8]) {
+        for c in bytes {
+            switch state {
+            case 0:
+                if c == 0x1b { state = 1; utf8 = 0 }
+                else if utf8 > 0 && c & 0xc0 == 0x80 { utf8 -= 1 }
+                else { utf8 = c >= 0xf0 && c <= 0xf4 ? 3 : c >= 0xe0 && c <= 0xef ? 2 : c >= 0xc2 && c <= 0xdf ? 1 : 0 }
+            case 1:
+                state = c == UInt8(ascii: "[") ? 2 : [0x5d, 0x50, 0x5f, 0x5e, 0x58].contains(c) ? 3 : c >= 0x20 && c <= 0x2f ? 1 : 0
+            case 2: if c == 0x1b { state = 1 } else if c >= 0x40 && c <= 0x7e { state = 0 }
+            case 3: if c == 7 { state = 0 } else if c == 0x1b { state = 4 }
+            default: state = c == 0x5c ? 0 : 3
+            }
+        }
+    }
+
+    // keys went out
+    func keys() {
+        guard enabled, !pending else { return }
+        pending = true
+        generation += 1
+        let gen = generation
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [self] in
+            guard gen == generation, pending, !shown, state == 0, utf8 == 0 else { return }
+            shown = true
+            write(farShape == 1 || farShape == 2 ? 3 : 1)
+        }
+    }
+
+    // something arrived: the keys got through
+    func answered() {
+        pending = false
+        if shown { shown = false; write(farShape) }
+    }
+
+    func restore() { answered() }
+}
+let pendingCursor = PendingCursor()
 // Killed (kill, the terminal closing): the terminal back as it was first, then the signal's own end.
 // Raw mode makes ^C a key for the far end, so these come from outside. tcsetattr is safe in a handler.
 func restoreTerminalOnSignals() {

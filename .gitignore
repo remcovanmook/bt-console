@@ -12,3 +12,4 @@ release/
 /tests/hosts-test
 .DS_Store
 /macos/.btconsole-*
+/tests/term-test
