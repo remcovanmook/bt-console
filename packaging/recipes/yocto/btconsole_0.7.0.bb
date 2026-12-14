@@ -26,6 +26,9 @@ DEPENDS += "gperf-native git-native"
 do_configure() {
 	:
 }
+# the class's check of meson's setup log: there's none for btconsole itself (basu's is in do_compile)
+python meson_do_qa_configure() {
+}
 
 do_compile() {
 	cd ${S}
