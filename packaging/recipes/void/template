@@ -1,17 +1,17 @@
 # Template file for 'btconsole': srcpkgs/btconsole/template in void-packages
 # (packaging/recipes/README.md)
 pkgname=btconsole
-version=0.7.0
+version=0.7.1
 revision=1
 _basu=v0.2.1
-hostmakedepends="make meson ninja gperf git"
+hostmakedepends="make meson ninja gperf"
 short_desc="Login console over Bluetooth RFCOMM and Bluetooth Low Energy"
 maintainer="Orphaned <orphan@voidlinux.org>"
 license="GPL-2.0-or-later, LGPL-2.1-or-later, MIT, BSD-2-Clause"
 homepage="https://github.com/remcovanmook/bt-console"
 distfiles="${homepage}/releases/download/v${version}/btconsole-v${version}-src.tar.gz
  ${homepage}/releases/download/v${version}/basu-${_basu}-src.tar.gz"
-checksum="bedca08cb3f385d3a537f84a704040d9f649ebf3b328f7ce923dea66dfe41398
+checksum="daa33c77fcbd1dacdccae77ff1bf43ac5da1335283010974e34e413a17184a6b
  b8aa2849d4622acaac812b5b67b8fc27fb70d57402d495cb861a17127475c4a4"
 conf_files="/etc/btconsole/btconsole.conf"
 # both tarballs unpack side by side in wrksrc
@@ -22,8 +22,7 @@ nocross="basu is built for the build machine"
 
 do_build() {
 	# static, as the releases: the console keeps working when the box's libraries don't
-	# CC in the environment too: meson builds basu with it (0.7.0's Makefile doesn't pass it on)
-	CC="$CC" make CC="$CC" VERSION="v${version}" BASU_SRC="${wrksrc}/basu-${_basu}" \
+	make CC="$CC" VERSION="v${version}" BASU_SRC="${wrksrc}/basu-${_basu}" \
 		LDFLAGS="${LDFLAGS} -static" btconsole
 }
 

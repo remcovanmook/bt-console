@@ -8,7 +8,6 @@
   meson,
   ninja,
   gperf,
-  git,
   getent,
   python3,
 }:
@@ -18,12 +17,12 @@ let
 in
 stdenv.mkDerivation (finalAttrs: {
   pname = "btconsole";
-  version = "0.7.0";
+  version = "0.7.1";
 
   srcs = [
     (fetchurl {
       url = "https://github.com/remcovanmook/bt-console/releases/download/v${finalAttrs.version}/btconsole-v${finalAttrs.version}-src.tar.gz";
-      hash = "sha256-vtygjLPzhdOlN/hKcEBA2fZJ6/OzKPfOkj3qZt/kE5g=";
+      hash = "sha256-2qM8d/y9Hazcyud/8b9DrF2hM1KDAQl0405BOhcYSms=";
     })
     (fetchurl {
       url = "https://github.com/remcovanmook/bt-console/releases/download/v${finalAttrs.version}/basu-${basuVersion}-src.tar.gz";
@@ -33,12 +32,11 @@ stdenv.mkDerivation (finalAttrs: {
   sourceRoot = "btconsole-v${finalAttrs.version}";
 
   # meson and ninja build basu (sd-bus without systemd) through the Makefile, which links it in;
-  # git: 0.7.0's tools/basu.sh asks for it; getent and python3: basu's build runs them
+  # getent and python3: basu's build runs them
   nativeBuildInputs = [
     meson
     ninja
     gperf
-    git
     getent
     python3
   ];
