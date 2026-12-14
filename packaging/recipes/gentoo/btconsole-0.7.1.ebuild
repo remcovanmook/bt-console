@@ -19,12 +19,10 @@ LICENSE="GPL-2+ LGPL-2.1+ MIT BSD-2 || ( BSD-2 CC0-1.0 )"
 SLOT="0"
 KEYWORDS="~amd64 ~arm ~arm64 ~riscv ~x86"
 
-# git: 0.7.0's tools/basu.sh asks for it
 BDEPEND="
 	dev-build/meson
 	dev-build/ninja
 	dev-util/gperf
-	dev-vcs/git
 "
 
 src_compile() {

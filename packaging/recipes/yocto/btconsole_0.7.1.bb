@@ -13,15 +13,14 @@ LIC_FILES_CHKSUM = "file://LICENSE;md5=570a9b3749dd0463a1778803b12a6dce \
 BASU = "v0.2.1"
 SRC_URI = "https://github.com/remcovanmook/bt-console/releases/download/v${PV}/btconsole-v${PV}-src.tar.gz;name=btconsole \
            https://github.com/remcovanmook/bt-console/releases/download/v${PV}/basu-${BASU}-src.tar.gz;name=basu"
-SRC_URI[btconsole.sha256sum] = "bedca08cb3f385d3a537f84a704040d9f649ebf3b328f7ce923dea66dfe41398"
+SRC_URI[btconsole.sha256sum] = "daa33c77fcbd1dacdccae77ff1bf43ac5da1335283010974e34e413a17184a6b"
 SRC_URI[basu.sha256sum] = "b8aa2849d4622acaac812b5b67b8fc27fb70d57402d495cb861a17127475c4a4"
 S = "${UNPACKDIR}/btconsole-v${PV}"
 
 # meson, with the cross file the class writes, builds basu (sd-bus without systemd), which
-# btconsole links in; git: 0.7.0's tools/basu.sh asks for it. Linked dynamically, as the rest of
-# the image is.
+# btconsole links in. Linked dynamically, as the rest of the image is.
 inherit meson systemd update-rc.d
-DEPENDS += "gperf-native git-native"
+DEPENDS += "gperf-native"
 
 do_configure() {
 	:

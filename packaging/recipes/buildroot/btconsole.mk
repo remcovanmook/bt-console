@@ -4,7 +4,7 @@
 #
 ################################################################################
 
-BTCONSOLE_VERSION = 0.7.0
+BTCONSOLE_VERSION = 0.7.1
 BTCONSOLE_SOURCE = btconsole-v$(BTCONSOLE_VERSION)-src.tar.gz
 BTCONSOLE_SITE = https://github.com/remcovanmook/bt-console/releases/download/v$(BTCONSOLE_VERSION)
 BTCONSOLE_BASU = v0.2.1
@@ -22,8 +22,7 @@ endef
 BTCONSOLE_POST_EXTRACT_HOOKS += BTCONSOLE_EXTRACT_BASU
 
 # basu for the target, with a meson cross file made as meson packages make theirs; then
-# btconsole, linked dynamically as the rest of the image is. tools/basu.sh in 0.7.0 asks for git,
-# though it doesn't use it here.
+# btconsole, linked dynamically as the rest of the image is.
 define BTCONSOLE_BUILD_CMDS
 	mkdir -p $(@D)/build/target
 	sed $(call PKG_MESON_CROSSCONFIG_SED,TARGET_CFLAGS,TARGET_CXXFLAGS,TARGET_LDFLAGS,TARGET_FCFLAGS) \
