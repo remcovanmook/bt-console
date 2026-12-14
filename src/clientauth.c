@@ -113,7 +113,11 @@ void ca_init(struct client_auth *ca, const char *user, int explicit, const char 
 	home = getenv("HOME");
 #endif
 	for (d = 0; home && d < sizeof(defaults) / sizeof(defaults[0]); d++) {
+#ifdef _WIN32
+		snprintf(path, sizeof(path), "%s\\.ssh\\%s", home, defaults[d]);
+#else
 		snprintf(path, sizeof(path), "%s/.ssh/%s", home, defaults[d]);
+#endif
 		add_file(ca, path, agent, nagent);
 	}
 }

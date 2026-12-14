@@ -1006,7 +1006,12 @@ static const char *login_identity(const char *given, const struct host *h)
 	if (!h->identity[0])
 		return NULL;
 	if ((!strncmp(h->identity, "~/", 2) || !strncmp(h->identity, "~\\", 2)) && home) {
+		char *c;
+
 		snprintf(path, sizeof(path), "%s\\%s", home, h->identity + 2);
+		for (c = path; *c; c++)		/* one kind of separator, as Windows shows paths */
+			if (*c == '/')
+				*c = '\\';
 		return path;
 	}
 	return h->identity;
