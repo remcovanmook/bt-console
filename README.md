@@ -11,6 +11,7 @@ nanopi login:
 
 - **It brings the Bluetooth stack it needs.** With BlueZ running, it works through `bluetoothd`. Without it, with no bluetoothd and no D-Bus, it [owns the controller itself](#without-bluez) through the kernel: pairing, SDP and a GATT server of its own. The kernel's Bluetooth support is all the box needs.
 - **Console, kernel log, ports.** A login session on a pty; [the kernel log](#connect) as a serial console with `console=ttyS0` shows it, before anyone logs in; and [forwards](#port-forwarding) to ports on the box's localhost, `ssh -L` style, for ssh, a web UI or WireGuard, and from it, `ssh -R` style, for a package manager to fetch through a proxy on the laptop.
+- **Logs in with your ssh keys.** A key in the user's `~/.ssh/authorized_keys` on the box, from your agent or `~/.ssh`, logs you in without a password, on the console and for the forwards; an [access list](#access-list) can make a user key-only. It's ssh's keys, not ssh: the Bluetooth link's encryption protects the session ([Keys](#keys)).
 - **Classic and Low Energy.** Over RFCOMM and [BLE](#bluetooth-low-energy); the client takes whichever answers first.
 - **Most shapes and sizes.** 480 to 700 KB, statically linked with musl, for x86_64, i386, aarch64, armv7, armv6, riscv64, mips, mipsel and ppc64le. It sets itself up for systemd, OpenWrt's procd, OpenRC, runit or sysvinit, and comes as `.deb`, `.rpm`, Alpine and OpenWrt packages too.
 - **Clients** for Linux (the same binary), macOS and Windows. The client is also a terminal for BLE serial adapters on a switch's or router's console port.
@@ -66,7 +67,18 @@ It installs `btconsole`, sets it up as one service for the box's init system (sy
 **Notes:**
 - **The installer needs bash and openssl.** On OpenWrt: `opkg install bash openssl-util`; on Alpine: `apk add bash openssl`. Without `curl`, use `wget` for the first line.
 - **Windows** installs for your user only, no administrator needed. The client isn't code-signed, so Smart App Control blocks it.
-- **Packages:** each [release](https://github.com/remcovanmook/bt-console/releases) also has `.deb`, `.rpm` and Alpine `.apk` packages.
+- **Packages:** if you'd rather use the package manager, each [release](https://github.com/remcovanmook/bt-console/releases) has one for most systems, all with the same static binary, the service files and the man pages:
+
+  | | Architectures | Install with |
+  |---|---|---|
+  | Debian, Ubuntu, Raspberry Pi OS: `.deb` | amd64, i386, arm64, armhf, riscv64, ppc64el | `sudo apt install ./btconsole_*_arm64.deb` |
+  | Fedora, RHEL, openSUSE: `.rpm` | x86_64, i386, aarch64, armv7hl, riscv64, ppc64le | `sudo dnf install ./btconsole-*.aarch64.rpm` |
+  | Alpine: `.apk` | x86_64, x86, aarch64, armv7, armhf, riscv64, ppc64le | `apk add --allow-untrusted ./btconsole_*_aarch64.apk` |
+  | OpenWrt on MIPS: `.ipk` and `.apk` | mips_24kc, mipsel_24kc | below |
+  | Any Linux: `btconsole-linux-ARCH.sh` | x86_64, i386, aarch64, armv7, armv6, riscv64, mips, mipsel, ppc64le | `sudo sh btconsole-linux-aarch64.sh` (what the installer runs) |
+  | macOS: `btconsole-macos.sh`; Windows: `btconsole-windows-x64.exe`, `-arm64.exe` | Apple silicon and Intel; x64 and arm64 | the installer, or run them as they are |
+
+  The release also has the source (`btconsole-vX.Y.Z-src.tar.gz`, and basu's, which the Linux builds link in) and `SHA256SUMS` for all of it. A first install enables and starts the service; an upgrade leaves the running one alone, since a restart would end open console sessions, and says so: restart it when no one is on the console.
 - **OpenWrt on MIPS** (ath79, lantiq, ramips: `mips_24kc` and `mipsel_24kc`) has packages that need neither bash nor openssl. They bring `kmod-bluetooth` with them, and enable and start the service. Download the one for the router's architecture from the release, then:
   - OpenWrt 25.12 and later: `apk update && apk add --allow-untrusted ./btconsole_*_mipsel_24kc.apk` (it isn't signed with OpenWrt's key). `cat /etc/apk/arch` shows the architecture.
   - OpenWrt 24.10 and earlier: `opkg update && opkg install ./btconsole_*_mipsel_24kc.ipk`. `opkg print-architecture` shows the architecture.
