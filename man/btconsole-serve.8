@@ -1,0 +1,354 @@
+.\" SPDX-License-Identifier: GPL-2.0-or-later
+.Dd December 14, 2026
+.Dt BTCONSOLE-SERVE 8
+.Os
+.Sh NAME
+.Nm btconsole serve ,
+.Nm btconsole status ,
+.Nm btconsole reload ,
+.Nm btconsole drop
+.Nd the Bluetooth console server, and asking it
+.Sh SYNOPSIS
+.Nm btconsole serve
+.Op Ar options
+.Op Fl - Ar command Op Ar arg ...
+.Nm btconsole status
+.Op Fl -control Ar path
+.Nm btconsole reload
+.Op Fl -control Ar path
+.Nm btconsole drop
+.Op Fl -control Ar path
+.Ar name Ns | Ns Ar address
+.Sh DESCRIPTION
+.Nm btconsole serve
+gives paired devices a console over Bluetooth, for a box without a serial
+console: one console, the same on every transport.
+It listens on RFCOMM, on an LE L2CAP channel, and on a GATT service, and runs
+a session on a pty for each connection: the system's login by default, or
+.Ar command .
+.Pp
+Each connection is checked, in this order: the device must be paired (have a
+stored key) and the link encrypted; the access list,
+.Xr btconsole-access 5 ,
+must let it in; with an enrolment passkey set, the device must have entered it
+once; then the user logs in with a key or a password.
+.Pp
+It runs in the foreground and logs to standard error; the init system's
+service runs it as root.
+.Ss Options and the configuration file
+Options come from
+.Pa /etc/btconsole/btconsole.conf
+first, then from the command line, which wins; see
+.Xr btconsole.conf 5 .
+The file is read again on
+.Dv SIGHUP
+or
+.Nm btconsole reload .
+.Ss Backends
+Where
+.Ql org.bluez
+has an owner on the system bus, it works through bluetoothd (the
+.Em bluetoothd backend ) .
+Where it has none (no bluetoothd, or no D-Bus at all), it owns the controller
+itself through the kernel's management socket (the
+.Em own backend ) :
+it pairs, keeps the keys where bluetoothd keeps them
+.Pq Pa /var/lib/bluetooth ,
+in the same format, and runs its own SDP and GATT servers, laid out as
+bluetoothd lays them out.
+The own backend uses one adapter:
+.Ql hci0 ,
+unless
+.Fl -adapter
+says otherwise.
+.Pp
+The backend can't change while it runs: when bluetoothd appears on the bus
+under the own backend, or leaves it under the bluetoothd backend,
+.Nm btconsole serve
+stops, and the init system starts it again on the other.
+.Nm btconsole status
+says which one runs.
+.Sh OPTIONS
+.Ss The console, on every transport
+.Bl -tag -width Ds
+.It Fl i , Fl -adapter Ar adapter
+Only this adapter.
+.Ar hciN :
+keep that one connectable.
+An address: that adapter only, whichever
+.Ar hciN
+it gets.
+The default is every adapter, including ones plugged in later.
+.It Fl n , Fl -max-sessions Ar n
+Sessions open at once, on every transport together, 1 to 1000; default 8.
+.It Fl -insecure
+Accept any device, paired or not, and unencrypted links.
+.It Fl -storage Ar dir
+bluetoothd's state directory, to check bonds in; default
+.Pa /var/lib/bluetooth .
+.It Fl -idle-timeout Ar time
+Log a session out after
+.Ar time
+with no input from the client, with a warning a minute before.
+Output doesn't count.
+.Ar time
+is seconds, or a number with
+.Ql s ,
+.Ql m
+or
+.Ql h ;
+0, the default, is never.
+.It Fl -first-input-timeout Ar time
+Drop a connection that sends no key within
+.Ar time
+of connecting, without a warning; default 30s, 0 is never.
+The client's wake-up carriage return and its answers to the window size query
+don't count.
+.It Fl -no-winsize
+Don't ask the client's terminal for its size, for clients that aren't
+terminals.
+.It Fl -no-pubkey
+No logins with the users' ssh keys: passwords only, on the console and for
+forwarding.
+.It Fl -kmsg Ns Op = Ns Ar level
+Put the kernel log
+.Pq Pa /dev/kmsg
+on every console connection, at the login prompt and in sessions, as a serial
+console with
+.Ql console=ttyS0
+would.
+.Ar level
+and more urgent:
+.Cm emerg , alert , crit , err , warn , notice , info
+or
+.Cm debug ,
+or 0 to 7; default
+.Cm info .
+A client gets only new messages, unless it asks for the buffered log
+.Pq Nm btconsole Fl -dmesg .
+.Sy Any paired device sees it without logging in .
+.El
+.Ss RFCOMM
+.Bl -tag -width Ds
+.It Fl -no-rfcomm
+Don't offer the console over RFCOMM.
+.It Fl c , Fl -channel Ar n
+The RFCOMM channel, 1 to 30; default 22.
+.It Fl -no-connectable
+Don't manage the adapter's connectable setting.
+.It Fl -no-sdp
+Don't publish a Serial Port SDP record.
+Under bluetoothd the record needs
+.Nm bluetoothd Fl -compat .
+.El
+.Ss Bluetooth LE
+.Bl -tag -width Ds
+.It Fl -no-ble
+Don't offer the console over LE.
+.It Fl -psm Ar psm
+The L2CAP channel's PSM, 0x80 to 0xff; default 0xc3.
+0: the GATT service only.
+.It Fl -name Ar name
+Advertise as
+.Ar name ,
+1 to 248 characters; default the adapter's name.
+.It Fl -le-interval Ar min Ns - Ns Ar max
+The LE connection interval, in ms, to ask of a device that connects with one
+outside it: 7.5 to 4000, in steps of 1.25; default
+.Ql 15-15 .
+Shorter is faster (downloads at 15 ms are twice as fast as at 30, macOS's
+own), but takes radio time from Wi-Fi on a combined chip, and applies to the
+adapter's outgoing connections too.
+macOS refuses a
+.Ar min
+under 15, and a range narrower than 15 other than
+.Ql 15-15 .
+0 leaves the adapter's alone (the kernel's default is 30-50).
+.El
+.Ss Pairing mode
+.Nm btconsole pairing Fl -now ,
+in
+.Xr btconsole-devices 8 ,
+opens it too.
+.Bl -tag -width Ds
+.It Fl -button Ar device Ns Op : Ns Ar key
+A long press of this input device's key (a name such as
+.Ql KEY_RESTART ,
+or a number; default any key on it) opens pairing mode, for example
+.Pa /dev/input/by-path/platform-gpio-keys-event:KEY_RESTART .
+.Nm btconsole pairing Fl -list-buttons
+lists them.
+Bluetooth and virtual input devices are refused.
+.It Fl -hold Ar seconds
+How long to hold it, 0.1 to 60; default 3.
+.It Fl -no-grab
+Don't take the button for ourselves: logind and others see the press too.
+.It Fl -led Ar name
+Blink
+.Pa /sys/class/leds/ Ns Ar name
+while pairing mode is open.
+.It Fl -pairing-window Ar seconds
+How long it stays open, 10 to 3600; default 120.
+.It Fl -pairing-classic
+Discoverable over Classic too, for devices without BLE.
+By default it is discoverable over BLE only: a computer that does both pairs
+over BLE then, and gets the classic key with it.
+.El
+.Ss Forwarding
+What
+.Nm btconsole Fl L
+and
+.Fl R
+connect to.
+Which user may reach which port on localhost is the access list's
+.Cm forward= ;
+none without it.
+.Bl -tag -width Ds
+.It Fl -forward-psm Ar psm
+The classic L2CAP PSM, for Linux clients: odd, its upper byte even, 0x1001 or
+above; default 0x1001.
+0: none.
+.It Fl -forward-channel Ar n
+The RFCOMM channel, for clients that have only RFCOMM (macOS, Windows), 1 to
+30; default 23.
+0: none.
+.It Fl -forward-le-psm Ar psm
+The LE PSM, for clients whose console is over LE, 0x80 to 0xff; default 0xc5.
+0: none.
+.El
+.Ss The daemon
+.Bl -tag -width Ds
+.It Fl -config Ar file
+The configuration file; default
+.Pa /etc/btconsole/btconsole.conf .
+Only on the command line.
+.It Fl -control Ar path
+The control socket; default
+.Pa /run/btconsole/control ,
+or
+.Pa /var/run/btconsole/control
+where there is no
+.Pa /run .
+.It Fl -control-group Ar group
+Let
+.Ar group
+ask for the status too; root does the rest.
+.It Fl h , Fl -help
+Print the usage and exit.
+.El
+.Ss The session command
+.Ar command ,
+after
+.Fl - ,
+runs for each session on a pty, as its standard input, output and controlling
+terminal.
+.Ql {pty}
+in it becomes the pty's name, such as
+.Ql pts/3 .
+The default is
+.Ql agetty --noissue {pty} 115200 xterm-256color ;
+without agetty,
+.Pa /usr/libexec/login.sh
+(OpenWrt), busybox
+.Ql getty ,
+or
+.Pa /bin/login .
+.Pp
+Access-list lines that name users need the system's login: they don't work
+with another command.
+.Sh COMMANDS
+These ask the running server, over its control socket.
+.Bl -tag -width Ds
+.It Nm btconsole status
+Which backend it runs on, and each connected device with its links and
+sessions.
+Root, or the
+.Fl -control-group .
+.It Nm btconsole reload
+Read the configuration file again, and say what changed.
+New sessions get the new settings; open ones keep theirs.
+.Fl -adapter ,
+.Fl -storage
+and the control socket need a restart, and the answer says so.
+An option also given on the command line keeps the command line's value.
+A line it doesn't understand rejects the whole reload: nothing changes.
+Root only.
+.It Nm btconsole drop Ar name Ns | Ns Ar address
+End that device's sessions and links.
+.Ar name
+is a paired device's name, or a unique part of one.
+Root only.
+.El
+.Pp
+Each takes
+.Fl -control Ar path
+for a server with another control socket.
+.Sh SIGNALS
+.Bl -tag -width SIGTERM
+.It Dv SIGHUP
+Read the configuration again, as
+.Nm btconsole reload .
+.It Dv SIGTERM , Dv SIGINT
+Hang up the sessions, and stop.
+.El
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /etc/btconsole/btconsole.conf
+Options; see
+.Xr btconsole.conf 5 .
+.It Pa /etc/btconsole/access
+The access list; see
+.Xr btconsole-access 5 .
+Read at each connection.
+.It Pa /etc/btconsole/passkey
+The enrolment passkey's hash; see
+.Xr btconsole-devices 8 .
+.It Pa /var/lib/btconsole/enrolled
+The devices that entered it.
+.It Pa /var/lib/bluetooth
+The pairing keys, bluetoothd's and the own backend's.
+.It Pa /run/btconsole/control
+The control socket.
+.It Pa ~/.ssh/authorized_keys , Pa ~/.ssh/authorized_keys2
+A user's keys, under sshd's rules: the file, and each directory up to the home
+directory, owned by the user or root and not writable by group or others.
+Lines with
+.Cm command= , from= , principals= , cert-authority , expiry-time= ,
+.Cm no-pty ,
+or an option it doesn't know are skipped;
+.Cm restrict
+and the other
+.Cm no-
+options are fine.
+A locked account is refused.
+.It Pa /etc/dropbear/authorized_keys
+root's keys too, on OpenWrt.
+.It Pa /etc/config/btconsole
+OpenWrt: whether it runs
+.Pq Cm option enabled .
+.El
+.Sh EXIT STATUS
+.Nm btconsole serve
+exits 0 when stopped, 1 when it can't start or the backend changed, and 2 for
+a bad option.
+.Nm btconsole status ,
+.Cm reload
+and
+.Cm drop
+exit 0 on success, 1 if the server can't be reached or refused, and 2 for a
+usage error.
+.Sh EXAMPLES
+A serial bridge in place of a login, on another channel:
+.Dl btconsole serve --channel 24 -- picocom -b 115200 /dev/ttyUSB0
+.Pp
+Change a setting while it runs:
+.Bd -literal -offset indent
+# echo 'idle-timeout 15m' >> /etc/btconsole/btconsole.conf
+# btconsole reload
+.Ed
+.Sh SEE ALSO
+.Xr btconsole 1 ,
+.Xr btconsole-access 5 ,
+.Xr btconsole.conf 5 ,
+.Xr bluetoothd 8 ,
+.Xr btconsole-devices 8

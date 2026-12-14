@@ -21,9 +21,9 @@ sudo make install
 
 **Static:** `make` links everything statically, so the console keeps working on a box whose shared libraries or `ld.so` are broken, as long as the kernel runs and the filesystem can be read. Users and groups are read from `/etc/passwd` and `/etc/group` directly, not through NSS. With glibc the linker still warns about `getaddrinfo` and `getpwuid_r` in basu: those are on paths btconsole never takes (TCP buses, user names in basu's errors). The release binaries are built against musl, with zig (`tools/cross-build.sh`), which has no NSS at all.
 
-`make` builds `btconsole`, the server and the client in one binary. `make check` runs the unit tests.
+`make` builds `btconsole`, the server and the client in one binary. `make check` runs the unit tests, and checks the man pages in `man/`: that they render without warnings (with `mandoc` or `groff`, where one is installed), and that every long option the binary takes is in them (`tools/check-man.sh`).
 
-**`make install`** puts the binaries in `/usr/local/bin` (`/usr/bin` on OpenWrt), `/etc/btconsole/btconsole.conf` if there is none yet, and one service, `btconsole serve`, for the init system it finds: systemd, procd (OpenWrt), OpenRC, runit or sysvinit. `make install INIT=runit` picks one. The service files are in `init/`:
+**`make install`** puts the binaries in `/usr/local/bin` (`/usr/bin` on OpenWrt), `/etc/btconsole/btconsole.conf` if there is none yet, the man pages in `$(PREFIX)/share/man` (`make install-man`; `MANDIR=` puts them elsewhere), and one service, `btconsole serve`, for the init system it finds: systemd, procd (OpenWrt), OpenRC, runit or sysvinit. `make install INIT=runit` picks one. The service files are in `init/`:
 
 | Init system | Installs | Then |
 |---|---|---|

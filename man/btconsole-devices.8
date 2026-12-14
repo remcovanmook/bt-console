@@ -1,0 +1,261 @@
+.\" SPDX-License-Identifier: GPL-2.0-or-later
+.Dd December 14, 2026
+.Dt BTCONSOLE-DEVICES 8
+.Os
+.Sh NAME
+.Nm btconsole devices ,
+.Nm btconsole pairing ,
+.Nm btconsole passkey
+.Nd who may use the Bluetooth console
+.Sh SYNOPSIS
+.Nm btconsole devices
+.Op Fl i | -adapter Ar hciN
+.Op Cm list
+.Nm btconsole devices
+.Cm allow
+.Ar who ...
+.Op Fl -users Ar list
+.Op Fl -key
+.Op Fl -sc
+.Op Fl -mitm
+.Op Fl -nopasswd
+.Op Fl -noconsole
+.Op Fl -forward Ar ports
+.Op Fl -command Ar command
+.Nm btconsole devices
+.Cm deny | unlist
+.Ar who ...
+.Nm btconsole devices
+.Cm remove
+.Op Fl y | -yes
+.Ar who ...
+.Nm btconsole devices
+.Cm untrust
+.Ar who ... | Fl -all
+.Nm btconsole devices
+.Cm enrol
+.Ar who ...
+.Nm btconsole pairing
+.Fl -now
+.Op Fl w Ar seconds
+.Op Fl -classic
+.Op Fl -detach
+.Op Fl -control Ar path
+.Nm btconsole pairing
+.Fl -stop | -list-buttons
+.Nm btconsole passkey
+.Cm set
+.Op Fl -enrol-existing
+.Nm btconsole passkey
+.Cm clear | status
+.Sh DESCRIPTION
+On the box, these say which devices may use the console
+.Pf ( Xr btconsole-serve 8 ) ,
+and how they get to:
+.Bl -enum -compact
+.It
+.Sy pairing
+gives a device a key the box knows it by;
+.It
+the
+.Sy access list
+says which paired device may log in as whom, and reach which ports;
+.It
+the
+.Sy enrolment passkey ,
+if set, is entered once by each new device;
+.It
+then the user logs in with a key or a password.
+.El
+.Pp
+They work under either backend, with bluetoothd or without it; without it,
+.Nm btconsole serve
+has to run for anything that changes a pairing.
+They need root, except listing.
+.Pp
+.Ar who
+is a number from the list, an address, a paired device's name, or a unique
+part of a name (3 characters or more).
+.Sh DEVICES
+.Bl -tag -width Ds
+.It Nm btconsole devices Op Cm list
+The paired devices, numbered: whether each has console access (a stored key),
+whether it is trusted and connected, and its access-list lines.
+A device marked
+.Ql passkey
+enters the enrolment passkey on its next connection.
+.Fl i Ar hciN
+lists one adapter's.
+.It Cm remove Oo Fl y Oc Ar who ...
+Delete the bond: no more console access, until the device pairs again.
+Its sessions and links end, its enrolment and its access-list lines go.
+Asks first at a terminal; without one, needs
+.Fl -yes .
+.It Cm untrust Ar who ... | Fl -all
+Take away
+.Dq trusted ,
+which lets a device use this machine's other Bluetooth profiles (audio,
+input) without asking.
+btconsole doesn't need it.
+.It Cm enrol Ar who ...
+Enrol without the passkey.
+.El
+.Sh THE ACCESS LIST
+.Cm allow ,
+.Cm deny
+and
+.Cm unlist
+write
+.Pa /etc/btconsole/access ;
+see
+.Xr btconsole-access 5
+for what its lines mean.
+Here
+.Ar who
+may also be the address of a device that hasn't paired yet, or
+.Ql *
+for the lines of every device without lines of its own.
+Changes count from the next connection.
+.Bl -tag -width Ds
+.It Cm allow Ar who ... Op Ar options
+Set the device's line for exactly the users of
+.Fl -users :
+a new line, or the one with that users field.
+A device may have a line per set of users.
+.Bl -tag -width Ds
+.It Fl -users Ar list
+Who it may log in as:
+.Ql *
+(anyone, with the usual login), names (only those; one name: that user, with
+no name prompt), and
+.Ql ! Ns Ar name
+(anyone but those), comma separated, such as
+.Ql *,!root .
+Default
+.Ql * .
+.It Fl -key
+These users log in with a key only (their
+.Pa ~/.ssh/authorized_keys ) ,
+never a password.
+Not with
+.Ql *
+or
+.Fl -nopasswd .
+.It Fl -sc
+Only over a link paired with Secure Connections.
+.It Fl -mitm
+Only over a link whose pairing was authenticated (a passkey or a comparison,
+not Just Works).
+.It Fl -nopasswd
+Log in as its one user,
+.Fl -users Ar name ,
+without a password.
+.It Fl -noconsole
+Forwards only, no console.
+.It Fl -forward Ar ports
+The ports on this machine's localhost these users may reach with
+.Nm btconsole Fl L
+once logged in, such as
+.Ql 22/tcp,51820/udp .
+.It Fl -command Ar command
+Its sessions run
+.Ar command ,
+one argument, in place of a login;
+.Ql {pty}
+is the pty's name.
+Only with
+.Fl -users Ql * .
+.El
+.It Cm deny Ar who ...
+Replace all of the device's lines with one that gives it nothing: no console,
+no forwards.
+.It Cm unlist Ar who ...
+Take all of its lines out.
+.El
+.Sh PAIRING MODE
+The box pairs only while pairing mode is open: discoverable over BLE and
+pairable until the first device pairs, or for the window.
+A computer that does both pairs over BLE and gets the classic key with it.
+A button can open it too: see
+.Fl -button
+in
+.Xr btconsole-serve 8 .
+.Bl -tag -width Ds
+.It Nm btconsole pairing Fl -now
+Open pairing mode now.
+At a terminal, wait until it closes, and say who paired; Ctrl-C closes it.
+.Bl -tag -width Ds
+.It Fl w , Fl -window Ar seconds
+How long it stays open, 10 to 3600; default the server's
+.Fl -pairing-window ,
+120.
+.It Fl -classic
+Discoverable over Classic too, for a device without BLE.
+.It Fl -detach
+Return as soon as it is open, as without a terminal.
+.It Fl -control Ar path
+The server's control socket.
+.El
+.It Nm btconsole pairing Fl -stop
+Close it.
+.It Nm btconsole pairing Fl -list-buttons
+The input devices and their keys, for
+.Fl -button .
+.El
+.Pp
+A device that is paired already is refused; remove it first, then pair it
+again.
+.Sh ENROLMENT PASSKEY
+Pairing on a box without a screen is
+.Dq Just Works :
+anyone in range while pairing mode is open can pair.
+With a passkey set, a newly paired device gets no login prompt until it has
+entered the passkey once; it is then enrolled.
+.Bl -tag -width Ds
+.It Nm btconsole passkey Cm set Op Fl -enrol-existing
+Set it, at least 8 characters, asked twice.
+The devices paired already are enrolled with
+.Fl -enrol-existing ,
+or when you say so at the prompt.
+.It Nm btconsole passkey Cm clear
+Turn enrolment off: every paired device gets the login prompt.
+The enrolments are kept.
+.It Nm btconsole passkey Cm status
+Whether it is set, and how many devices are enrolled.
+.El
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /etc/btconsole/access
+The access list.
+.It Pa /etc/btconsole/passkey
+The passkey's SHA-512-crypt hash, mode 0600.
+.It Pa /var/lib/btconsole/enrolled
+The enrolled devices,
+.Ql address date name
+lines.
+.It Pa /var/lib/bluetooth/ Ns Ar adapter Ns / Ns Ar device Ns /info
+The pairing keys, read directly where there is no bluetoothd.
+.El
+.Sh EXIT STATUS
+0 on success, 1 if a device wasn't found or a change failed, 2 for a usage
+error.
+.Sh EXAMPLES
+Only kim and ops from this laptop; not root:
+.Dl btconsole devices allow \(dqKim's MacBook\(dq --users kim,ops
+.Pp
+remco with a key and never a password, over Secure Connections, reaching the
+box's ssh:
+.Dl btconsole devices allow laptop --users remco --key --sc --forward 22/tcp
+.Pp
+A backup user that forwards and has no console:
+.Dl btconsole devices allow laptop --users backup --noconsole --forward 22/tcp
+.Pp
+A serial bridge for a lab tablet:
+.Dl btconsole devices allow lab-tablet --command \(dq/usr/bin/picocom -b 115200 /dev/ttyUSB0\(dq
+.Pp
+Every other device: anyone but root.
+.Dl btconsole devices allow \(dq*\(dq --users \(dq*,!root\(dq
+.Sh SEE ALSO
+.Xr btconsole 1 ,
+.Xr btconsole-access 5 ,
+.Xr btconsole-serve 8

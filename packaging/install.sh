@@ -112,6 +112,9 @@ if [ -z "$prefix" ]; then
 fi
 bin=$prefix/bin/btconsole
 blebin=$prefix/bin/bleconsole
+mandir=$prefix/share/man	# the man pages; none on OpenWrt, which has no man
+manpages="man1/btconsole.1.gz man5/btconsole.conf.5.gz man5/btconsole-access.5.gz man5/btconsole-hosts.5.gz
+	man8/btconsole-serve.8.gz man8/btconsole-devices.8.gz"
 SYSTEMD_DIR=/etc/systemd/system
 
 runit_svdir() {	# where enabled runit services are linked
@@ -156,6 +159,7 @@ stop_disable() {
 if [ $uninstall = 1 ]; then
 	stop_disable
 	rm -f "$bin" "$blebin"
+	for m in $manpages; do rm -f "$mandir/$m"; done
 	case $init in
 	systemd)
 		rm -f $SYSTEMD_DIR/btconsole.service $SYSTEMD_DIR/bluetooth.service.d/btconsole-compat.conf
@@ -200,6 +204,11 @@ put_conf() {	# settings: only if not there yet
 }
 
 put "$tmp/btconsole" "$bin" 755
+if [ "$init" != procd ]; then
+	for m in $manpages; do
+		if [ -f "$tmp/man/$m" ]; then put "$tmp/man/$m" "$mandir/$m" 644; fi
+	done
+fi
 # where the pairing keys go (bluetoothd's place): a box that never had bluetoothd has none
 [ $client = 1 ] || [ -d /var/lib/bluetooth ] || mkdir -p -m 700 /var/lib/bluetooth
 rm -f "$blebin"	# a release before btconsole did both

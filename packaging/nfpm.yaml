@@ -4,7 +4,7 @@
 #              .ipk OpenWrt's (mips_24kc, mipsel_24kc)
 #   VERSION    e.g. 0.1.0, or 0.0.0+git88de489 for an untagged build
 # It runs in a staging directory: btconsole, the service files with /usr/bin paths,
-# conf/, scripts/.
+# conf/, man/ (gzipped man pages, as under /usr/share/man), scripts/.
 name: btconsole
 arch: ${ARCH}
 platform: linux
@@ -83,6 +83,17 @@ contents:
 
   - src: doc/
     dst: /usr/share/doc/btconsole/
+
+  # the man pages, gzipped (man/man1, man5, man8); not on OpenWrt, which has no man
+  - src: man/
+    dst: /usr/share/man/
+    packager: deb
+  - src: man/
+    dst: /usr/share/man/
+    packager: rpm
+  - src: man/
+    dst: /usr/share/man/
+    packager: apk
 
 scripts:
   postinstall: scripts/postinstall.sh

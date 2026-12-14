@@ -1,0 +1,522 @@
+.\" SPDX-License-Identifier: GPL-2.0-or-later
+.Dd December 14, 2026
+.Dt BTCONSOLE 1
+.Os
+.Sh NAME
+.Nm btconsole
+.Nd a login console over Bluetooth
+.Sh SYNOPSIS
+.Nm
+.Op Ar options
+.Oo Ar user Ns @ Oc Ns Ar name Ns | Ns Ar address
+.Op Ar channel
+.Nm
+.Op Ar options
+.Fl L Ar local : Ns Ar remote Ns Op /udp
+.Op Fl R Ar box : Ns Ar local
+.Op Fl N
+.Ar name
+.Nm
+.Cm ping
+.Op Fl -all
+.Op Fl c Ar count
+.Op Ar options
+.Ar name
+.Op Ar channel
+.Nm
+.Cm scan
+.Op Fl a
+.Op Fl t Ar seconds
+.Op Fl i Ar adapter
+.Nm
+.Fl -list
+.Nm
+.Fl -profiles
+.Nm
+.Fl V | -version
+.Nm
+.Cm serve | status | reload | drop | devices | pairing | passkey
+.Op Ar ...
+.Sh DESCRIPTION
+.Nm
+connects to a box running
+.Nm btconsole serve
+and gives you its console, as a serial cable would: a login prompt, or a
+session.
+It is also a terminal for BLE serial adapters (an Airconsole, an HM-10,
+anything with a Nordic UART Service).
+.Pp
+Type
+.Ql ~.
+at the start of a line to quit.
+.Pp
+The server, the device list, pairing mode and the passkey are subcommands of
+the same binary, documented in
+.Xr btconsole-serve 8
+and
+.Xr btconsole-devices 8 .
+.Ss Naming the box
+.Ar name
+is looked up, in this order:
+.Bl -enum
+.It
+A Bluetooth address,
+.Ql AA:BB:CC:DD:EE:FF
+(or with
+.Ql - ) .
+.It
+A name in
+.Pa ~/.btconsole/hosts ,
+compared without case; see
+.Xr btconsole-hosts 5 .
+.It
+The name of a device paired with this machine, or a unique part of one.
+.It
+A name an LE scan finds within 8 seconds (not with
+.Fl -no-ble ) .
+.El
+.Pp
+A box found among the paired devices or in a scan is added to the hosts file,
+so the name keeps working if the box is renamed.
+.Nm Fl -list
+shows what is known.
+.Pp
+.Ar channel ,
+1 to 30, is the box's RFCOMM channel; the default is the hosts file's
+.Cm channel= ,
+else 22.
+.Ss Which transport
+.Nm
+connects over RFCOMM (Classic Bluetooth) and over the box's L2CAP channel
+(Bluetooth LE) at once, and keeps whichever opens first; the other is closed
+before anything is sent.
+The box's GATT service is used only when neither opens.
+.Pp
+The L2CAP channel starts first where it has won before
+.Pq Cm l2cap_ms= No in the hosts file ,
+or, with no history, where the box's LE address is known; RFCOMM starts first
+only where it alone has won.
+The second starts after a head start of one and a half times the first's
+usual connect time, between 250 and 750 ms (500 ms with no history).
+.Pp
+After each connection the hosts file keeps the winner
+.Pq Cm last=
+and a smoothed connect time
+.Pq Cm rfcomm_ms= , l2cap_ms= .
+.Pp
+A BLE serial adapter is reached over LE alone: any of the options under
+.Sx BLE serial adapters
+implies
+.Fl -no-rfcomm .
+.Ss Logging in with a key
+As with
+.Xr ssh 1 ,
+the box takes the user's keys: a key in the user's
+.Pa ~/.ssh/authorized_keys
+on the box logs that user in without a password.
+.Bl -bullet
+.It
+.Sy The user
+is
+.Ar user Ns @ ,
+else
+.Fl l ,
+else the hosts file's
+.Cm user= .
+Without any of these the client offers your local user name, and if no key
+works the box asks the name, as without keys.
+.It
+.Sy The keys,
+at most 6 per login:
+.Fl I
+(else the hosts file's
+.Cm identity= )
+first, then those of
+.Xr ssh-agent 1 ,
+then
+.Pa ~/.ssh/id_ed25519
+and
+.Pa ~/.ssh/id_ecdsa .
+Ed25519 and ECDSA P-256 keys, and their FIDO
+.Pq Ql sk-
+forms through the agent.
+RSA keys are not offered.
+An encrypted key file works through the agent.
+.It
+.Sy "No key works" :
+a user you named gets the box's password prompt; a user whose access-list
+line says
+.Cm key
+is refused instead; see
+.Xr btconsole-access 5 .
+.It
+.Sy Only to a btconsole box .
+The client sends the login only where it knows the other end is
+.Nm btconsole serve :
+over its L2CAP channel, where the hosts file says
+.Cm box=btconsole
+(the box sent its link report on an earlier connection), or when a user was
+named.
+A serial adapter is never sent it: it would go out on its serial line.
+.El
+.Pp
+The signature covers the box's address, the purpose (console or forwarding),
+the user and a fresh nonce, in the
+.Ql btconsole
+signature namespace, so it can't be replayed elsewhere, nor an ssh login's
+here.
+.Ss Port forwarding
+.Fl L
+and
+.Fl R
+carry TCP (and, for
+.Fl L ,
+UDP) over the same Bluetooth link as the console, as
+.Nm ssh Fl L
+and
+.Fl R
+do.
+The forwards last as long as the console session; with
+.Fl N ,
+until interrupted.
+.Pp
+Forwarding logs in, as the console does: with a key, or else the user's
+password, which
+.Nm
+asks for before the console starts
+.Pq Ql user@name's password (for forwarding): .
+The console then goes by that login.
+The box's access list decides which ports each user may reach
+.Pq Cm forward= ;
+without it, none.
+.Fl R
+needs a line that lets someone in.
+.Pp
+With
+.Fl N
+and no console, the forwards go over LE where the L2CAP channel won the last
+time
+.Pq Cm last=l2cap ,
+with
+.Fl -no-rfcomm ,
+or where no classic address is known; else over Classic.
+If that fails, the other is tried.
+.Sh OPTIONS
+Options may come before or after
+.Ar name
+and
+.Ar channel .
+.Bl -tag -width Ds
+.It Fl i , Fl -adapter Ar adapter
+Connect from this adapter:
+.Ar hciN
+or its address.
+The default is the adapter (or adapters, in turn) paired with the box.
+.It Fl k , Fl -dmesg
+Start with the kernel log the box has buffered, then the login prompt and new
+messages.
+Only a box run with
+.Fl -kmsg
+has it; others show only new messages, or none.
+.It Fl -no-rfcomm
+Bluetooth LE only.
+.It Fl -no-ble
+RFCOMM only.
+.It Fl -no-channel
+Over LE, the box's GATT service, not its L2CAP channel.
+.It Fl -no-cr
+Don't send a carriage return on connecting (it wakes up the login prompt).
+.It Fl v , Fl -verbose
+Say what it connected to and how.
+.Fl vv
+also says which attempt started when, which won and why the other lost; so
+does
+.Ev BTCONSOLE_DEBUG .
+.It Fl h , Fl -help
+Print the usage and exit.
+.El
+.Ss Logging in
+.Bl -tag -width Ds
+.It Ar user Ns @ Ns Ar name , Fl l , Fl -login Ar user
+Log in as
+.Ar user ,
+at most 32 characters.
+The default is the hosts file's
+.Cm user= ,
+else your own name, with the box's name prompt if no key works.
+.Nm Fl l
+alone, with nothing after it, is
+.Fl -list .
+.It Fl I , Fl -identity Ar file
+Offer the key in
+.Ar file
+first (the default is the hosts file's
+.Cm identity= ) .
+.El
+.Ss BLE serial adapters
+These imply
+.Fl -no-rfcomm .
+.Bl -tag -width Ds
+.It Fl r , Fl -random
+.Ar address
+is a random address.
+The default is what bluetoothd saw, else public.
+.It Fl p , Fl -profile Ar name
+The adapter's kind, from
+.Nm Fl -profiles .
+The default is found by its services, then kept in the hosts file.
+.It Fl -service Ar uuid Fl -write Ar uuid Fl -notify Ar uuid
+An adapter it doesn't know: its service, and the characteristics to write to
+and to be notified on.
+Give one of
+.Fl -write
+and
+.Fl -notify
+if it is the same characteristic.
+A UUID is 4 hex digits
+.Pq Ql ffe0
+or the long form.
+.It Fl b , Fl -baud Ar n
+Airconsole: set the serial line to
+.Ar n
+baud, 8N1.
+.It Fl -raw
+Airconsole: plain bytes, no Telnet.
+.It Fl -encrypt
+Ask for an encrypted link first, pairing if needed.
+.It Fl -pace Ar ms
+Wait
+.Ar ms ,
+0 to 1000, after each packet sent, for an adapter that drops pasted text.
+.El
+.Ss Port forwarding
+Each of
+.Fl L
+and
+.Fl R
+may be given up to 16 times.
+.Bl -tag -width Ds
+.It Fl L , Fl -forward Ar local : Ns Ar remote Ns Op /udp
+Listen on 127.0.0.1 port
+.Ar local
+and carry each connection (or, with
+.Ql /udp ,
+each UDP sender) to port
+.Ar remote
+on the box's localhost.
+A single port is the same port at both ends.
+.Ar local
+0 takes a free port, which
+.Nm
+prints before the session starts.
+The box's access list must give the port to the user
+.Pq Cm forward= .
+.It Fl R , Fl -reverse Ar box : Ns Ar local
+Have the box listen on its localhost port
+.Ar box ,
+1024 and up, and carry each connection there to port
+.Ar local
+on this machine's localhost: a proxy for the box's package manager, for
+example.
+TCP only.
+A single port is the same port at both ends.
+If the port is in use on the box,
+.Nm
+stops and says so.
+.It Fl N , Fl -no-console
+Forwards only, no console, until interrupted; each
+.Fl L Ns 's
+local port is printed on standard output once they are up.
+Needs
+.Fl L
+or
+.Fl R .
+.It Fl -forward-psm Ar psm
+The box's classic L2CAP PSM for forwarding, if it isn't 0x1001; see
+.Xr btconsole-serve 8 .
+.El
+.Sh COMMANDS
+.Bl -tag -width Ds
+.It Cm ping Oo Fl -all Oc Oo Fl c Ar count Oc Oo Ar options Oc Ar name Op Ar channel
+Connect, ask the console for a one-line answer without starting a login, and
+say how long it took and how the link is protected.
+Without an answer over RFCOMM, an SDP query says whether the box itself is
+there.
+Takes the connecting options above, but not
+.Fl L , R
+or
+.Fl N .
+.Bl -tag -width Ds
+.It Fl c , Fl -count Ar count
+.Ar count
+rounds, a second apart, with a summary.
+.It Fl -all
+Over each transport the box has, in turn: RFCOMM, the L2CAP channel, the
+GATT service.
+.El
+.It Cm scan Oo Fl a Oc Oo Fl t Ar seconds Oc Op Fl i Ar adapter
+List the devices paired with this machine, and the LE devices in range that
+advertise a serial service it knows
+.Pf ( Nm btconsole serve Ns 's
+among them), with their transports, signal strength and profile.
+.Bl -tag -width Ds
+.It Fl a , Fl -all
+Every LE device; many adapters don't advertise their service.
+.It Fl t , Fl -time Ar seconds
+How long to scan, 1 to 120; default 8.
+.It Fl i , Fl -adapter Ar adapter
+Scan with this adapter.
+.El
+.It Fl -list
+The hosts file's entries, and the devices paired with this machine.
+.It Fl -profiles
+The kinds of BLE serial adapter it knows, for
+.Fl p .
+.It Fl V , Fl -version
+Print the version.
+.El
+.Pp
+.Cm ping
+and
+.Cm scan
+may also follow options:
+.Ql btconsole -v ping box .
+.Sh ENVIRONMENT
+.Bl -tag -width Ds
+.It Ev BTCONSOLE_DEBUG
+Set: as
+.Fl vv .
+.It Ev HOME
+Where
+.Pa .btconsole/hosts
+and
+.Pa .ssh
+are.
+.It Ev SSH_AUTH_SOCK
+The
+.Xr ssh-agent 1
+to take keys from.
+.It Ev USER
+The user name offered when none is given, where the password database has
+none.
+.El
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa ~/.btconsole/hosts
+Known boxes; see
+.Xr btconsole-hosts 5 .
+.It Pa ~/.bleconsole/hosts
+The older LE hosts file, read where it exists.
+.It Pa ~/.ssh/id_ed25519 , Pa ~/.ssh/id_ecdsa
+Keys offered after
+.Fl I
+and the agent's.
+.El
+.Sh EXIT STATUS
+.Bl -tag -width Ds
+.It 0
+The session ended: logged out, or
+.Ql ~. .
+For
+.Cm ping :
+a pong came back.
+.It 1
+Nothing answered, the box refused the connection, or it closed before the
+box sent anything.
+For
+.Cm ping :
+no pong.
+.It 2
+A usage error, or a name it doesn't know.
+.El
+.Sh EXAMPLES
+Connect by name, log in as kim with a key:
+.Dl btconsole kim@nanopi
+.Pp
+Is the console there, over every transport?
+.Dl btconsole ping --all -c 3 nanopi
+.Pp
+The console, with the box's ssh reachable on local port 2222:
+.Dl btconsole -L 2222:22 nanopi
+.Pp
+Only the forward, no console:
+.Dl btconsole -N -L 2222:22 nanopi
+.Pp
+Let the box fetch packages through a proxy on this machine:
+.Dl btconsole -R 3128 nanopi
+.Pp
+An Airconsole at 9600 baud:
+.Dl btconsole -p airconsole -b 9600 aircon
+.Sh OTHER PLATFORMS
+The macOS and Windows clients take the same command line, with these
+differences.
+.Ss macOS
+.Bl -bullet -compact
+.It
+A box may also be named by the UUID macOS gives an LE device
+.Po Cm scan No shows it Pc .
+.It
+.Fl l
+is
+.Fl -list .
+.It
+No
+.Fl i , r
+or
+.Fl -encrypt ;
+.Cm scan
+takes no
+.Fl i .
+.It
+.Fl -probe Ar name Op Ar channel
+sends one carriage return and prints what comes back for 8 seconds.
+.It
+Forwarding over Classic goes over RFCOMM:
+.Fl -forward-channel Ar n
+(default 23) in place of
+.Fl -forward-psm .
+.It
+A box not paired with the Mac is reached through its GATT service alone, so
+that macOS pairs over LE during the box's pairing mode.
+.El
+.Ss Windows
+.Bl -bullet -compact
+.It
+The hosts file is
+.Pa %USERPROFILE%\e.btconsole\ehosts .
+.It
+It connects over RFCOMM; over the GATT service only with
+.Fl -no-rfcomm ,
+or for a box without a known classic address.
+There is no L2CAP channel, and no race.
+.It
+.Cm scan
+and
+.Fl -list
+show the devices Windows knows; add the box first in Settings, Bluetooth &
+devices, Add device.
+.It
+No
+.Fl i .
+.Fl r
+is taken but not needed.
+.Cm ping Fl -all
+is taken; a box has one transport here.
+.It
+Forwards go over RFCOMM only:
+.Fl -forward-channel Ar n
+(default 23).
+.El
+.Pp
+Key logins
+.Pq Ar user Ns @ , Fl l , Fl I
+are the Linux client's; see the other clients'
+.Fl -help
+for theirs.
+.Sh SEE ALSO
+.Xr ssh 1 ,
+.Xr btconsole-access 5 ,
+.Xr btconsole-hosts 5 ,
+.Xr btconsole.conf 5 ,
+.Xr btconsole-devices 8 ,
+.Xr btconsole-serve 8

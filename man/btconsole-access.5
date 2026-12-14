@@ -1,0 +1,294 @@
+.\" SPDX-License-Identifier: GPL-2.0-or-later
+.Dd December 14, 2026
+.Dt BTCONSOLE-ACCESS 5
+.Os
+.Sh NAME
+.Nm btconsole-access
+.Nd which paired device may log in as whom
+.Sh SYNOPSIS
+.Nm /etc/btconsole/access
+.Sh DESCRIPTION
+The access list says what each paired device may do on the box's Bluetooth
+console
+.Pq Xr btconsole-serve 8 :
+which users it may log in as, with a key or a password, over what kind of
+link, and which ports on localhost those users may reach through a forward.
+.Pp
+A device's address is a sound thing to go by: without the key from its
+pairing, no one else can use it.
+Pairing says a device is who it was when it paired; this file says what that
+device may do.
+.Pp
+.Nm btconsole devices allow , deny
+and
+.Cm unlist
+write it
+.Pq Xr btconsole-devices 8 ;
+it is a plain file and may be edited by hand.
+It is read at each connection: changes count from the next one, with no
+reload.
+.Pp
+The same list counts on every transport: RFCOMM, the L2CAP channel and the
+GATT service.
+.Sh FORMAT
+A line per rule:
+.Bd -literal -offset indent
+device   users   [options]
+.Ed
+.Pp
+Fields are separated by spaces or tabs.
+Blank lines, and anything from a
+.Ql #
+where a field would start, are ignored.
+A line is at most 1023 characters, and a device has at most 32 lines.
+.Bl -tag -width Ds
+.It Ar device
+A Bluetooth address,
+.Ql AA:BB:CC:DD:EE:FF ,
+in either case; or
+.Ql *
+for every device without lines of its own.
+.It Ar users
+.Bl -tag -width Ds -compact
+.It Ql *
+Anyone: the system's usual login, as without the file.
+.It Ar name , Ns Ar name ...
+Only these: btconsole asks the user name and hands only an allowed one to
+.Xr login 1 .
+A name that isn't allowed gets
+.Ql Login incorrect ,
+as a wrong password does; the log says which it was.
+.It Ar name
+One name: that user, with no name prompt (where it is the device's only line
+that lets someone in).
+.It Ql *, Ns Cm \&! Ns Ar name ...
+Anyone but these.
+.It Ql -
+Nothing: no console and no forwards.
+.El
+.Pp
+A user name is letters, digits,
+.Ql \&. ,
+.Ql _
+and
+.Ql -
+(not first), at most 32 characters, and may end in
+.Ql $ .
+A list of
+.Ql \&! Ns Ar name Ns s
+alone is an error; write
+.Ql -
+for nobody.
+.El
+.Ss Options
+.Bl -tag -width Ds
+.It Cm sc
+Only over a link paired with Secure Connections.
+.It Cm mitm
+Only over a link whose pairing was authenticated: a passkey or a numeric
+comparison, not Just Works.
+.It Cm key
+These users log in with a key only, from their
+.Pa ~/.ssh/authorized_keys ,
+never a password: on the console and for forwarding.
+Not with users
+.Ql *
+alone;
+not with
+.Cm nopasswd .
+.It Cm nopasswd
+No password: the device is logged in as its one user straight away
+.Pq Nm login Fl f ,
+as a getty's autologin.
+Needs a single user name.
+The device is then the only key, so keep it to devices you'd trust with that
+account unlocked, and consider
+.Cm sc
+with it.
+.It Cm noconsole
+No console for these users: only their forwards.
+Not with
+.Ql - ,
+.Cm command=
+or
+.Cm nopasswd .
+.It Cm forward= Ns Ar port Ns / Ns Cm tcp Ns | Ns Cm udp Ns Op , Ns Ar ...
+The ports on the box's localhost these users may reach with
+.Nm btconsole Fl L ,
+once logged in on the forwarding channel, such as
+.Ql forward=22/tcp,51820/udp .
+.Cm sc
+and
+.Cm mitm
+apply to forwards too.
+Once per line.
+.It Cm command= Ns Ar command ...
+This device's sessions run
+.Ar command
+instead of a login: the rest of the line, split at spaces;
+.Ql {pty}
+is the pty's name.
+Its users field must be
+.Ql * :
+the command decides who gets in.
+It goes last.
+.El
+.Sh WHICH LINE COUNTS
+.Bl -enum
+.It
+.Sy The device's group :
+the first line that matches the device, by its address or
+.Ql * ,
+says which lines count: if the device has lines of its own and they come
+before the
+.Ql *
+lines, its own; else the
+.Ql *
+lines.
+Put a device's lines before the
+.Ql *
+lines.
+.It
+.Sy The user's line :
+among those, the first line that allows the user is that user's line, and its
+options apply.
+If no line allows the user, the login is refused.
+.It
+.Sy Before a name is known
+(a client that named no user), the first of them that gives a console counts;
+if the device has more than one line that lets someone in, btconsole asks the
+name and looks again with it.
+.El
+.Pp
+A device with no line, in a file with no
+.Ql *
+line, is refused: pairing mode on its own then gives a new device nothing, and
+an administrator has to allow it.
+.Ss Gates
+The access list comes first, then the enrolment passkey
+.Pq Xr btconsole-devices 8 ,
+then the key or the password.
+.Sh KEY LOGINS
+A client may log in with an ssh key: a key in the user's
+.Pa ~/.ssh/authorized_keys
+on the box logs that user in.
+.Bl -bullet
+.It
+On a line with user names, a key logs in as any user the line allows.
+.It
+.Cm key
+on the line refuses a password for its users: no key, no login.
+.It
+On a
+.Ql *
+line, and with no file, keys log in too; without one, the usual login asks.
+.It
+Not on a
+.Cm command=
+line: the command decides who gets in.
+.It
+.Nm btconsole serve Fl -no-pubkey
+turns keys off everywhere; then a
+.Cm key
+line lets nobody in.
+.El
+.Sh FORWARDING
+Forwarding logs in, as the console does: with a key, or else the user's
+password, which the client asks for.
+The forwards a user may have are the
+.Cm forward=
+on that user's line.
+Once the forwarding channel has logged in, the console goes by that login and
+asks nothing more.
+.Bl -bullet
+.It
+.Sy Forwards to the box's ports
+.Pq Fl L
+are only what a
+.Cm forward=
+grants: no file, no line for the device, or a line without it means none.
+.It
+.Sy Forwards from the box
+.Pq Fl R
+need a line that lets someone in; with no file, any device that may log in
+has them.
+.El
+.Sh FAILING CLOSED
+.Bl -bullet
+.It
+.Sy "No file" :
+every paired device gets the usual login, as before; and no
+.Fl L
+forwards.
+.It
+.Sy A file that can't be read, or a line that doesn't parse ,
+anywhere in it: everyone is refused, until it is fixed.
+The log says which line, and why.
+A mistake must not let anyone in.
+.It
+.Sy User names need a login :
+lines with names need sessions that run the system's login (no command after
+.Fl -
+on
+.Nm btconsole serve ) ,
+and
+.Xr login 1
+installed; otherwise the device is refused, and the log says why.
+On OpenWrt that means busybox's login, not the root shell
+.Pa login.sh
+gives.
+.El
+.Sh MIGRATING FROM BEFORE 0.7
+Before 0.7,
+.Cm forward=
+went with the device, on a line such as
+.Bd -literal -offset indent
+33:44:55:66:77:88   -   forward=22/tcp
+.Ed
+.Pp
+Forwarding logs in now, so such a line grants nothing.
+Make it a line for the user who forwards:
+.Bd -literal -offset indent
+33:44:55:66:77:88   kim   noconsole forward=22/tcp
+.Ed
+.Pp
+or, from the command line:
+.Dl btconsole devices allow 33:44:55:66:77:88 --users kim --noconsole --forward 22/tcp
+.Pp
+.Nm btconsole devices
+and the server's log point out the old form.
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /etc/btconsole/access
+This file, under another
+.Ev SYSCONFDIR
+if built so.
+.El
+.Sh EXAMPLES
+.Bd -literal -offset indent
+# device            users        options
+AB:CD:EF:01:23:45   kim,ops
+11:22:33:44:55:66   remco        key sc forward=22/tcp
+11:22:33:44:55:66   ops          sc
+22:33:44:55:66:77   *            command=/usr/bin/picocom -b 115200 /dev/ttyUSB0
+33:44:55:66:77:88   backup       noconsole forward=22/tcp,51820/udp
+*                   *,!root
+.Ed
+.Bl -bullet
+.It
+AB:CD:EF:01:23:45: kim or ops; btconsole asks which, login asks the password.
+.It
+11:22:33:44:55:66: remco with a key only, and may reach port 22; ops with a
+key or a password; both over Secure Connections only.
+.It
+22:33:44:55:66:77: a serial bridge, no login.
+.It
+33:44:55:66:77:88: backup, for forwards to ssh and WireGuard; no console.
+.It
+Every other paired device: anyone but root.
+.El
+.Sh SEE ALSO
+.Xr btconsole 1 ,
+.Xr login 1 ,
+.Xr btconsole-devices 8 ,
+.Xr btconsole-serve 8
