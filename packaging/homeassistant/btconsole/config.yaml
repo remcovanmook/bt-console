@@ -1,0 +1,34 @@
+# The add-on's version is btconsole's: the Dockerfile fetches that release.
+name: btconsole
+version: "0.7.1"
+slug: btconsole
+description: A login console and port forwarding over Bluetooth, for when the network is gone
+url: https://github.com/remcovanmook/bt-console/tree/main/packaging/homeassistant/btconsole
+arch:
+  - aarch64
+  - amd64
+init: false
+startup: services
+boot: auto
+# Bluetooth sockets work only in the host's network namespace; bluetoothd is on the host's D-Bus,
+# and keeps the controller: btconsole runs through it, beside Home Assistant's own Bluetooth
+host_network: true
+host_dbus: true
+privileged:
+  - NET_ADMIN
+# the ha command in the console
+hassio_api: true
+hassio_role: manager
+map:
+  - homeassistant_config:rw
+options:
+  authorized_keys: []
+  password: ""
+  pairing_on_start: true
+  name: ""
+schema:
+  authorized_keys:
+    - str
+  password: password
+  pairing_on_start: bool
+  name: str?

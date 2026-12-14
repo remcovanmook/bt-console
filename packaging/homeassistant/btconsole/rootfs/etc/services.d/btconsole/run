@@ -1,0 +1,20 @@
+#!/usr/bin/with-contenv bash
+# shellcheck shell=bash
+# btconsole serve, only ever through the host's bluetoothd: it keeps the controller, for Home
+# Assistant's own Bluetooth. Its log is the add-on's.
+options=/data/options.json
+args=(serve --backend bluetoothd)
+name=$(jq -r '.name // ""' "$options")
+[ -z "$name" ] || args+=(--name "$name")
+
+if [ "$(jq -r '.pairing_on_start' "$options")" = true ]; then
+	# once the console is up
+	(
+		for _ in 1 2 3 4 5 6 7 8 9 10; do
+			sleep 3
+			btconsole pairing --now > /dev/null 2>&1 && { echo "btconsole: pairing mode is open"; exit; }
+		done
+		echo "btconsole: couldn't open pairing mode" >&2
+	) &
+fi
+exec btconsole "${args[@]}"

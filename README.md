@@ -13,7 +13,7 @@ nanopi login:
 - **Console, kernel log, ports.** A login session on a pty; [the kernel log](#connect) as a serial console with `console=ttyS0` shows it, before anyone logs in; and [forwards](#port-forwarding) to ports on the box's localhost, `ssh -L` style, for ssh, a web UI or WireGuard, and from it, `ssh -R` style, for a package manager to fetch through a proxy on the laptop.
 - **Logs in with your ssh keys.** A key in the user's `~/.ssh/authorized_keys` on the box, from your agent or `~/.ssh`, logs you in without a password, on the console and for the forwards; an [access list](#access-list) can make a user key-only. It's ssh's keys, not ssh: the Bluetooth link's encryption protects the session ([Keys](#keys)).
 - **Classic and Low Energy.** Over RFCOMM and [BLE](#bluetooth-low-energy); the client takes whichever answers first.
-- **Most shapes and sizes.** 480 to 700 KB, statically linked with musl, for x86_64, i386, aarch64, armv7, armv6, riscv64, mips, mipsel and ppc64le. It sets itself up for systemd, OpenWrt's procd, OpenRC, runit or sysvinit, and comes as `.deb`, `.rpm`, Alpine and OpenWrt packages too.
+- **Most shapes and sizes.** 480 to 700 KB, statically linked with musl, for x86_64, i386, aarch64, armv7, armv6, armv5, riscv64, mips, mipsel, mips64, mips64el, ppc64le, 32-bit PowerPC and LoongArch. It sets itself up for systemd, OpenWrt's procd, OpenRC, runit or sysvinit, and comes as `.deb`, `.rpm`, Alpine and OpenWrt packages too.
 - **Clients** for Linux (the same binary), macOS and Windows. The client is also a terminal for BLE serial adapters on a switch's or router's console port.
 
 Only devices you've paired get a prompt, and the link is encrypted. The client tells you how well, and warns you loudly when it isn't. [Security](#security) says what that covers and what it doesn't.
@@ -71,17 +71,20 @@ It installs `btconsole`, sets it up as one service for the box's init system (sy
 
   | | Architectures | Install with |
   |---|---|---|
-  | Debian, Ubuntu, Raspberry Pi OS: `.deb` | amd64, i386, arm64, armhf, riscv64, ppc64el | `sudo apt install ./btconsole_*_arm64.deb` |
-  | Fedora, RHEL, openSUSE: `.rpm` | x86_64, i386, aarch64, armv7hl, riscv64, ppc64le | `sudo dnf install ./btconsole-*.aarch64.rpm` |
-  | Alpine: `.apk` | x86_64, x86, aarch64, armv7, armhf, riscv64, ppc64le | `apk add --allow-untrusted ./btconsole_*_aarch64.apk` |
-  | OpenWrt on MIPS: `.ipk` and `.apk` | mips_24kc, mipsel_24kc | below |
-  | Any Linux: `btconsole-linux-ARCH.sh` | x86_64, i386, aarch64, armv7, armv6, riscv64, mips, mipsel, ppc64le | `sudo sh btconsole-linux-aarch64.sh` (what the installer runs) |
+  | Debian, Ubuntu, Raspberry Pi OS: `.deb` | amd64, i386, arm64, armhf, armel, riscv64, ppc64el, mips and mipsel (EdgeOS), and for Debian ports powerpc, loong64 and mips64el | `sudo apt install ./btconsole_*_arm64.deb` |
+  | Fedora, RHEL, openSUSE: `.rpm` | x86_64, i386, aarch64, armv7hl, riscv64, ppc64le, loongarch64 | `sudo dnf install ./btconsole-*.aarch64.rpm` |
+  | Alpine: `.apk` | x86_64, x86, aarch64, armv7, armhf, riscv64, ppc64le, loongarch64 | `apk add --allow-untrusted ./btconsole_*_aarch64.apk` |
+  | OpenWrt: `.ipk` and `.apk` | most targets: x86_64, i386_pentium4, aarch64 (generic, cortex-a53, -a72, -a76), ARM with and without an FPU, mips_24kc, mipsel_24kc, mips64_octeonplus, powerpc, loongarch64, riscv64 | below |
+  | Any Linux: `btconsole-linux-ARCH.sh` | x86_64, i386, aarch64, armv7, armv6, armv5, riscv64, mips, mipsel, mips64, mips64el, ppc64le, powerpc, loongarch64 | `sudo sh btconsole-linux-aarch64.sh` (what the installer runs) |
+  | Arch, Void, Gentoo, Nix, Buildroot, Yocto | built from source | the recipes in [packaging/recipes](packaging/recipes/README.md) |
   | macOS: `btconsole-macos.sh`; Windows: `btconsole-windows-x64.exe`, `-arm64.exe` | Apple silicon and Intel; x64 and arm64 | the installer, or run them as they are |
 
   The release also has the source (`btconsole-vX.Y.Z-src.tar.gz`, and basu's, which the Linux builds link in) and `SHA256SUMS` for all of it. A first install enables and starts the service; an upgrade leaves the running one alone, since a restart would end open console sessions, and says so: restart it when no one is on the console.
-- **OpenWrt on MIPS** (ath79, lantiq, ramips: `mips_24kc` and `mipsel_24kc`) has packages that need neither bash nor openssl. They bring `kmod-bluetooth` with them, and enable and start the service. Download the one for the router's architecture from the release, then:
-  - OpenWrt 25.12 and later: `apk update && apk add --allow-untrusted ./btconsole_*_mipsel_24kc.apk` (it isn't signed with OpenWrt's key). `cat /etc/apk/arch` shows the architecture.
-  - OpenWrt 24.10 and earlier: `opkg update && opkg install ./btconsole_*_mipsel_24kc.ipk`. `opkg print-architecture` shows the architecture.
+- **OpenWrt** has packages for most targets, which need neither bash nor openssl: MediaTek Filogic and other Cortex-A53 routers (`aarch64_cortex-a53`), Raspberry Pis, IPQ40xx and mvebu, x86, the MIPS ones (ath79, lantiq, ramips: `mips_24kc`, `mipsel_24kc`) and Octeon (EdgeRouters: `mips64_octeonplus`). They bring `kmod-bluetooth` with them, and enable and start the service. Download the one for the router's architecture from the release, then:
+  - OpenWrt 25.12 and later: `apk update && apk add --allow-untrusted ./btconsole_*_aarch64_cortex-a53.apk` (it isn't signed with OpenWrt's key). `cat /etc/apk/arch` shows the architecture.
+  - OpenWrt 24.10 and earlier: `opkg update && opkg install ./btconsole_*_aarch64_cortex-a53.ipk`. `opkg print-architecture` shows the architecture.
+- **UniFi:** the consoles on UniFi OS (Dream Machines, Cloud Gateways, the Dream Router, UniFi Express, Cloud Key Gen2) are Debian on arm64: `dpkg -i btconsole_*_arm64.deb` as root. A firmware update replaces the system and takes it away; install it again after one. The USG and the EdgeRouters on EdgeOS take the `mips` deb (Octeon) or the `mipsel` one (ER-X), if their kernel has Bluetooth for a USB dongle.
+- **Home Assistant OS** (Green, Yellow, a Raspberry Pi) installs nothing on the host, so btconsole is an add-on there: add this repository's URL under Settings > Add-ons > Add-on Store > Repositories, and install **btconsole**. It runs through the host's Bluetooth beside Home Assistant's own, and its console has the `ha` command: a way in when the network is gone ([its documentation](packaging/homeassistant/btconsole/DOCS.md)).
 - **Uninstall:** run the installer again with `-- --uninstall`. Your settings are kept.
 
 ## Pair

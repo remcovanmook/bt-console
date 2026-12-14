@@ -1,0 +1,20 @@
+---
+configuration:
+  authorized_keys:
+    name: Authorized keys
+    description: >-
+      Public keys (ssh-ed25519 or ecdsa-sha2-nistp256, as in an authorized_keys file) that log in
+      as root without a password.
+  password:
+    name: Password
+    description: >-
+      root's password at the console's login prompt. Empty: keys only.
+  pairing_on_start:
+    name: Pairing mode when it starts
+    description: >-
+      Open pairing mode for two minutes each time the add-on starts. Turn it off once your
+      devices are paired.
+  name:
+    name: Name
+    description: >-
+      The name it advertises over Bluetooth LE. Empty: the adapter's.

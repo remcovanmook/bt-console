@@ -1,0 +1,5 @@
+# Home Assistant: this repository is an add-on repository too (Settings > Add-ons > Add-on Store >
+# Repositories). The add-on is in packaging/homeassistant/btconsole.
+name: btconsole
+url: https://github.com/remcovanmook/bt-console
+maintainer: bt-console
