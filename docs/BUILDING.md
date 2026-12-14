@@ -51,7 +51,7 @@ ZIG="python3 -m ziglang" tools/cross-build.sh            # all of them, or name 
 ## The clients
 
 - **Linux:** the same binary as the server: `make`.
-- **macOS:** `cd macos && make` (Xcode command line tools) builds `btconsole`. `make universal` builds for Apple silicon and Intel.
+- **macOS:** `cd macos && make` (Xcode command line tools) builds `btconsole`. `make universal` builds for Apple silicon and Intel. The key login's C (`src/clientauth.c`, `sshagent.c`, `sshkey.c` and the vendored crypto) is compiled per architecture with clang and called from Swift through `macos/src/bridge.h`.
 - **Windows:** `tools/cross-build.sh win-x86_64 win-aarch64`, on any machine with zig.
 
 ## Making a release

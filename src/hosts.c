@@ -103,8 +103,9 @@ static int parse_line(char *line, int old, struct host *h, char *comment, size_t
 				snprintf(h->profile, sizeof(h->profile), "%s", v);
 			else if (k == 4 && !strncmp(tok, "user", k) && strlen(v) < sizeof(h->user))
 				snprintf(h->user, sizeof(h->user), "%s", v);
-			else if (k == 8 && !strncmp(tok, "identity", k) && strlen(v) < sizeof(h->identity))
-				snprintf(h->identity, sizeof(h->identity), "%s", v);
+			else if (k == 8 && !strncmp(tok, "identity", k) && strlen(v) < sizeof(h->identity[0]) &&
+				 h->nidentity < HOST_IDENTITIES)
+				snprintf(h->identity[h->nidentity++], sizeof(h->identity[0]), "%s", v);
 			else if (k == 3 && !strncmp(tok, "box", k) && !strcmp(v, "btconsole"))
 				h->box = 1;
 			else if (k == 4 && !strncmp(tok, "last", k))
@@ -138,7 +139,7 @@ static int parse_line(char *line, int old, struct host *h, char *comment, size_t
 /* Each entry of PATH; stops when fn returns nonzero, and returns that. */
 static int each(const char *path, int old, int (*fn)(const struct host *h, void *ud), void *ud)
 {
-	char line[1024];
+	char line[4096];
 	struct host h;
 	int r = 0;
 	FILE *f;
@@ -250,8 +251,8 @@ static void format(char *out, size_t len, const struct host *h, const char *comm
 		ADD(" profile=%s", h->profile);
 	if (h->user[0])
 		ADD(" user=%s", h->user);
-	if (h->identity[0])
-		ADD(" identity=%s", h->identity);
+	for (i = 0; i < h->nidentity; i++)
+		ADD(" identity=%s", h->identity[i]);
 	if (h->box)
 		ADD(" box=btconsole");
 	if (h->last[0])
@@ -270,7 +271,7 @@ static void format(char *out, size_t len, const struct host *h, const char *comm
 
 int hosts_save(const char *path, const struct host *h)
 {
-	char tmp[PATH_MAX], dir[PATH_MAX], line[1024], copy[1024], comment[256], *slash;
+	char tmp[PATH_MAX], dir[PATH_MAX], line[4096], copy[4096], comment[256], *slash;
 	int done = 0, e;
 	struct host x;
 	FILE *in, *out;
@@ -290,7 +291,7 @@ int hosts_save(const char *path, const struct host *h)
 		fputs("# btconsole hosts: name  key=value ...\n"
 		      "#   classic=ADDRESS channel=N   RFCOMM;  le=ADDRESS/public|random   Bluetooth LE\n"
 		      "#   profile=NAME   a BLE serial adapter's kind (btconsole --profiles)\n"
-		      "#   user=NAME identity=FILE   who logs in, with which key first (as ssh's User, IdentityFile)\n"
+		      "#   user=NAME identity=[USER:]FILE   who logs in, with which key first (as ssh's User, IdentityFile)\n"
 		      "# \"btconsole NAME\" connects to it. Names found among the paired devices or in a scan are\n"
 		      "# added here, and what was learned connecting (last=, *_ms) is kept up to date.\n", out);
 	while (in && fgets(line, sizeof(line), in)) {

@@ -25,7 +25,7 @@ struct client_auth {
 /*
  * Set up CA for USER (NULL: the local user's name) at BOX (or BOX2: its classic and LE addresses;
  * NULL or "": not known; a challenge for another address isn't signed), and the keys to offer: IDENTITY first
- * (-i, the hosts file's identity=; NULL: none), then the agent's, then ~/.ssh/id_ed25519 and
+ * (-I, or the hosts file's identity= by ca_identity(); NULL: none), then the agent's, then ~/.ssh/id_ed25519 and
  * id_ecdsa (unencrypted, or through the agent).
  */
 void ca_init(struct client_auth *ca, const char *user, int explicit, const char *box, const char *box2,
@@ -49,6 +49,14 @@ enum ca_result ca_answer(struct client_auth *ca, const char *msg, char *out, siz
 
 /* The local user's name, for when none is given. */
 const char *ca_local_user(void);
+
+/*
+ * The key file to offer first for USER (NULL or "": the local user's name), from the hosts file's
+ * identity= values IDS[N]: the first "USER:FILE" for that user, else the first without a user,
+ * else NULL. Before the first ':' is a user name, unless it's a drive letter (C:\...) or holds a
+ * '/', '\' or '~'.
+ */
+const char *ca_identity(const char *const *ids, int n, const char *user);
 
 void ca_wipe(struct client_auth *ca);
 

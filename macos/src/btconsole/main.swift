@@ -59,7 +59,15 @@ struct Target {
     var last: Transport?
     var ms: [Transport: Int] = [:]
     var user: String?               // user=: who logs in
-    var identity: String?           // identity=: a key to offer first
+    var identities: [String] = []   // identity=FILE or USER:FILE: a key to offer first
+
+    // The key file to offer first for USER (nil: the local user), ~/ expanded: ca_identity() picks it.
+    func identity(for user: String?) -> String? {
+        let ptrs: [UnsafePointer<CChar>?] = identities.map { UnsafePointer(strdup($0)) }
+        defer { ptrs.forEach { free(UnsafeMutablePointer(mutating: $0)) } }
+        guard let id = ca_identity(ptrs, Int32(ptrs.count), user).map({ String(cString: $0) }) else { return nil }
+        return id.hasPrefix("~/") ? NSHomeDirectory() + "/" + id.dropFirst(2) : id
+    }
     var box = false                 // box=btconsole: it sent a link report, so it takes a key login
 }
 
@@ -94,7 +102,7 @@ func resolve(_ who: String, leOnly: Bool) -> Target {
         t.profile = h["profile"]
         t.last = h["last"].flatMap { Transport(rawValue: $0) }
         t.user = h["user"].flatMap { $0.isEmpty ? nil : $0 }
-        t.identity = h["identity"].map { $0.hasPrefix("~/") ? NSHomeDirectory() + "/" + $0.dropFirst(2) : $0 }
+        t.identities = h.fields.filter { $0.key == "identity" }.map { $0.value }
         t.box = h["box"] == "btconsole"
         for tr in [Transport.rfcomm, .l2cap] { if let v = h["\(tr.rawValue)_ms"].flatMap({ Int($0) }), v > 0 { t.ms[tr] = v } }
     }
@@ -441,7 +449,7 @@ func consoleLogin(_ link: Link) -> KeyLogin? {
     let user = loginUser ?? target.user
     guard link.transport == .l2cap || target.box || user != nil, target.profile == nil, !leOnly else { return nil }
     return KeyLogin(purpose: "console", user: user, explicit: user != nil, classic: target.classic,
-                    identity: loginIdentity ?? target.identity)
+                    identity: loginIdentity ?? target.identity(for: user))
 }
 
 // --probe: one CR, and what comes back within 8 s.
@@ -832,7 +840,7 @@ if !forwardSpecs.isEmpty || !reverseSpecs.isEmpty {
     forwarder = Forwarder(name: who, withConsole: mode != .forward)
     let u = loginUser ?? target.user
     forwarder!.login = KeyLogin(purpose: "forward", user: u, explicit: u != nil, classic: target.classic,
-                                identity: loginIdentity ?? target.identity)
+                                identity: loginIdentity ?? target.identity(for: u))
     signal(SIGPIPE, SIG_IGN)
     forwarder!.listen(forwardSpecs)
     forwarder!.reverse(reverseSpecs)

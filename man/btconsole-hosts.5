@@ -65,11 +65,19 @@ The user to log in as, as
 and
 .Fl l
 win over it.
-.It Cm identity= Ns Ar file
+.It Cm identity= Ns Oo Ar user : Oc Ns Ar file
 A key file to offer first, as
 .Cm IdentityFile ;
 .Ql ~/
 is the home directory.
+With
+.Ar user :
+it is that user's key; a line may have several.
+The client takes the first for the user it logs in as, else the first
+without a user.
+A drive letter
+.Pq Ql C:\e
+is part of the file, not a user.
 .Fl I
 wins over it.
 .It Cm box=btconsole
@@ -122,8 +130,18 @@ The older LE hosts file, read where it exists.
 .Bd -literal -offset indent
 nanopi  classic=AA:BB:CC:DD:EE:FF channel=22 le=AA:BB:CC:DD:EE:FF/public box=btconsole last=l2cap l2cap_ms=310 rfcomm_ms=1150
 aircon  le=11:22:33:44:55:66/random profile=airconsole
-lab     classic=11:22:33:44:55:77 user=ops identity=~/.ssh/lab_ed25519
+lab     classic=11:22:33:44:55:77 user=ops identity=~/.ssh/lab_ed25519 identity=root:~/.ssh/lab_sk
 .Ed
+.Pp
+On
+.Ql lab ,
+.Ql btconsole lab
+logs in as ops with
+.Pa ~/.ssh/lab_ed25519
+first, and
+.Ql btconsole root@lab
+as root with
+.Pa ~/.ssh/lab_sk .
 .Sh SEE ALSO
 .Xr btconsole 1 ,
 .Xr ssh_config 5

@@ -99,6 +99,14 @@ int main(void)
 	file(old, "mac 6F1C2B3A-0000-4000-8000-123456789ABC\n");
 	CHECK(hosts_lookup(NULL, old, "mac", &h) && !strcmp(h.le, "6F1C2B3A-0000-4000-8000-123456789ABC"), "ID: %s", h.le);
 
+	/* several identity=, kept in order through a save */
+	file(path, "lab classic=AA:BB:CC:DD:EE:02 identity=~/.ssh/a identity=root:~/.ssh/b user=ops\n");
+	CHECK(hosts_lookup(path, NULL, "lab", &h) && h.nidentity == 2 && !strcmp(h.identity[0], "~/.ssh/a") &&
+	      !strcmp(h.identity[1], "root:~/.ssh/b"), "identities: %d", h.nidentity);
+	h.rfcomm_ms = 900;
+	CHECK(hosts_save(path, &h) == 0, "save lab");
+	CHECK(strstr(slurp(path), " user=ops identity=~/.ssh/a identity=root:~/.ssh/b ") != NULL, "saved: %s", slurp(path));
+
 	printf("hosts-test: %d checks, %d failed\n", checks, fails);
 	if (!fails) {
 		unlink(path);

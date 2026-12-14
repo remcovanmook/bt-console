@@ -126,7 +126,9 @@ If the console doesn't answer, an SDP query says whether the box itself is there
 
 ## Keys
 
-The box takes your ssh keys, as sshd does: a key in the user's `~/.ssh/authorized_keys` on the box logs that user in without a password.
+The box takes your ssh keys, as sshd does: a key in the user's `~/.ssh/authorized_keys` on the box logs that user in without a password. This works in all three clients (Linux, macOS and Windows) from 0.7.
+
+**This is not ssh over Bluetooth.** No ssh protocol runs: no sshd, no key exchange, no host keys. The session is protected by the Bluetooth link's encryption, from pairing, and by nothing else. btconsole borrows only ssh's public key authentication framework (your keys, your agent, `authorized_keys`, ssh's signature format) to sign a challenge instead of typing a password. [SECURITY.md](docs/SECURITY.md#key-logins-ssh-keys-not-ssh) says what that does and doesn't protect.
 
 ```bash
 btconsole kim@nanopi              # as kim; or -l kim
@@ -134,13 +136,13 @@ btconsole nanopi                  # as your own user name, as ssh does
 btconsole -I ~/.ssh/lab_ed25519 nanopi   # offer this key first
 ```
 
-- **Which keys:** `-I FILE` (or the hosts file's `identity=`) first, then ssh-agent's, then `~/.ssh/id_ed25519` and `~/.ssh/id_ecdsa`. Ed25519 and ECDSA P-256, and their FIDO (`sk-`) forms through the agent; RSA keys aren't offered. An encrypted key file works through the agent (`ssh-add` it); without one the client says so if no other key works.
+- **Which keys:** `-I FILE` (or the hosts file's `identity=` for that user) first, then ssh-agent's, then `~/.ssh/id_ed25519` and `~/.ssh/id_ecdsa`. Ed25519 and ECDSA P-256, and their FIDO (`sk-`) forms through the agent; RSA keys aren't offered. An encrypted key file works through the agent (`ssh-add` it); without one the client says so if no other key works.
 - **No key works:** a user you named (`kim@`, `-l`, `user=`) gets the box's password prompt for that user; with no user named, the box asks the name as before. A user whose access-list line says `key` is refused instead ([Access list](#access-list)).
-- **The hosts file** keeps a box's user and key: `nanopi classic=... user=kim identity=~/.ssh/lab_ed25519`.
+- **The hosts file** keeps a box's user and key: `nanopi classic=... user=kim identity=~/.ssh/lab_ed25519`. `identity=USER:FILE` is that user's key, and a line can have several: with `identity=root:~/.ssh/root_sk` beside it, `btconsole root@nanopi` offers that key first.
 - **The client asks, the box answers.** The client's first bytes name the user and a key; the box answers with a challenge only for a key that would log in, so a FIDO key or a confirming agent is asked only for a signature that counts. The signature covers the box's address, the purpose and a fresh nonce, and is an ssh signature in its own namespace (`btconsole`), so it can't be replayed elsewhere, nor an ssh login's here. A box before 0.7 hands it to its getty, and the client then erases that line: you get the usual `login:` prompt.
-- **All three clients:** Linux, macOS and Windows, with the same options. On Windows the agent is OpenSSH's (`ssh-agent` service), and `~` is your profile folder.
+- **The agent:** on Linux and macOS the one at `SSH_AUTH_SOCK` (on macOS the system's, which also holds keys whose passphrase is in the Keychain: `ssh-add --apple-use-keychain`); on Windows OpenSSH's `ssh-agent` service. On Windows `~` is your profile folder: `%USERPROFILE%\.ssh\id_ed25519`.
 - **The client goes by the box's report** to tell a btconsole box from a serial adapter, which must not be sent anything: over the box's LE channel it knows; over RFCOMM or GATT, once the box has sent its link report on an earlier connection (`box=btconsole` in the hosts file), or when you named a user.
-- **On the box:** sshd's rules for `authorized_keys`: the file, `~/.ssh` and the home directory must belong to the user (or root) and not be writable by others; lines with `command=`, `from=`, `principals=`, `cert-authority`, `expiry-time=`, `no-pty` or an option btconsole doesn't know are skipped, since it can't honour them (`restrict` and the other `no-` options are fine); a locked account (`!` in `/etc/shadow`) is refused. For root on OpenWrt, `/etc/dropbear/authorized_keys` counts too. `btconsole serve --no-pubkey` turns keys off.
+- **On the box:** sshd's rules for `authorized_keys`: the file, `~/.ssh` and the home directory must belong to the user (or root) and not be writable by others; lines with `command=`, `from=`, `principals=`, `cert-authority`, `expiry-time=`, `no-pty` or an option btconsole doesn't know are skipped, since it can't honour them (`restrict` and the other `no-` options are fine); a locked or expired account is refused. For root on OpenWrt, `/etc/dropbear/authorized_keys` counts too. `btconsole serve --no-pubkey` turns keys off.
 - **The box's log names the key:** `logged in as kim with ED25519 key SHA256:... (/home/kim/.ssh/authorized_keys:3; access list line 2)`; `-v` on the client says which key it used.
 
 ## Bluetooth Low Energy
@@ -241,7 +243,7 @@ Compare it with a serial console: a serial port gives a login prompt to anyone w
 
 - **Closed by default:** outside pairing mode the box doesn't show up in scans and accepts no new pairings. A device needs a bond made while pairing mode was open, which takes an administrator or someone pressing the box's button.
 - **Encrypted:** the keys come from the pairing. With Secure Connections, recording the pairing or the session gives a listener nothing; see [Encryption](#encryption) for when that isn't so, and how you can tell.
-- **Then a key or the password:** every session logs in, with an ssh [key](#keys) from the user's `authorized_keys` or at the system's own `login:`. An optional [enrolment passkey](#enrolment-passkey) adds a gate before it, and an optional [access list](#access-list) says which device may log in as whom, and who must use a key.
+- **Then a key or the password:** every session logs in, with an ssh [key](#keys) from the user's `authorized_keys` or at the system's own `login:`. That is ssh's keys, not ssh: the session's protection is the Bluetooth link's encryption, and nothing on top ([SECURITY.md](docs/SECURITY.md#key-logins-ssh-keys-not-ssh)). An optional [enrolment passkey](#enrolment-passkey) adds a gate before it, and an optional [access list](#access-list) says which device may log in as whom, and who must use a key.
 - **The weak moment is pairing:** the box has no screen to confirm a code on, so the pairing itself isn't authenticated. An attacker in radio range who actively interferes during the 2 minutes you open could get in the middle. Open pairing mode when you mean to pair, and check `btconsole devices` afterwards.
 - **A forgotten session stays logged in** until the link drops. Set `--idle-timeout` to log it out after a while without input.
 - **`--kmsg` shows the kernel log before login.** With it on, every paired (and, with a passkey, enrolled) device sees the kernel log without a password, as anyone at a serial console with `console=ttyS0` does. The log can name devices, addresses, users of failed logins and processes. Off by default; turn it on for a box whose kernel log you would show anyone who can pair.

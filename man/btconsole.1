@@ -130,7 +130,8 @@ works the box asks the name, as without keys.
 at most 6 per login:
 .Fl I
 (else the hosts file's
-.Cm identity= )
+.Cm identity=
+for that user)
 first, then those of
 .Xr ssh-agent 1 ,
 then
@@ -165,6 +166,13 @@ the user and a fresh nonce, in the
 .Ql btconsole
 signature namespace, so it can't be replayed elsewhere, nor an ssh login's
 here.
+.Pp
+This is not
+.Xr ssh 1
+over Bluetooth: no ssh protocol runs, and there is no host key.
+Only ssh's keys, its agent and its signature format are used, to sign a
+challenge in place of typing a password; see
+.Sx SECURITY CONSIDERATIONS .
 .Ss Port forwarding
 .Fl L
 and
@@ -251,7 +259,8 @@ alone, with nothing after it, is
 Offer the key in
 .Ar file
 first (the default is the hosts file's
-.Cm identity= ) .
+.Cm identity=
+for the user).
 .El
 .Ss BLE serial adapters
 These imply
@@ -472,6 +481,12 @@ Forwarding over Classic goes over RFCOMM:
 (default 23) in place of
 .Fl -forward-psm .
 .It
+The agent is the one at
+.Ev SSH_AUTH_SOCK ,
+normally the system's; keys whose passphrase is in the Keychain
+.Pq Nm ssh-add Fl -apple-use-keychain
+work through it.
+.It
 A box not paired with the Mac is reached through its GATT service alone, so
 that macOS pairs over LE during the box's pairing mode.
 .El
@@ -502,23 +517,59 @@ is taken; a box has one transport here.
 Forwards go over RFCOMM only:
 .Fl -forward-channel Ar n
 (default 23).
-.El
-.Pp
-Key logins
-.Pq Ar user Ns @ , Fl l , Fl I
-work the same in all three.
-On Windows the agent is OpenSSH's
+.It
+The agent is OpenSSH's
 .Pq the Cm ssh-agent No service ,
+at
+.Pa \e\e.\epipe\eopenssh-ssh-agent .
+The default keys are
+.Pa %USERPROFILE%\e.ssh\eid_ed25519
+and
+.Pa id_ecdsa ,
 and
 .Pa ~
 in
 .Cm identity=
 is
 .Ev %USERPROFILE% .
+.El
+.Pp
+Key logins
+.Pq Ar user Ns @ , Fl l , Fl I ,
+the forwarding login and its password prompt work the same in all three.
 .Sh SEE ALSO
 .Xr ssh 1 ,
+.Xr ssh-add 1 ,
+.Xr ssh-agent 1 ,
 .Xr btconsole-access 5 ,
 .Xr btconsole-hosts 5 ,
 .Xr btconsole.conf 5 ,
 .Xr btconsole-devices 8 ,
 .Xr btconsole-serve 8
+.Sh SECURITY CONSIDERATIONS
+.Nm
+is not
+.Xr ssh 1 .
+The session, and every forward, is protected by the Bluetooth link's
+encryption, with the keys from pairing, and by nothing else: no ssh key
+exchange, no ssh encryption, no host key.
+A key login is as strong as the pairing it runs over; the line the client
+prints before the login says how the link is protected.
+.Pp
+Key logins use ssh's public key authentication framework: your keys and agent,
+the user's
+.Pa authorized_keys
+on the box, and ssh's signature format.
+What they add over a password: the private key never leaves this computer,
+and a signature is good only for that box, that purpose and that login, so a
+box that isn't the one you meant learns nothing it can use elsewhere.
+A password, when one is asked, goes to the box as typed.
+.Pp
+There is no
+.Pa known_hosts :
+the client knows the box by its bond and its address.
+The box learns the user name and each public key offered.
+Neither is sent to a serial adapter.
+The project's
+.Pa docs/SECURITY.md
+has the details.

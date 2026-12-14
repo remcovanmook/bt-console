@@ -5,7 +5,8 @@
 //
 // classic= the box's Bluetooth address (RFCOMM, on channel=, 22 by default); le= the ID CoreBluetooth gives
 // it, on this Mac only; profile= a serial adapter's kind; last= the race's last winner (rfcomm, l2cap or
-// gatt), and rfcomm_ms= and l2cap_ms= how long each takes to connect. Keys this doesn't know are kept, and so
+// gatt), and rfcomm_ms= and l2cap_ms= how long each takes to connect; user= and identity=[USER:]FILE (several)
+// who logs in, with which key first (Target.identity(for:)). Keys this doesn't know are kept, and so
 // is a "# comment". Names compare case-insensitively.
 // Also read: lines "name ADDRESS [channel]" here, and ~/.bleconsole/hosts, "name ID [profile]" lines, which
 // is never written. An entry here wins; what it lacks comes from there.

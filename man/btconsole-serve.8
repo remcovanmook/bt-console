@@ -320,7 +320,7 @@ or an option it doesn't know are skipped;
 and the other
 .Cm no-
 options are fine.
-A locked account is refused.
+A locked or expired account is refused.
 .It Pa /etc/dropbear/authorized_keys
 root's keys too, on OpenWrt.
 .It Pa /etc/config/btconsole
@@ -351,4 +351,19 @@ Change a setting while it runs:
 .Xr btconsole-access 5 ,
 .Xr btconsole.conf 5 ,
 .Xr bluetoothd 8 ,
-.Xr btconsole-devices 8
+.Xr btconsole-devices 8 ,
+.Xr sshd 8
+.Sh SECURITY CONSIDERATIONS
+Key logins are not
+.Xr sshd 8 :
+no ssh protocol runs.
+The box checks the users'
+.Pa authorized_keys
+as sshd does and a signature in ssh's format over a fresh challenge; the
+session itself is protected by the Bluetooth link's encryption alone, as strong
+as the pairing.
+.Fl -no-pubkey
+leaves passwords only.
+The project's
+.Pa docs/SECURITY.md
+has the details.

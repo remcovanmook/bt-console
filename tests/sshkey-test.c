@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "clientauth.h"
 #include "sha256.h"
 #include "sshagent.h"
 #include "sshkey.h"
@@ -333,8 +334,34 @@ static void test_keyfiles(void)
 	CHECK(keyfile_load(DIR "nonexistent", &k, &po, why, sizeof(why)) == -1, "no file");
 }
 
+/* The hosts file's identity=[USER:]FILE for a user (clientauth.c). */
+static void test_identity(void)
+{
+	const char *ids[] = { "~/.ssh/any", "root:~/.ssh/root", "ops:/k/ops", "C:\\Users\\k\\id", "/a:b/c" };
+	const char *only[] = { "root:~/.ssh/root", "c:/x" };
+	const char *r;
+
+	r = ca_identity(ids, 5, "root");
+	CHECK(r && !strcmp(r, "~/.ssh/root"), "root: %s", r ? r : "NULL");
+	r = ca_identity(ids, 5, "ops");
+	CHECK(r && !strcmp(r, "/k/ops"), "ops: %s", r ? r : "NULL");
+	r = ca_identity(ids, 5, "kim");
+	CHECK(r && !strcmp(r, "~/.ssh/any"), "kim, the default: %s", r ? r : "NULL");
+	r = ca_identity(ids + 1, 1, "kim");
+	CHECK(!r, "kim, only root's: %s", r ? r : "NULL");
+	r = ca_identity(ids + 3, 2, "C");
+	CHECK(r && !strcmp(r, "C:\\Users\\k\\id"), "a drive letter is a file: %s", r ? r : "NULL");
+	r = ca_identity(only, 2, "c");
+	CHECK(r && !strcmp(r, "c:/x"), "c:/ is a drive: %s", r ? r : "NULL");
+	r = ca_identity(ids + 4, 1, "x");
+	CHECK(r && !strcmp(r, "/a:b/c"), "a ':' in a path: %s", r ? r : "NULL");
+	r = ca_identity(NULL, 0, "root");
+	CHECK(!r, "none");
+}
+
 int main(void)
 {
+	test_identity();
 	test_base64();
 	test_keys();
 	test_authorized_keys();

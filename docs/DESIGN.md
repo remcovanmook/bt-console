@@ -273,6 +273,8 @@ The daemon serves the console over Bluetooth Low Energy too, with the same sessi
 
 ## Key logins
 
+**Not ssh.** No ssh transport runs: the session's confidentiality and integrity are the Bluetooth link's, from pairing. What is borrowed from ssh is its public key authentication framework, so that nothing new needs to be set up: the user's `authorized_keys`, the user's keys and agent, and the SSHSIG signature format. [SECURITY.md](SECURITY.md#key-logins-ssh-keys-not-ssh) has what follows from that.
+
 `src/auth.c` (the box), `src/clientauth.c` (the clients: Linux and Windows, and macOS through a Swift bridging header), `src/sshkey.c` (both). The exchange goes in-band on the console, as `ESC ] btconsole;auth MSG BEL`, and as `auth MSG` lines on the forwards' control channel:
 
 ```
@@ -291,6 +293,7 @@ box:    auth ok [via=forward]                      (forwarding: password, no wro
 - **What is signed:** ssh's SSHSIG over `string "btconsole-auth-v1", string purpose ("console" or "forward"), string nonce, string box address, string user`, in the `btconsole` namespace, by the key or by ssh-agent. Ed25519 with Monocypher, P-256 with micro-ecc (`src/vendor/`), both vendored: the static builds have no OpenSSL. FIDO keys' flags are checked as sshd checks them (`no-touch-required`, `verify-required`).
 - **After a key:** the session execs `login -p -f NAME`. Without one, an explicit user gets `login -p NAME`, a `key` line is refused, `nopasswd` logs in, and an implicit user gets the name prompt as before.
 - **The console and the forwards:** the box's forward login runs in the daemon's event loop; the console's session is a process of its own, forked before that login ends. The daemon keeps a note per control channel in `/run/btconsole/logins` (root's alone; `pending USER` or `in USER`), and a console that would ask a password for the user a control channel of the same device is logging in as waits for it, and goes by it (`auth ok via=forward`). A client that says `forward=1` gets that wait even before its control channel is up (up to 30 s for its note to appear), unless the box forwards nothing.
+- **The clients:** one implementation in C (`src/clientauth.c`, `src/sshagent.c`, `src/sshkey.c`), built into all three; the Mac's Swift calls it through `macos/src/bridge.h`. The agent: `SSH_AUTH_SOCK` on Linux and macOS, the `\\.\pipe\openssh-ssh-agent` pipe on Windows. Key files: OpenSSH's `openssh-key-v1` (unencrypted) and PEM `EC PRIVATE KEY`; an encrypted file only through the agent. The forwarding password is read without echo: termios on Linux, `readpassphrase(3)` on macOS, `ReadConsoleW` with echo off on Windows (the console mode is restored on ^C).
 - **The password for forwarding** is checked in a child: `unix_chkpwd USER nonull` with the password on stdin, as root (`src/passwd.c`), or, without it, `/etc/shadow` with `$6$`, `$5$` and `$1$` (`src/crypt.c`). The child waits 3 s before it says no.
 
 ## Hardware
