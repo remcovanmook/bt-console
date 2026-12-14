@@ -54,4 +54,29 @@ struct esc_track {
 /* 1 if c is part of an escape sequence. */
 int esc_track(struct esc_track *t, uint8_t c);
 
+/*
+ * Keys the far end hasn't answered yet. Typing after a pause can take a second or more to get
+ * through while the Bluetooth link wakes up: the clients change the cursor's shape (DECSCUSR) when
+ * nothing at all has come back PENDING_MS after a key, and put back the far end's own shape with the
+ * first byte that does. Ours goes in only between the far end's characters and sequences.
+ */
+#define PENDING_MS 300
+
+struct out_track {
+	int state;	/* 0: text, 1: after ESC, 2: CSI, 3: a string (OSC, DCS, ...), 4: ESC in one */
+	int utf8;	/* continuation bytes still to come */
+};
+
+/* Follow N bytes of what goes to the terminal. */
+void out_track(struct out_track *t, const uint8_t *p, size_t n);
+/* 1 between characters and sequences */
+int out_between(const struct out_track *t);
+/* C is DECSCUSR (CSI Ps SP q): the shape it sets; else -1 */
+int csi_cursor_shape(const struct csi *c);
+/* The shape for keys pending, where the far end set FAR (0: the terminal's own): a blinking block, or a
+ * blinking underline where FAR is a block. */
+int pending_shape(int far);
+/* The sequence for SHAPE into BUF (8 bytes): its length. Safe in a signal handler. */
+size_t cursor_shape_seq(char *buf, int shape);
+
 #endif

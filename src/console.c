@@ -25,10 +25,34 @@
 static struct termios saved_tio;
 static int tio_saved;
 
+/* Keys the far end hasn't answered yet, in the cursor's shape (term.h). */
+static int pend_on, pend, pend_shown, far_shape;
+static long pend_since;
+static struct out_track out_at;
+
+/* Also from a signal handler. */
+static void cursor_back(void)
+{
+	char seq[8];
+
+	if (pend_shown) {
+		pend_shown = 0;
+		(void)!write(STDOUT_FILENO, seq, cursor_shape_seq(seq, far_shape));
+	}
+}
+
 void restore_tty(void)
 {
+	cursor_back();
 	if (tio_saved)
 		tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved_tio);
+}
+
+/* What goes to the terminal. */
+static void term_out(const void *buf, size_t n)
+{
+	write_all(STDOUT_FILENO, buf, n);
+	out_track(&out_at, buf, n);
 }
 
 /* Killed (kill, the terminal closing): the terminal back as it was first, then the signal's own end. */
@@ -87,6 +111,10 @@ static int client_csi(void *ud, const struct csi *c)
 {
 	struct cterm *t = ud;
 
+	if (csi_cursor_shape(c) >= 0) {	/* the shape to go back to */
+		far_shape = csi_cursor_shape(c);
+		return 0;
+	}
 	if (!c->priv && !c->inter && c->final == 't' && c->nparam == 1 && c->param[0] == 18) {
 		send_size(t->io, 8);
 		return 1;
@@ -132,6 +160,7 @@ int console_loop(const struct console_io *io, const char *no_output_hint)
 		signal(SIGINT, restore_and_die);
 		signal(SIGQUIT, restore_and_die);
 		tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
+		pend_on = isatty(STDOUT_FILENO);
 	}
 	signal(SIGPIPE, SIG_IGN);
 
@@ -153,7 +182,16 @@ int console_loop(const struct console_io *io, const char *no_output_hint)
 		};
 		int more = io->pending && io->pending(io->ud);
 		int wait = more ? 0 : scan.len || (ls.have && !ls.in_report) ? FLUSH_MS : -1, timeout = wait;
-		int nev = ev_fill(p + 3, CONSOLE_EV_MAX, &timeout);
+		int nev;
+
+		if (pend && !pend_shown) {	/* when the cursor would change */
+			long left = PENDING_MS - (now_ms() - pend_since);
+
+			left = left < 0 ? 0 : left;
+			if (timeout < 0 || left < timeout)
+				timeout = (int)left;
+		}
+		nev = ev_fill(p + 3, CONSOLE_EV_MAX, &timeout);
 		long t0 = now_ms();
 		ssize_t n;
 		int r = poll(p, 3 + nev, timeout);
@@ -164,13 +202,23 @@ int console_loop(const struct console_io *io, const char *no_output_hint)
 			break;
 		}
 		ev_dispatch(p + 3, nev);
+		if (pend && !pend_shown && now_ms() - pend_since >= PENDING_MS) {
+			if (out_between(&out_at)) {
+				char seq[8];
+
+				write_all(STDOUT_FILENO, seq, cursor_shape_seq(seq, pending_shape(far_shape)));
+				pend_shown = 1;
+			} else {
+				pend = 0;	/* the far end stopped inside a sequence: leave it */
+			}
+		}
 		if (r == 0 && !more && wait >= 0 && now_ms() - t0 >= wait) {
 			/* an unfinished escape sequence: it wasn't one of ours */
 			n = link_scan_flush(&ls, lbuf);
 			n = csi_feed(&scan, (uint8_t *)lbuf, n, obuf, client_csi, &term);
-			write_all(STDOUT_FILENO, obuf, n);
+			term_out(obuf, n);
 			n = csi_flush(&scan, obuf);
-			write_all(STDOUT_FILENO, obuf, n);
+			term_out(obuf, n);
 			continue;
 		}
 		if (wfd >= 0 && p[2].revents) {
@@ -200,6 +248,8 @@ int console_loop(const struct console_io *io, const char *no_output_hint)
 				memcpy(first + nfirst, buf, take);
 				nfirst += take;
 				received = 1;
+				pend = 0;	/* the keys got through */
+				cursor_back();
 				n = link_scan_feed(&ls, buf, n, lbuf, &found);
 				if (found) {
 					link_news(prog, &console_link, ls.report, &link_shown);
@@ -210,7 +260,7 @@ int console_loop(const struct console_io *io, const char *no_output_hint)
 					link_done = 1;
 				}
 				n = csi_feed(&scan, (uint8_t *)lbuf, n, obuf, client_csi, &term);
-				write_all(STDOUT_FILENO, obuf, n);
+				term_out(obuf, n);
 			}
 		}
 		if (p[0].revents) {
@@ -245,6 +295,10 @@ int console_loop(const struct console_io *io, const char *no_output_hint)
 				out[o++] = c;
 				if (!esc_track(&et, c))
 					at_line_start = (c == '\r' || c == '\n');
+			}
+			if (o && pend_on && !pend) {
+				pend = 1;
+				pend_since = now_ms();
 			}
 			if (o && io->send(io->ud, out, o) < 0)
 				break;

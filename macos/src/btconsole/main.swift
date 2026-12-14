@@ -278,6 +278,7 @@ final class Session {
     var gotData = false, mode2048 = false, flushGeneration = 0
     let linkScanner = LinkScanner(), watch = LinkWatch()
     lazy var scanner = CSIScanner { [unowned self] c in
+        pendingCursor.sequence(c)
         if c.priv == 0 && !c.inter && c.final == UInt8(ascii: "t") && c.params == [18] {
             if let r = sizeReport(8) { DispatchQueue.main.async { self.link.send(r) } }
             return true
@@ -303,6 +304,7 @@ final class Session {
             cfmakeraw(&raw)
             tcsetattr(STDIN_FILENO, TCSANOW, &raw)
             restoreTerminalOnSignals()
+            pendingCursor.enabled = isatty(STDOUT_FILENO) != 0
         }
         if dmesg { link.send(Array("\u{1b}]btconsole;kmsg-replay\u{07}".utf8)) }
         if sendCR { link.send([13]) }
@@ -310,7 +312,7 @@ final class Session {
         winchSource = DispatchSource.makeSignalSource(signal: SIGWINCH, queue: .main)
         winchSource?.setEventHandler { [unowned self] in if mode2048, let r = sizeReport(48) { link.send(r) } }
         winchSource?.resume()
-        startKeyboard(send: { [unowned self] in link.send($0) },
+        startKeyboard(send: { [unowned self] in pendingCursor.keys(); link.send($0) },
                       quit: { [unowned self] in restoreTerminal(); err(verbose >= 1 ? "\r\n[btconsole] closed\r\n" : "\r\n"); end() },
                       // the end of input: what is still queued goes first (--pace can take a while), then a
                       // moment for the rest to go out
@@ -337,6 +339,7 @@ final class Session {
 
     func incoming(_ data: [UInt8]) {
         gotData = true
+        pendingCursor.answered()
         var bytes = data, ended = false
         let seen = endTail + bytes
         if let r = find(Session.endMarker, in: seen) {
@@ -346,7 +349,7 @@ final class Session {
         }
         endTail = Array(seen.suffix(Session.endMarker.count - 1))
         let out = scanner.feed(watch.feed(linkScanner, bytes))
-        if !out.isEmpty { FileHandle.standardOutput.write(Data(out)) }
+        if !out.isEmpty { FileHandle.standardOutput.write(Data(out)); pendingCursor.track(out) }
         if ended { closed(); return }
         if !scanner.buf.isEmpty || linkScanner.holding {   // unfinished: if nothing follows soon, it wasn't one of ours (e.g. a lone ESC)
             flushGeneration += 1
@@ -354,7 +357,7 @@ final class Session {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [unowned self] in
                 guard gen == flushGeneration else { return }
                 let b = scanner.feed(linkScanner.flush()) + scanner.flush()
-                if !b.isEmpty { FileHandle.standardOutput.write(Data(b)) }
+                if !b.isEmpty { FileHandle.standardOutput.write(Data(b)); pendingCursor.track(b) }
             }
         }
     }

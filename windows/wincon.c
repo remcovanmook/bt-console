@@ -5,9 +5,7 @@
  * would send. Terminal size works as in src/term.h: we answer CSI 18 t and send the CSI 48 reports
  * for mode 2048 ourselves.
  *
- * Typing after a pause can take a second or more to reach the far end while the Bluetooth link wakes
- * up. Keys that got no answer yet (nothing at all has come back since) change the cursor's shape
- * after PENDING_MS, back as soon as anything arrives.
+ * Keys the far end hasn't answered yet show in the cursor's shape, as term.h says.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -50,14 +48,13 @@ static int link_shown = -1, link_done;
 static const struct link_info link_local_none = LINK_UNKNOWN;
 
 /* Keys the far end hasn't answered yet: all below under out_lock, which also orders what we write. */
-#define PENDING_MS 300
 static CRITICAL_SECTION out_lock;
 static HANDLE pending_ev;		/* auto-reset: keys went out with nothing pending before */
 static int show_pending;		/* a console with VT output and keyboard input */
 static int pending, pending_shown;
 static ULONGLONG pending_since;
 static int far_shape;			/* the cursor shape the far end last asked for (CSI Ps SP q), 0: the user's */
-static int out_state, out_utf8;		/* where the output stream is: 0, 0 between characters and sequences */
+static struct out_track out_at;		/* where the output stream is */
 static void cursor_shape(int shape);
 
 void wincon_restore(void)
@@ -95,55 +92,18 @@ static void out_raw(const void *buf, size_t n)
 	}
 }
 
-/* Follow the stream far enough to know when a sequence of ours wouldn't land inside one of its. */
-static void out_track(const uint8_t *p, size_t n)
-{
-	for (; n; p++, n--) {
-		uint8_t c = *p;
-
-		switch (out_state) {
-		case 0:		/* text */
-			if (c == 0x1b)
-				out_state = 1, out_utf8 = 0;
-			else if (out_utf8 && (c & 0xc0) == 0x80)
-				out_utf8--;
-			else
-				out_utf8 = c >= 0xf0 && c <= 0xf4 ? 3 : c >= 0xe0 && c <= 0xef ? 2 : c >= 0xc2 && c <= 0xdf;
-			break;
-		case 1:		/* after ESC */
-			out_state = c == '[' ? 2 : c == ']' || c == 'P' || c == '_' || c == '^' || c == 'X' ? 3 :
-				    c >= 0x20 && c <= 0x2f ? 1 : 0;
-			break;
-		case 2:		/* CSI */
-			if (c == 0x1b)
-				out_state = 1;
-			else if (c >= 0x40 && c <= 0x7e)
-				out_state = 0;
-			break;
-		case 3:		/* OSC, DCS and the like, to BEL or ST */
-			if (c == 7)
-				out_state = 0;
-			else if (c == 0x1b)
-				out_state = 4;
-			break;
-		default:	/* ESC inside one */
-			out_state = c == '\\' ? 0 : 3;
-		}
-	}
-}
-
 static void cursor_shape(int shape)
 {
-	char seq[16];
+	char seq[8];
 
-	out_raw(seq, snprintf(seq, sizeof(seq), "\033[%d q", shape));
+	out_raw(seq, cursor_shape_seq(seq, shape));
 }
 
 /* What arrived goes out, under out_lock. */
 static void out_bytes(const void *buf, size_t n)
 {
 	out_raw(buf, n);
-	out_track(buf, n);
+	out_track(&out_at, buf, n);
 }
 
 /* Something arrived: the keys got through. Under out_lock. */
@@ -171,10 +131,9 @@ static DWORD WINAPI pending_thread(void *arg)
 			}
 			age = GetTickCount64() - pending_since;
 			if (age >= PENDING_MS) {
-				if (!out_state && !out_utf8) {	/* else the far end stopped inside a sequence: leave it */
+				if (out_between(&out_at)) {	/* else the far end stopped inside a sequence: leave it */
 					pending_shown = 1;
-					/* a blinking block; a blinking underline where the far end asked for a block */
-					cursor_shape(far_shape == 1 || far_shape == 2 ? 3 : 1);
+					cursor_shape(pending_shape(far_shape));
 				}
 				LeaveCriticalSection(&out_lock);
 				break;
@@ -225,8 +184,8 @@ static void send_size(int report)
 static int client_csi(void *ud, const struct csi *c)
 {
 	(void)ud;
-	if (!c->priv && c->inter && c->final == 'q') {	/* DECSCUSR: the shape to go back to */
-		far_shape = c->nparam ? c->param[0] : 0;
+	if (csi_cursor_shape(c) >= 0) {	/* the shape to go back to */
+		far_shape = csi_cursor_shape(c);
 		return 0;
 	}
 	if (!c->priv && !c->inter && c->final == 't' && c->nparam == 1 && c->param[0] == 18) {

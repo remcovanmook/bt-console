@@ -141,3 +141,63 @@ int csi_has_param(const struct csi *c, int value)
 			return 1;
 	return 0;
 }
+
+void out_track(struct out_track *t, const uint8_t *p, size_t n)
+{
+	for (; n; p++, n--) {
+		uint8_t c = *p;
+
+		switch (t->state) {
+		case 0:
+			if (c == ESC)
+				t->state = 1, t->utf8 = 0;
+			else if (t->utf8 && (c & 0xc0) == 0x80)
+				t->utf8--;
+			else
+				t->utf8 = c >= 0xf0 && c <= 0xf4 ? 3 : c >= 0xe0 && c <= 0xef ? 2 : c >= 0xc2 && c <= 0xdf;
+			break;
+		case 1:
+			t->state = c == '[' ? 2 : c == ']' || c == 'P' || c == '_' || c == '^' || c == 'X' ? 3 :
+				   c >= 0x20 && c <= 0x2f ? 1 : 0;
+			break;
+		case 2:
+			if (c == ESC)
+				t->state = 1;
+			else if (c >= 0x40 && c <= 0x7e)
+				t->state = 0;
+			break;
+		case 3:		/* to BEL or ST */
+			if (c == 7)
+				t->state = 0;
+			else if (c == ESC)
+				t->state = 4;
+			break;
+		default:
+			t->state = c == '\\' ? 0 : 3;
+		}
+	}
+}
+
+int out_between(const struct out_track *t)
+{
+	return !t->state && !t->utf8;
+}
+
+int csi_cursor_shape(const struct csi *c)
+{
+	if (c->priv || !c->inter || c->final != 'q')
+		return -1;
+	return c->nparam && c->param[0] <= 6 ? c->param[0] : 0;
+}
+
+int pending_shape(int far)
+{
+	return far == 1 || far == 2 ? 3 : 1;
+}
+
+size_t cursor_shape_seq(char *buf, int shape)
+{
+	memcpy(buf, "\033[0 q", 5);
+	buf[2] = (char)('0' + (shape >= 0 && shape <= 6 ? shape : 0));
+	return 5;
+}

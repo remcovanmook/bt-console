@@ -100,7 +100,7 @@ btconsole ping nanopi      # is the console there? -c 5 repeats, --all tries eac
 
 Type `~.` at the start of a line to quit. A name is looked up in `~/.btconsole/hosts` (`%USERPROFILE%\.btconsole\hosts` on Windows), among the computer's paired devices, and in an LE scan; one found that way is saved in the hosts file, so it keeps working if the box is renamed.
 
-On Windows, the cursor turns into a blinking block when what you typed hasn't been answered after 0.3 s, typically while the Bluetooth adapter wakes up after a pause. It turns back as soon as anything arrives (also while typing a password, which nothing echoes).
+When what you typed hasn't been answered after 0.3 s, typically while the Bluetooth link wakes up after a pause, the cursor turns into a blinking block (an underline if the box set a block). It turns back as soon as anything arrives; while you type a password, which nothing echoes, it stays a block until the box answers.
 
 **Which transport:** the client tries RFCOMM (Classic Bluetooth) and the box's L2CAP channel (Bluetooth LE) at once, Bluetooth LE first where it has worked before and RFCOMM after a head start of at most 0.75 s, and keeps whichever opens first; the other is closed before anything is sent. The box's GATT service is used only when neither opens. Windows uses RFCOMM, and the service only with `--no-rfcomm` or when it knows no classic address. `--no-rfcomm` and `--no-ble` take one of them out. Without options the client prints only the session and what went wrong; `-v` says what it connected to and over what, `-vv` which attempt started when and why one lost. The hosts file remembers the winner and how long it took, a line per box:
 
