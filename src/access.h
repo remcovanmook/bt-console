@@ -23,6 +23,10 @@ struct access_rule {
 	int prompt;		/* users other than "*": btconsole asks the name, login(1) the password */
 	int sc, mitm;		/* the link must be Secure Connections / authenticated pairing */
 	int nopasswd;		/* the one user, logged in without a password (login -f) */
+	int key;		/* key: its users log in with a key only, never a password */
+	int noconsole;		/* noconsole: forwards only */
+	int nlines;		/* the device's lines that let someone in (it and the others) */
+	int anyforward;		/* one of them has forward= */
 	char users[256];	/* the users field as written ("*", "remco,ops", "*,!root", "-") */
 	char forced[64];	/* one plain name: that user, no name prompt */
 	char command[512];	/* command=: the session command for this device; "" if none */
@@ -30,14 +34,35 @@ struct access_rule {
 	char why[320];		/* denied: why, for the log */
 };
 
-/* The rule for PEER (an address) in FILE. 1: let in (R says how), 0: refused (R->why says why). */
-int access_lookup(const char *file, const char *peer, struct access_rule *r);
+/*
+ * The console line for PEER (an address) in FILE, and USER, the user it logs in as; NULL: not known
+ * yet (the device's first line with a console). 1: let in (R says how; R->nlines > 1: the device
+ * has other lines, so ask the name and look again with it), 0: refused (R->why says why).
+ */
+int access_lookup(const char *file, const char *peer, const char *user, struct access_rule *r);
 
 /*
- * May PEER reach PORT (UDP: 1, TCP: 0) on localhost (forward.c)? 1: yes, R holds its line (for sc
- * and mitm); 0: no, R->why says why. Unlike a session, no file or no forward= means no.
+ * May PEER, logged in as USER (forward.c), reach PORT (UDP: 1, TCP: 0) on localhost? 1: yes, R
+ * holds the user's line (for sc and mitm); 0: no, R->why says why. Unlike a session, no file or
+ * no forward= means no.
  */
-int access_forward(const char *file, const char *peer, int udp, int port, struct access_rule *r);
+int access_forward(const char *file, const char *peer, const char *user, int udp, int port, struct access_rule *r);
+
+/*
+ * Is there anything PEER could forward, before anyone logs in? LOCAL_ONLY: it wants -L and
+ * nothing else, which needs a forward= on one of its lines; -R needs a line that lets someone in.
+ * 1: yes; 0: no, WHY says why.
+ */
+int access_forward_wanted(const char *file, const char *peer, int local_only, char *why, size_t len);
+
+/*
+ * USER's line for PEER, whatever it gives (a console, forwards or both; for the forwarding login).
+ * 1, in R; 0: no line allows USER (R->why).
+ */
+int access_user_line(const char *file, const char *peer, const char *user, struct access_rule *r);
+
+/* The "-" lines with a forward= in FILE: they granted forwards before 0.7, nothing now. */
+int access_old_forwards(const char *file);
 
 /* A forward= list ("22/tcp,51820/udp"): 0 if it is one, -1 if not. */
 int access_valid_forward(const char *list);
@@ -51,12 +76,16 @@ int access_link_ok(const struct access_rule *r, const struct link_info *li, char
 /* A user name we hand to login(1): letters, digits, . _ - (not first), and a final $. */
 int access_valid_user(const char *s);
 
-/* btconsole devices: change the file. USERS "-" denies; OPTIONS as in the file ("sc", "command=...").
- * PEER "*": the line for every other device. 0, or -1 with errno / a message on stderr. */
+/*
+ * btconsole devices: change the file. Sets PEER's line for exactly USERS (added, or replacing the
+ * one with that users field); USERS "-" replaces all its lines. OPTIONS as in the file ("sc",
+ * "command=..."). PEER "*": the lines for every other device. 0, or -1 with errno / a message on
+ * stderr.
+ */
 int access_set(const char *file, const char *peer, const char *users, const char *options);
-int access_unset(const char *file, const char *peer);	/* 1: removed, 0: had none */
+int access_unset(const char *file, const char *peer);	/* all its lines; 1: removed, 0: had none */
 
-/* The users field of PEER's line, for btconsole devices; NULL: none (or no file). */
+/* PEER's lines, for btconsole devices ("remco key sc; ops"); NULL: no file. */
 const char *access_describe(const char *file, const char *peer, char *buf, size_t len);
 
 #endif

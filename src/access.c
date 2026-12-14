@@ -1,37 +1,48 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
- * The access list, /etc/btconsole/access: which paired device gets which console.
+ * The access list, /etc/btconsole/access: which paired device gets which console, as which user.
  *
  * Pairing says a device is who it was when it paired (its address can't be used without the key
- * from that pairing); this says what that device may do. One line per device, the first that
- * matches counts:
+ * from that pairing); this says what that device may do.
  *
  *   # device            users        options
  *   ab:cd:ef:01:23:45   remco,ops
- *   11:22:33:44:55:66   remco        sc
+ *   11:22:33:44:55:66   remco        key sc forward=22/tcp
+ *   11:22:33:44:55:66   ops          sc
  *   22:33:44:55:66:77   *            command=/usr/bin/picocom -b 115200 /dev/ttyUSB0
- *   33:44:55:66:77:88   -            forward=22/tcp,51820/udp
+ *   33:44:55:66:77:88   backup       noconsole forward=22/tcp,51820/udp
  *   *                   *,!root
+ *
+ * Which lines count: the first line that matches the device says whether its address's lines or
+ * the * lines count (a device with lines of its own: those). Among them, the first line that
+ * allows the user is that user's line. Without a user name yet (a client that didn't say one),
+ * the first of them that gives a console.
  *
  * users:
  *   *            anyone: the usual session (a getty), as without the file
  *   a,b          only these: btconsole asks the user name and hands it to login(1)
  *   *,!root      anyone but these
- *   remco        one name: that user, no name prompt, login(1) asks the password
- *   -            no console for this device
+ *   remco        one name: that user, no name prompt (when it's the device's only line), login(1)
+ *                asks the password
+ *   -            no console and no forwards for this device
  * options:
  *   sc           only over a link paired with Secure Connections
  *   mitm         only over a link whose pairing was authenticated (not Just Works)
+ *   key          these users log in with a key only (~/.ssh/authorized_keys), never a password;
+ *                needs users other than *
  *   nopasswd     no password: the device is logged in as its one user (login -f); needs a
  *                single user name
+ *   noconsole    forwards only, no console
  *   forward=22/tcp,51820/udp
- *                the ports on localhost it may reach through a forward (btconsole -L), whatever
- *                its users field says; sc and mitm apply to forwards too
+ *                the ports on localhost these users may reach through a forward (btconsole -L),
+ *                once logged in on the forwarding channel; sc and mitm apply to forwards too
  *   command=...  this device's session runs this instead (the rest of the line; {pty} for the
  *                pty's name); its users field must be *; it goes last
  *
  * No file: every paired device gets in, as before. A file, but no line for the device: refused.
- * Forwards are only what a forward= grants: no file, no line or no forward= means none.
+ * Forwards to the box's ports (-L) are only what a forward= grants: no file, no line or no
+ * forward= means none. A forward= on a "-" line (before 0.7: forwards without a console) grants
+ * nothing now; "USER noconsole forward=..." does that.
  * A file with a line that doesn't parse, or one that can't be read: everyone refused, until it is
  * fixed; a mistake must not let anyone in.
  */
@@ -200,6 +211,10 @@ static int parse_line(char *line, char *dev, size_t devlen, struct access_rule *
 			r->mitm = 1;
 		else if (!strcmp(tok[2], "nopasswd"))
 			r->nopasswd = 1;
+		else if (!strcmp(tok[2], "key"))
+			r->key = 1;
+		else if (!strcmp(tok[2], "noconsole"))
+			r->noconsole = 1;
 		else if (!strncmp(tok[2], "forward=", 8) && !r->forward[0] && !access_valid_forward(tok[2] + 8))
 			snprintf(r->forward, sizeof(r->forward), "%s", tok[2] + 8);
 		else if (!strncmp(tok[2], "forward=", 8)) {
@@ -219,98 +234,250 @@ static int parse_line(char *line, char *dev, size_t devlen, struct access_rule *
 		snprintf(r->why, sizeof(r->why), "command= goes with users *: the command decides who logs in");
 		return -1;
 	}
+	if (r->key && !r->prompt) {
+		snprintf(r->why, sizeof(r->why), "key goes with user names (a key logs in as a user)");
+		return -1;
+	}
+	if (r->key && r->nopasswd) {
+		snprintf(r->why, sizeof(r->why), "key and nopasswd: one or the other");
+		return -1;
+	}
+	if (r->noconsole && (r->deny || r->command[0] || r->nopasswd)) {
+		snprintf(r->why, sizeof(r->why), "noconsole goes with users who log in for forwards, not with -, command= or nopasswd");
+		return -1;
+	}
 	return 1;
 }
 
-/* PEER's line in FILE: 1, in R; 0: none (R->line -1); -1: no file (R->line 0, errno ENOENT) or a
- * file that can't be read or doesn't parse (R->why). */
-static int find_rule(const char *file, const char *peer, struct access_rule *r)
+#define GROUP_MAX	32	/* lines for one device */
+
+/*
+ * The lines that count for PEER in FILE (see the top), in G (*N of them): 1; 0: none (G[0].line
+ * -1, G[0].why); -1: no file (errno ENOENT), or a file that can't be read or doesn't parse
+ * (G[0].why). *OLD: the lines anywhere in the file with a forward= on a "-" line, for the log.
+ */
+static int load_group(const char *file, const char *peer, struct access_rule *g, int *n, int *old)
 {
-	struct access_rule cur, found;
-	char line[1024], dev[24];
-	int n = 0, have = 0, rc;
+	struct access_rule cur;
+	char line[1024], dev[24], group[24] = "";
+	int ln = 0, rc;
 	FILE *f;
 
-	memset(r, 0, sizeof(*r));
-	snprintf(r->users, sizeof(r->users), "*");
+	*n = 0;
+	if (old)
+		*old = 0;
+	memset(&g[0], 0, sizeof(g[0]));
+	snprintf(g[0].users, sizeof(g[0].users), "*");
 	f = fopen(file, "re");
 	if (!f) {
 		int e = errno;
 
-		snprintf(r->why, sizeof(r->why), "%s: %s", file, strerror(e));
+		snprintf(g[0].why, sizeof(g[0].why), "%s: %s", file, strerror(e));
 		errno = e;
 		return -1;
 	}
 	/* The whole file, even after a match: a broken line anywhere refuses everyone. */
 	while (fgets(line, sizeof(line), f)) {
-		n++;
+		ln++;
 		if (!strchr(line, '\n') && !feof(f)) {
-			snprintf(r->why, sizeof(r->why), "%s line %d: too long", file, n);
-			fclose(f);
-			errno = EINVAL;
-			return -1;
+			snprintf(g[0].why, sizeof(g[0].why), "%s line %d: too long (everyone refused until it's fixed)", file, ln);
+			goto bad;
 		}
 		memset(&cur, 0, sizeof(cur));
 		rc = parse_line(line, dev, sizeof(dev), &cur);
 		if (rc < 0) {
-			memset(r, 0, sizeof(*r));
-			snprintf(r->why, sizeof(r->why), "%.150s line %d: %.100s (everyone refused until it's fixed)",
-				 file, n, cur.why);
-			fclose(f);
-			errno = EINVAL;
-			return -1;
+			snprintf(g[0].why, sizeof(g[0].why), "%.150s line %d: %.100s (everyone refused until it's fixed)",
+				 file, ln, cur.why);
+			goto bad;
 		}
-		if (rc == 0 || have)
+		if (rc == 0)
 			continue;
-		if (!strcmp(dev, "*") || !strcasecmp(dev, peer)) {
-			cur.line = n;
-			found = cur;
-			have = 1;
+		if (cur.deny && cur.forward[0] && old)
+			(*old)++;
+		if (!group[0] && (!strcmp(dev, "*") || !strcasecmp(dev, peer)))
+			snprintf(group, sizeof(group), "%s", dev);
+		if (!group[0] || strcasecmp(dev, group))
+			continue;
+		if (*n == GROUP_MAX) {
+			snprintf(g[0].why, sizeof(g[0].why), "%s line %d: more than %d lines for %s (everyone refused until it's fixed)",
+				 file, ln, GROUP_MAX, group);
+			goto bad;
 		}
+		cur.line = ln;
+		g[(*n)++] = cur;
 	}
 	fclose(f);
-	if (!have) {
-		r->line = -1;
-		snprintf(r->why, sizeof(r->why), "not on the access list (%s)", file);
+	if (!*n) {
+		g[0].line = -1;
+		snprintf(g[0].why, sizeof(g[0].why), "not on the access list (%s)", file);
 		return 0;
 	}
-	*r = found;
 	return 1;
+bad:
+	fclose(f);
+	*n = 0;
+	g[0].line = 0;
+	g[0].users[0] = 0;
+	errno = EINVAL;
+	return -1;
 }
 
-int access_lookup(const char *file, const char *peer, struct access_rule *r)
+/* Fill in what R says about the device's other lines, from its group G (N lines). */
+static void group_facts(struct access_rule *r, const struct access_rule *g, int n)
 {
-	int rc = find_rule(file, peer, r);
+	int i;
+
+	r->nlines = r->anyforward = 0;
+	for (i = 0; i < n; i++) {
+		if (g[i].deny)
+			continue;
+		r->nlines++;
+		if (g[i].forward[0])
+			r->anyforward = 1;
+	}
+}
+
+int access_lookup(const char *file, const char *peer, const char *user, struct access_rule *r)
+{
+	struct access_rule g[GROUP_MAX];
+	int n, i, rc = load_group(file, peer, g, &n, NULL);
 
 	if (rc < 0 && errno == ENOENT) {
 		memset(r, 0, sizeof(*r));
 		snprintf(r->users, sizeof(r->users), "*");
+		r->nlines = 1;
 		return 1;		/* no list: as before */
 	}
-	if (rc <= 0)
+	if (rc <= 0) {
+		*r = g[0];
 		return 0;
+	}
+	if (user) {
+		for (i = 0; i < n && !access_user_ok(&g[i], user); i++)
+			;
+		if (i == n) {
+			*r = g[0];
+			r->deny = 1;
+			snprintf(r->why, sizeof(r->why), "user %.32s isn't allowed from this device (%.150s line%s %d%s)",
+				 user, file, n > 1 ? "s" : "", g[0].line, n > 1 ? " on" : "");
+			group_facts(r, g, n);
+			return 0;
+		}
+	} else {
+		/* no name yet: the first line with a console; or the first line, to refuse with */
+		for (i = 0; i < n && (g[i].deny || g[i].noconsole); i++)
+			;
+		if (i == n)
+			i = 0;
+	}
+	*r = g[i];
+	group_facts(r, g, n);
 	if (r->deny) {
 		snprintf(r->why, sizeof(r->why), "refused by %s line %d", file, r->line);
+		return 0;
+	}
+	if (r->noconsole) {
+		snprintf(r->why, sizeof(r->why), "%s line %d gives %s forwards only (noconsole)", file, r->line,
+			 user ? user : "this device");
 		return 0;
 	}
 	return 1;
 }
 
-int access_forward(const char *file, const char *peer, int udp, int port, struct access_rule *r)
+int access_user_line(const char *file, const char *peer, const char *user, struct access_rule *r)
 {
-	int rc = find_rule(file, peer, r);
+	struct access_rule g[GROUP_MAX];
+	int n, i, rc = load_group(file, peer, g, &n, NULL);
 
+	if (rc < 0 && errno == ENOENT) {
+		memset(r, 0, sizeof(*r));
+		snprintf(r->users, sizeof(r->users), "*");
+		r->nlines = 1;
+		return access_valid_user(user);	/* no list: anyone, as for the console */
+	}
+	if (rc <= 0) {
+		*r = g[0];
+		return 0;
+	}
+	for (i = 0; i < n && !access_user_ok(&g[i], user); i++)
+		;
+	if (i == n) {
+		*r = g[0];
+		snprintf(r->why, sizeof(r->why), "user %.32s isn't allowed from this device (%.150s)", user, file);
+		return 0;
+	}
+	*r = g[i];
+	group_facts(r, g, n);
+	return 1;
+}
+
+int access_forward(const char *file, const char *peer, const char *user, int udp, int port, struct access_rule *r)
+{
+	struct access_rule g[GROUP_MAX];
+	int n, i, rc = load_group(file, peer, g, &n, NULL);
+
+	memset(r, 0, sizeof(*r));
 	if (rc < 0 && errno == ENOENT) {
 		snprintf(r->why, sizeof(r->why), "no access list (%s): nothing is forwarded", file);
 		return 0;
 	}
-	if (rc <= 0)
+	if (rc <= 0) {
+		*r = g[0];
 		return 0;
+	}
+	for (i = 0; i < n && !(user && access_user_ok(&g[i], user)); i++)
+		;
+	if (i == n) {
+		*r = g[0];
+		snprintf(r->why, sizeof(r->why), "%s%.32s isn't allowed from this device (%s)", user ? "user " : "no user: ",
+			 user ? user : "not logged in", file);
+		return 0;
+	}
+	*r = g[i];
 	if (!forward_has(r->forward, udp, port)) {
-		snprintf(r->why, sizeof(r->why), "%s line %d doesn't forward %d/%s", file, r->line, port, udp ? "udp" : "tcp");
+		snprintf(r->why, sizeof(r->why), "%s line %d doesn't forward %d/%s for %s", file, r->line, port,
+			 udp ? "udp" : "tcp", user);
 		return 0;
 	}
 	return 1;
+}
+
+int access_forward_wanted(const char *file, const char *peer, int local_only, char *why, size_t len)
+{
+	struct access_rule g[GROUP_MAX], r;
+	int n, rc = load_group(file, peer, g, &n, NULL);
+
+	if (rc < 0 && errno == ENOENT) {
+		if (local_only) {
+			snprintf(why, len, "no access list (%s): nothing is forwarded", file);
+			return 0;
+		}
+		return 1;	/* -R: as before, for any device that may log in */
+	}
+	if (rc <= 0) {
+		snprintf(why, len, "%s", g[0].why);
+		return 0;
+	}
+	memset(&r, 0, sizeof(r));
+	group_facts(&r, g, n);
+	if (!r.nlines) {
+		snprintf(why, len, "refused by %s line %d", file, g[0].line);
+		return 0;
+	}
+	if (local_only && !r.anyforward) {
+		snprintf(why, len, "no forward= for this device in %s", file);
+		return 0;
+	}
+	return 1;
+}
+
+int access_old_forwards(const char *file)
+{
+	struct access_rule g[GROUP_MAX];
+	int n, old = 0;
+
+	load_group(file, "", g, &n, &old);
+	return old;
 }
 
 int access_user_ok(const struct access_rule *r, const char *user)
@@ -347,43 +514,135 @@ int access_link_ok(const struct access_rule *r, const struct link_info *li, char
 	return 1;
 }
 
+/* One line of the device's group, as btconsole devices shows it, appended to BUF. */
+static void describe_line(const struct access_rule *r, char *buf, size_t len)
+{
+	size_t at = strlen(buf);
+
+	if (at >= len)
+		return;
+	if (r->deny)
+		snprintf(buf + at, len - at, "%srefused%s%s%s", at ? "; " : "", r->forward[0] ? " forward=" : "",
+			 r->forward, r->forward[0] ? " (ignored: give it a user and noconsole)" : "");
+	else
+		snprintf(buf + at, len - at, "%s%s%s%s%s%s%s%s%s", at ? "; " : "", r->command[0] ? "command" : r->users,
+			 r->sc ? " sc" : "", r->mitm ? " mitm" : "", r->key ? " key" : "",
+			 r->nopasswd ? " nopasswd" : "", r->noconsole ? " noconsole" : "",
+			 r->forward[0] ? " forward=" : "", r->forward);
+}
+
 const char *access_describe(const char *file, const char *peer, char *buf, size_t len)
 {
-	struct access_rule r;
+	struct access_rule g[GROUP_MAX];
+	int n, i, rc;
 	struct stat st;
-	int ok;
 
 	if (stat(file, &st) < 0 && errno == ENOENT)
 		return NULL;
-	ok = access_lookup(file, peer, &r);
-	if (!ok)
-		snprintf(buf, len, "%s", r.line > 0 ? "no (refused)" : r.line < 0 ? "no (not listed)" : "no (bad file)");
-	else if (r.command[0])
-		snprintf(buf, len, "command%s%s", r.sc ? " sc" : "", r.mitm ? " mitm" : "");
-	else
-		snprintf(buf, len, "%s%s%s%s", r.users, r.sc ? " sc" : "", r.mitm ? " mitm" : "",
-			 r.nopasswd ? " nopasswd" : "");
-	if (r.line > 0 && find_rule(file, peer, &r) == 1 && r.forward[0])
-		snprintf(buf + strlen(buf), len - strlen(buf), " forward=%s", r.forward);
+	rc = load_group(file, peer, g, &n, NULL);
+	buf[0] = 0;
+	if (rc < 0) {
+		snprintf(buf, len, "no (bad file)");
+		return buf;
+	}
+	if (rc == 0) {
+		snprintf(buf, len, "no (not listed)");
+		return buf;
+	}
+	for (i = 0; i < n; i++)
+		describe_line(&g[i], buf, len);
 	return buf;
 }
 
-/* ---- changing the file (btconsole devices allow / deny / forget) ---- */
+/* ---- changing the file (btconsole devices allow / deny / unlist) ---- */
 
-/* Copy FILE to a new one with PEER's line replaced by NEW (NULL: dropped); a new line goes before
- * the "*" line, so that it counts. 1: a line was replaced or dropped. */
-static int rewrite(const char *file, const char *peer, const char *new)
+/* One line of the file, read for rewrite(): what it says, if it parses. */
+struct fline {
+	char *text;
+	int rc;			/* parse_line's */
+	char dev[24];
+	struct access_rule r;
+};
+
+/* Whether a line belongs to PEER: its device, or a line for it that doesn't parse. */
+static int is_peers(const struct fline *l, const char *peer)
 {
-	char tmp[512], line[1024];
-	FILE *in, *out;
-	int fd, done = 0, found = 0;
+	const char *t = l->text + strspn(l->text, " \t");
 
-	snprintf(tmp, sizeof(tmp), "%s.XXXXXX", file);
+	if (l->rc == 1)
+		return !strcasecmp(l->dev, peer);
+	return l->rc < 0 && !strncasecmp(t, peer, strlen(peer));
+}
+
+/*
+ * Copy FILE to a new one with PEER's lines changed: NEW NULL drops them all; NEW with USERS "-"
+ * replaces them all; otherwise NEW replaces the device's line for exactly USERS (and any "-"
+ * line of its), or is added: before the device's first line for * (so that it counts), else after
+ * its last line, else before the "*" lines. 1: a line was replaced or dropped.
+ */
+static int rewrite(const char *file, const char *peer, const char *users, const char *new)
+{
+	char tmp[512], buf[1024];
+	struct fline *l = NULL;
+	FILE *in, *out;
+	int fd, n = 0, i, found = 0, at = -1, last = -1, star = -1, catchall = -1, rc = -1;
+
 	in = fopen(file, "re");
 	if (!in && errno != ENOENT)
 		return -1;
 	if (!in && !new)
 		return 0;
+	while (in && fgets(buf, sizeof(buf), in)) {
+		struct fline *nl = realloc(l, (n + 1) * sizeof(*l));
+		char copy[sizeof(buf)];
+
+		if (!nl)
+			goto out;
+		l = nl;
+		memset(&l[n], 0, sizeof(l[n]));
+		l[n].text = strdup(buf);
+		if (!l[n].text)
+			goto out;
+		snprintf(copy, sizeof(copy), "%s", buf);
+		l[n].rc = parse_line(copy, l[n].dev, sizeof(l[n].dev), &l[n].r);
+		n++;
+	}
+	if (in) {
+		fclose(in);
+		in = NULL;
+	}
+	for (i = 0; i < n; i++) {
+		int mine = is_peers(&l[i], peer);
+
+		if (mine)
+			last = i;
+		if (mine && catchall < 0 && l[i].rc == 1 && !l[i].r.deny && strchr(l[i].r.users, '*'))
+			catchall = i;
+		if (l[i].rc == 1 && !strcmp(l[i].dev, "*") && star < 0)
+			star = i;
+	}
+	/* which of PEER's lines go; where NEW goes */
+	for (i = 0; i < n; i++) {
+		if (!is_peers(&l[i], peer))
+			continue;
+		if (!new || !strcmp(users, "-") || l[i].rc < 0 || l[i].r.deny || !strcmp(l[i].r.users, users)) {
+			if (at < 0 && new && (!strcmp(users, "-") || (l[i].rc == 1 && !strcmp(l[i].r.users, users))))
+				at = i;
+			free(l[i].text);
+			l[i].text = NULL;
+			found = 1;
+		}
+	}
+	if (new && at < 0) {
+		if (catchall >= 0 && !strchr(users, '*'))
+			at = catchall;
+		else if (last >= 0)
+			at = last + 1;
+		else if (strcmp(peer, "*") && star >= 0)
+			at = star;
+		else
+			at = n;
+	}
 	{
 		char dir[512], *slash;
 
@@ -394,50 +653,41 @@ static int rewrite(const char *file, const char *peer, const char *new)
 			mkdir(dir, 0755);
 		}
 	}
+	snprintf(tmp, sizeof(tmp), "%s.XXXXXX", file);
 	fd = mkstemp(tmp);
 	out = fd >= 0 ? fdopen(fd, "w") : NULL;
 	if (!out) {
-		if (in)
-			fclose(in);
-		return -1;
+		if (fd >= 0) {
+			close(fd);
+			unlink(tmp);
+		}
+		goto out;
 	}
-	if (!in)
+	if (!n)
 		fputs("# btconsole access list: which paired device gets which console. See \"btconsole devices --help\".\n"
 		      "# device            users        options\n", out);
-	while (in && fgets(line, sizeof(line), in)) {
-		char copy[sizeof(line)], dev[24];
-		struct access_rule r;
-		int rc;
-
-		memset(&r, 0, sizeof(r));
-		snprintf(copy, sizeof(copy), "%s", line);
-		rc = parse_line(copy, dev, sizeof(dev), &r);
-		if (rc != 0 && !strncasecmp(line + strspn(line, " \t"), peer, strlen(peer)) &&
-		    (rc < 0 || !strcasecmp(dev, peer))) {
-			found = 1;
-			if (new && !done)
-				fputs(new, out);
-			done = 1;
+	for (i = 0; i <= n; i++) {
+		if (i == at)
+			fputs(new, out);
+		if (i == n || !l[i].text)
 			continue;
-		}
-		if (rc == 1 && !strcmp(dev, "*") && new && !done && strcmp(peer, "*")) {
-			fputs(new, out);	/* a device's own line goes before the catch-all */
-			done = 1;
-		}
-		fputs(line, out);
-		if (line[strlen(line) - 1] != '\n')
+		fputs(l[i].text, out);
+		if (l[i].text[strlen(l[i].text) - 1] != '\n')
 			fputc('\n', out);
 	}
-	if (new && !done)
-		fputs(new, out);
-	if (in)
-		fclose(in);
 	fchmod(fileno(out), 0644);
 	if (fclose(out) != 0 || rename(tmp, file) < 0) {
 		unlink(tmp);
-		return -1;
+		goto out;
 	}
-	return found;
+	rc = found;
+out:
+	if (in)
+		fclose(in);
+	for (i = 0; i < n; i++)
+		free(l[i].text);
+	free(l);
+	return rc;
 }
 
 int access_set(const char *file, const char *peer, const char *users, const char *options)
@@ -456,10 +706,10 @@ int access_set(const char *file, const char *peer, const char *users, const char
 		errno = EINVAL;
 		return -1;
 	}
-	return rewrite(file, peer, line) < 0 ? -1 : 0;
+	return rewrite(file, peer, users, line) < 0 ? -1 : 0;
 }
 
 int access_unset(const char *file, const char *peer)
 {
-	return rewrite(file, peer, NULL);
+	return rewrite(file, peer, NULL, NULL);
 }

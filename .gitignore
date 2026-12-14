@@ -13,3 +13,5 @@ release/
 .DS_Store
 /macos/.btconsole-*
 /tests/term-test
+/tests/sshkey-test
+/tests/login-test

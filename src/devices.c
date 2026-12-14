@@ -349,7 +349,7 @@ static int utf8_len(const char *s)
 
 static void print_devices(const struct bt_device *devs, int n)
 {
-	char acc[MAX_DEVICES][64];
+	static char acc[MAX_DEVICES][300];
 	int i, w = 4, list = 0, aw = 6;
 
 	for (i = 0; i < n; i++) {
@@ -376,7 +376,10 @@ static void print_devices(const struct bt_device *devs, int n)
 	if (waiting)
 		printf("(passkey: paired, but enters the enrolment passkey on its first connection)\n");
 	if (list)
-		printf("(access: the users this device may log in as, from %s)\n", ACCESS_FILE);
+		printf("(access: the users this device may log in as, from %s; one per line of it)\n", ACCESS_FILE);
+	if (list && access_old_forwards(ACCESS_FILE))
+		printf("(%s: a forward= on a \"-\" line grants nothing since 0.7: make it \"DEVICE USER noconsole forward=...\";\n"
+		       " a user logs in for forwards)\n", ACCESS_FILE);
 }
 
 static void devices_usage(FILE *f)
@@ -386,10 +389,10 @@ static void devices_usage(FILE *f)
 		"       btconsole devices untrust WHO... | --all       take away trust\n"
 		"       btconsole devices remove [--yes] WHO...        delete the bond: no more console access\n"
 		"       btconsole devices enrol WHO...                 enrol without the passkey\n"
-		"       btconsole devices allow WHO [--users LIST] [--sc] [--mitm] [--nopasswd]\n"
-		"                                   [--forward PORTS] [--command CMD]\n"
+		"       btconsole devices allow WHO [--users LIST] [--key] [--sc] [--mitm] [--nopasswd]\n"
+		"                                   [--noconsole] [--forward PORTS] [--command CMD]\n"
 		"       btconsole devices deny WHO                     no console for it\n"
-		"       btconsole devices unlist WHO                   take its line out of the access list\n"
+		"       btconsole devices unlist WHO                   take its lines out of the access list\n"
 		"\n"
 		"WHO is a number from the list, an address, a name, or a unique part of a name\n"
 		"(3 characters or more). remove asks first when run at a terminal.\n"
@@ -400,15 +403,20 @@ static void devices_usage(FILE *f)
 		"The access list, " ACCESS_FILE ", says which paired device gets which console.\n"
 		"Without it every paired device gets the usual login; with it, only the devices it\n"
 		"lets in. allow, deny and unlist write it; WHO can also be an address of a device that\n"
-		"hasn't paired yet, or \"*\": the line for every device without one of its own.\n"
+		"hasn't paired yet, or \"*\": the lines for every device without lines of its own.\n"
+		"A device can have a line per user: allow sets the line for exactly --users LIST (a\n"
+		"new one, or the one with that list); deny and unlist change all of its lines.\n"
 		"  --users LIST   who it may log in as: * (anyone: the usual login), names (only those;\n"
 		"                 one name: that user, no name prompt), !names (anyone but those),\n"
 		"                 e.g. \"*,!root\". Default *.\n"
+		"  --key          these users log in with a key only (their ~/.ssh/authorized_keys),\n"
+		"                 never a password\n"
 		"  --sc           only over a link paired with Secure Connections\n"
 		"  --mitm         only over a link with authenticated pairing (not Just Works)\n"
 		"  --nopasswd     logged in as its one user (--users NAME) without a password\n"
-		"  --forward PORTS  the ports on this machine's localhost it may reach with btconsole -L,\n"
-		"                 e.g. 22/tcp,51820/udp (--users - for forwards and no login)\n"
+		"  --noconsole    forwards only, no console\n"
+		"  --forward PORTS  the ports on this machine's localhost these users may reach with\n"
+		"                 btconsole -L, e.g. 22/tcp,51820/udp, once logged in (key or password)\n"
 		"  --command CMD  its sessions run CMD (one argument; {pty} for the pty) instead of a login\n");
 }
 
@@ -419,7 +427,8 @@ static int access_main(const char *cmd, int argc, char **argv, const char *adapt
 	const char *users = "*", *command = NULL, *forward = NULL;
 	char options[600] = "", *who[MAX_DEVICES];
 	sd_bus *bus = NULL;
-	int i, n = -1, r, rc = 0, nwho = 0, sc = 0, mitm = 0, nopasswd = 0, allow = !strcmp(cmd, "allow");
+	int i, n = -1, r, rc = 0, nwho = 0, sc = 0, mitm = 0, nopasswd = 0, key = 0, noconsole = 0;
+	int allow = !strcmp(cmd, "allow");
 
 	for (i = 0; i < argc; i++) {
 		if (allow && !strcmp(argv[i], "--users") && i + 1 < argc)
@@ -434,6 +443,10 @@ static int access_main(const char *cmd, int argc, char **argv, const char *adapt
 			mitm = 1;
 		else if (allow && !strcmp(argv[i], "--nopasswd"))
 			nopasswd = 1;
+		else if (allow && !strcmp(argv[i], "--key"))
+			key = 1;
+		else if (allow && !strcmp(argv[i], "--noconsole"))
+			noconsole = 1;
 		else if (argv[i][0] == '-' && argv[i][1]) {
 			devices_usage(stderr);
 			return 2;
@@ -449,8 +462,8 @@ static int access_main(const char *cmd, int argc, char **argv, const char *adapt
 		return 2;
 	}
 	/* in the file's order: flags, forward=, then command=, which takes the rest of the line */
-	snprintf(options, sizeof(options), "%s%s%s%s%s", sc ? " sc" : "", mitm ? " mitm" : "", nopasswd ? " nopasswd" : "",
-		 forward ? " forward=" : "", forward ? forward : "");
+	snprintf(options, sizeof(options), "%s%s%s%s%s%s%s", sc ? " sc" : "", mitm ? " mitm" : "", key ? " key" : "",
+		 nopasswd ? " nopasswd" : "", noconsole ? " noconsole" : "", forward ? " forward=" : "", forward ? forward : "");
 	memmove(options, options + (options[0] == ' '), strlen(options));
 	if (command)
 		snprintf(options + strlen(options), sizeof(options) - strlen(options), "%scommand=", options[0] ? " " : "");
@@ -507,18 +520,21 @@ static int access_main(const char *cmd, int argc, char **argv, const char *adapt
 			continue;
 		}
 		if (forward)
-			printf("%s: may reach %s on localhost%s%s\n", name, forward, sc || mitm ? ", only with " : "",
+			printf("%s: %s%s may reach %s on localhost%s%s\n", name, !strcmp(users, "*") ? "anyone" : users,
+			       key ? " (with a key)" : "", forward, sc || mitm ? ", only with " : "",
 			       sc || mitm ? (sc && mitm ? "sc mitm" : sc ? "sc" : "mitm") : "");
 		if (!allow || !strcmp(users, "-"))
-			printf("%s: no console\n", name);
+			printf("%s: no console, no forwards\n", name);
+		else if (noconsole)
+			printf("%s: no console for %s\n", name, users);
 		else if (command)
 			printf("%s: runs %s%s%s\n", name, command, sc || mitm ? ", only with " : "", options[0] && (sc || mitm) ? (sc && mitm ? "sc mitm" : sc ? "sc" : "mitm") : "");
 		else if (nopasswd)
 			printf("%s: logged in as %s without a password%s%s\n", name, users, sc || mitm ? ", only with " : "",
 			       sc || mitm ? (sc && mitm ? "sc mitm" : sc ? "sc" : "mitm") : "");
 		else
-			printf("%s: %s%s%s%s\n", name, !strcmp(users, "*") ? "the usual login" : "may log in as ",
-			       !strcmp(users, "*") ? "" : users, sc || mitm ? ", only with " : "",
+			printf("%s: %s%s%s%s%s\n", name, !strcmp(users, "*") ? "the usual login" : "may log in as ",
+			       !strcmp(users, "*") ? "" : users, key ? ", with a key only" : "", sc || mitm ? ", only with " : "",
 			       sc || mitm ? (sc && mitm ? "sc mitm" : sc ? "sc" : "mitm") : "");
 	}
 	sd_bus_unref(bus);

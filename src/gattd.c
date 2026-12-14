@@ -359,7 +359,7 @@ static void start_session(struct conn *c)
 		return;
 	str2ba(c->peer, &pa);
 	link_describe(link, sizeof(link), opt.storage, own_index, &own_addr, &pa, -1, c->fd);
-	pid = session_start(sp[0], c->peer, link, T_SERVICE);
+	pid = session_start(sp[0], c->peer, &own_addr, link, T_SERVICE);
 	close(sp[0]);
 	if (pid < 0) {
 		close(sp[1]);

@@ -101,6 +101,12 @@ static int parse_line(char *line, int old, struct host *h, char *comment, size_t
 				put_le(h, v);
 			else if (k == 7 && !strncmp(tok, "profile", k))
 				snprintf(h->profile, sizeof(h->profile), "%s", v);
+			else if (k == 4 && !strncmp(tok, "user", k) && strlen(v) < sizeof(h->user))
+				snprintf(h->user, sizeof(h->user), "%s", v);
+			else if (k == 8 && !strncmp(tok, "identity", k) && strlen(v) < sizeof(h->identity))
+				snprintf(h->identity, sizeof(h->identity), "%s", v);
+			else if (k == 3 && !strncmp(tok, "box", k) && !strcmp(v, "btconsole"))
+				h->box = 1;
 			else if (k == 4 && !strncmp(tok, "last", k))
 				snprintf(h->last, sizeof(h->last), "%s", v);
 			else if (k == 9 && !strncmp(tok, "rfcomm_ms", k))
@@ -242,6 +248,12 @@ static void format(char *out, size_t len, const struct host *h, const char *comm
 		ADD(" le=%s%s", h->le, h->le_random == 1 ? "/random" : h->le_random == 0 ? "/public" : "");
 	if (h->profile[0])
 		ADD(" profile=%s", h->profile);
+	if (h->user[0])
+		ADD(" user=%s", h->user);
+	if (h->identity[0])
+		ADD(" identity=%s", h->identity);
+	if (h->box)
+		ADD(" box=btconsole");
 	if (h->last[0])
 		ADD(" last=%s", h->last);
 	if (h->rfcomm_ms > 0)
@@ -278,6 +290,7 @@ int hosts_save(const char *path, const struct host *h)
 		fputs("# btconsole hosts: name  key=value ...\n"
 		      "#   classic=ADDRESS channel=N   RFCOMM;  le=ADDRESS/public|random   Bluetooth LE\n"
 		      "#   profile=NAME   a BLE serial adapter's kind (btconsole --profiles)\n"
+		      "#   user=NAME identity=FILE   who logs in, with which key first (as ssh's User, IdentityFile)\n"
 		      "# \"btconsole NAME\" connects to it. Names found among the paired devices or in a scan are\n"
 		      "# added here, and what was learned connecting (last=, *_ms) is kept up to date.\n", out);
 	while (in && fgets(line, sizeof(line), in)) {

@@ -124,6 +124,24 @@ If the console doesn't answer, an SDP query says whether the box itself is there
 
 **Nothing appears before the connection closes:** the box refused you, usually because this computer isn't paired with it. The box's log says why: `journalctl -u btconsole`, or `logread` on OpenWrt.
 
+## Keys
+
+The box takes your ssh keys, as sshd does: a key in the user's `~/.ssh/authorized_keys` on the box logs that user in without a password.
+
+```bash
+btconsole kim@nanopi              # as kim; or -l kim
+btconsole nanopi                  # as your own user name, as ssh does
+btconsole -I ~/.ssh/lab_ed25519 nanopi   # offer this key first
+```
+
+- **Which keys:** `-I FILE` (or the hosts file's `identity=`) first, then ssh-agent's, then `~/.ssh/id_ed25519` and `~/.ssh/id_ecdsa`. Ed25519 and ECDSA P-256, and their FIDO (`sk-`) forms through the agent; RSA keys aren't offered. An encrypted key file works through the agent (`ssh-add` it); without one the client says so if no other key works.
+- **No key works:** a user you named (`kim@`, `-l`, `user=`) gets the box's password prompt for that user; with no user named, the box asks the name as before. A user whose access-list line says `key` is refused instead ([Access list](#access-list)).
+- **The hosts file** keeps a box's user and key: `nanopi classic=... user=kim identity=~/.ssh/lab_ed25519`.
+- **The client asks, the box answers.** The client's first bytes name the user and a key; the box answers with a challenge only for a key that would log in, so a FIDO key or a confirming agent is asked only for a signature that counts. The signature covers the box's address, the purpose and a fresh nonce, and is an ssh signature in its own namespace (`btconsole`), so it can't be replayed elsewhere, nor an ssh login's here. A box before 0.7 never sees it: its getty discards it.
+- **The client goes by the box's report** to tell a btconsole box from a serial adapter, which must not be sent anything: over the box's LE channel it knows; over RFCOMM or GATT, once the box has sent its link report on an earlier connection (`box=btconsole` in the hosts file), or when you named a user.
+- **On the box:** sshd's rules for `authorized_keys`: the file, `~/.ssh` and the home directory must belong to the user (or root) and not be writable by others; lines with `command=`, `from=`, `principals=`, `cert-authority` or `expiry-time=` are skipped, since btconsole can't honour them; a locked account (`!` in `/etc/shadow`) is refused. For root on OpenWrt, `/etc/dropbear/authorized_keys` counts too. `btconsole serve --no-pubkey` turns keys off.
+- **The box's log names the key:** `logged in as kim with ED25519 key SHA256:... (/home/kim/.ssh/authorized_keys:3; access list line 2)`; `-v` on the client says which key it used.
+
 ## Bluetooth Low Energy
 
 The box offers the same console over BLE, for clients without RFCOMM such as iPhones, and `btconsole` prefers it where it has worked before (see [Connect](#connect)). `btconsole` is also a terminal on BLE serial adapters (Airconsole LE, HM-10, anything with a Nordic UART Service).
@@ -157,6 +175,8 @@ laptop$ ssh -p 2222 kim@localhost                                 # in another t
 ```
 
 The forwards end with the console (`~.`, or logging out). `-N` gives the forwards without a console, until `^C`. `-L 0:22` takes a free local port, and says which.
+
+**Forwarding logs in,** as the console does: with a [key](#keys), or else the user's password, which the client asks for (`kim@nanopi's password (for forwarding):`) before the console starts. The console then goes by that login and asks nothing more. The ports are per user: `forward=` on the line the user logs in by.
 
 `btconsole -R 3128 nanopi` is the other way round: port 3128 on the box's localhost reaches port 3128 on the laptop's, so that a package manager on a box without a network can fetch through a proxy on the laptop (`http_proxy=http://127.0.0.1:3128`). TCP only, ports 1024 and up, and if the port is in use on the box, `btconsole` says so and exits.
 
@@ -220,7 +240,7 @@ Compare it with a serial console: a serial port gives a login prompt to anyone w
 
 - **Closed by default:** outside pairing mode the box doesn't show up in scans and accepts no new pairings. A device needs a bond made while pairing mode was open, which takes an administrator or someone pressing the box's button.
 - **Encrypted:** the keys come from the pairing. With Secure Connections, recording the pairing or the session gives a listener nothing; see [Encryption](#encryption) for when that isn't so, and how you can tell.
-- **Then the password:** every session starts at the system's own `login:`. An optional [enrolment passkey](#enrolment-passkey) adds a gate before it, and an optional [access list](#access-list) says which device may log in as whom.
+- **Then a key or the password:** every session logs in, with an ssh [key](#keys) from the user's `authorized_keys` or at the system's own `login:`. An optional [enrolment passkey](#enrolment-passkey) adds a gate before it, and an optional [access list](#access-list) says which device may log in as whom, and who must use a key.
 - **The weak moment is pairing:** the box has no screen to confirm a code on, so the pairing itself isn't authenticated. An attacker in radio range who actively interferes during the 2 minutes you open could get in the middle. Open pairing mode when you mean to pair, and check `btconsole devices` afterwards.
 - **A forgotten session stays logged in** until the link drops. Set `--idle-timeout` to log it out after a while without input.
 - **`--kmsg` shows the kernel log before login.** With it on, every paired (and, with a passkey, enrolled) device sees the kernel log without a password, as anyone at a serial console with `console=ttyS0` does. The log can name devices, addresses, users of failed logins and processes. Off by default; turn it on for a box whose kernel log you would show anyone who can pair.
@@ -308,20 +328,24 @@ Without one, every paired device gets the same `login:` prompt. The access list,
 $ sudo btconsole devices allow "Kim's MacBook" --users kim,ops    # only these; root isn't one
 $ sudo btconsole devices allow 11:22:33:44:55:66 --users remco --sc  # remco, no name prompt; Secure Connections only
 $ sudo btconsole devices allow my-phone --users remco --nopasswd --sc  # remco, no password either
+$ sudo btconsole devices allow laptop --users remco --key --sc   # remco, with a key and never a password
+$ sudo btconsole devices allow laptop --users ops                # and ops on the same device, with a password
+$ sudo btconsole devices allow laptop --users backup --noconsole --forward 22/tcp  # forwards only
 $ sudo btconsole devices allow lab-tablet --command "/usr/bin/picocom -b 115200 /dev/ttyUSB0"
 $ sudo btconsole devices deny old-laptop
 $ sudo btconsole devices allow "*" --users "*,!root"   # every other device: anyone but root
 $ btconsole devices                                    # the access column shows each device's line
 ```
 
-It's a plain file, one line per device, and the first line that matches counts:
+It's a plain file. A device may have several lines, one per set of users; the device's own lines count if it has any, else the `*` lines, and among those the first line that allows the user:
 
 ```
 # device            users        options
 AB:CD:EF:01:23:45   kim,ops
-11:22:33:44:55:66   remco        sc
+11:22:33:44:55:66   remco        key sc forward=22/tcp
+11:22:33:44:55:66   ops          sc
 22:33:44:55:66:77   *            command=/usr/bin/picocom -b 115200 /dev/ttyUSB0
-33:44:55:66:77:88   -            forward=22/tcp,51820/udp
+33:44:55:66:77:88   backup       noconsole forward=22/tcp,51820/udp
 *                   *,!root
 ```
 
@@ -334,8 +358,10 @@ AB:CD:EF:01:23:45   kim,ops
 - **options:**
   - `sc`: only over a link paired with Secure Connections;
   - `mitm`: only over a link whose pairing was authenticated (a passkey or a comparison, not Just Works);
+  - `key`: these users log in with a [key](#keys) only, never a password, on the console and for forwarding. Not with `*` or `nopasswd`;
   - `nopasswd`: no password: the device is logged in as its one user straight away (`login -f`, as a getty's autologin). Only with a single user name. The device is then the only key, so keep it to devices you'd trust with that account unlocked, and consider `sc` with it;
-  - `forward=22/tcp,51820/udp`: the ports on the box's localhost this device may reach with `btconsole -L` ([Port forwarding](#port-forwarding)), whatever its users field says; `sc` and `mitm` apply to them too. Without it, none;
+  - `noconsole`: no console for these users, only their forwards;
+  - `forward=22/tcp,51820/udp`: the ports on the box's localhost these users may reach with `btconsole -L` once logged in ([Port forwarding](#port-forwarding)); `sc` and `mitm` apply to them too. Without it, none;
   - `command=`: this device's sessions run that command instead, the rest of the line, split at spaces. Its users field is `*`: the command decides who gets in. It goes last.
 - **No file:** every paired device gets in.
 - **A file, but no line for the device** (and no `*` line): refused. Pairing mode on its own then gives a new device nothing; an administrator has to allow it.
@@ -343,8 +369,9 @@ AB:CD:EF:01:23:45   kim,ops
 - **Changes count from the next connection;** nothing needs restarting. `btconsole devices remove` takes a device's line out with its pairing; `btconsole devices unlist` takes out only the line.
 - **The same list** counts on every transport: RFCOMM, the L2CAP channel and the BLE service.
 - **Forwards are only what `forward=` gives:** no file, no line for the device, or a line without it means none.
+- **Before 0.7, `forward=` went with the device,** on a line such as `33:44:55:66:77:88  -  forward=22/tcp`. Forwarding logs in now, so such a line gives nothing; make it `33:44:55:66:77:88  kim  noconsole forward=22/tcp`, for the user who forwards. `btconsole devices` and the box's log point out the old form.
 - **User names need a login.** Lines with names need sessions that run the system's login (no command after `--` on `btconsole serve`), and `login` installed; otherwise the device is refused, and the log says why. On OpenWrt that means busybox's `login`, not the root shell `login.sh` gives.
-- **Order of the gates:** the access list first, then the [enrolment passkey](#enrolment-passkey), then the password.
+- **Order of the gates:** the access list first, then the [enrolment passkey](#enrolment-passkey), then the key or the password.
 
 [docs/SECURITY.md](docs/SECURITY.md) covers the details: known Bluetooth attacks, range, and what "trusted" means.
 

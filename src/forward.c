@@ -62,18 +62,25 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <dirent.h>
+#include <sys/stat.h>
 #include <termios.h>
 #include <unistd.h>
 
 #include "access.h"
 #include "adapter.h"
+#include "auth.h"
+#include "clientauth.h"
+#include "console.h"
 #include "bt.h"
 #include "daemon.h"
 #include "ev.h"
 #include "forward.h"
 #include "link.h"
 #include "own.h"
+#include "passwd.h"
 #include "peers.h"
+#include "session.h"
 #include "util.h"
 
 #define SOL_L2CAP		6
@@ -95,13 +102,15 @@ struct l2cap_options {
 #define CTL_MAX		16		/* the box: control channels at once */
 #define Q_MAX		(256 * 1024)	/* a queue's bytes, before reading stops (or UDP drops) */
 #define Q_HARD		(4 << 20)	/* from a basic-mode channel: the most we hold */
-#define LINE_MAX	128
+#define LINE_MAX	1024		/* an auth line with a key or a signature is the longest */
 #define PING_MS		15000		/* the box's "ping" on each control channel */
 #define DEAD_MS		40000		/* a control channel this long silent is gone */
 #define RC_SNDBUF	(16 * 1024)	/* an RFCOMM data channel's send buffer, on the box */
 #define REQ_MS		10000		/* for an answer, and for a new data channel to come */
 #define UDP_IDLE_MS	(5 * 60 * 1000)
 #define RL_MAX		32		/* the box: -R listeners at once */
+#define LOGIN_MS	120000		/* the box: for the login, from the channel opening (sshd's LoginGraceTime) */
+#define PW_TRIES	3		/* the box: passwords, before it gives up */
 
 struct queue {
 	uint8_t *b;
@@ -122,6 +131,9 @@ struct listener {		/* the client's, on 127.0.0.1 */
 	struct forward_spec spec;
 };
 
+/* The box's side of the login on a control channel (see "The login" at the top). */
+enum login { LG_START, LG_KEYS, LG_PASSWORD, LG_CHECKING, LG_IN, LG_REFUSED };
+
 struct ctl {			/* a control channel */
 	int used, fd, rfcomm, le, counted;
 	int dead;		/* it said something that isn't ours: close it */
@@ -130,6 +142,13 @@ struct ctl {			/* a control channel */
 	char line[LINE_MAX];
 	size_t linelen;
 	long started, heard;	/* heard: its last line */
+	/* the box: the login */
+	enum login login;
+	int want_l, want_r;	/* what the client said it wants: -L, -R */
+	int line_no;		/* the user's access list line */
+	int pw_tries, pw_fd;	/* pw_fd: the password check's answer, while it runs */
+	pid_t pw_pid;
+	struct auth a;
 };
 
 struct fwd {
@@ -919,7 +938,7 @@ static int conn_open(struct fwd *c, struct ctl *k, int udp, int port, char *why,
 
 	c->udp = udp;
 	c->port = port;
-	if (!access_forward(ACCESS_FILE, k->peer, udp, port, &r)) {
+	if (!access_forward(ACCESS_FILE, k->peer, k->a.user, udp, port, &r)) {
 		snprintf(why, len, "%s", r.why);
 		return -1;
 	}
@@ -1259,6 +1278,314 @@ static void incoming_answer(struct ctl *k, int num, const char *why)
 }
 
 /* A line from a client. */
+/* ---- the box: the login on the control channel ---- */
+
+/* The box's address, as the client connected to it: what a key login signs. */
+static const char *box_addr(const struct ctl *k)
+{
+	static char a[18];
+
+	ba2str(&k->la, a);
+	return a;
+}
+
+/*
+ * The logins, for the console (forward_logged_in()): a file per control channel that has one
+ * under way or done, in a directory beside the control socket, root's alone. The console's
+ * session is a process of its own, forked before this login ends.
+ */
+static void notes_dir(char *out, size_t len)
+{
+	char *slash;
+
+	snprintf(out, len, "%s", control_path(opt.control));
+	slash = strrchr(out, '/');
+	if (slash)
+		*slash = 0;
+	snprintf(out + strlen(out), len - strlen(out), "/logins");
+}
+
+static void note_path(const struct ctl *k, char *out, size_t len)
+{
+	char dir[200];
+
+	notes_dir(dir, sizeof(dir));
+	snprintf(out, len, "%s/%s.%d", dir, k->peer, (int)(k - ctls));
+}
+
+/* STATE: "pending" or "in"; NULL: gone. */
+static void login_note(const struct ctl *k, const char *state)
+{
+	char path[260], tmp[270];
+	FILE *f;
+
+	note_path(k, path, sizeof(path));
+	if (!state) {
+		unlink(path);
+		return;
+	}
+	snprintf(tmp, sizeof(tmp), "%s.new", path);
+	f = fopen(tmp, "we");
+	if (!f)
+		return;
+	fprintf(f, "%s %s\n", state, k->a.user);
+	if (fclose(f) == 0)
+		rename(tmp, path);
+	else
+		unlink(tmp);
+}
+
+/* At the start: an empty directory (what a daemon before left there is no login now). */
+static void notes_clear(void)
+{
+	char dir[200], path[520];
+	struct dirent *e;
+	DIR *d;
+
+	notes_dir(dir, sizeof(dir));
+	mkdir(dir, 0700);
+	chmod(dir, 0700);
+	d = opendir(dir);
+	while (d && (e = readdir(d)))
+		if (e->d_name[0] != '.') {
+			snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
+			unlink(path);
+		}
+	if (d)
+		closedir(d);
+}
+
+int forward_logged_in(const char *peer, const char *user, long wait_ms)
+{
+	long end = now_ms() + wait_ms;
+	char dir[200], path[520], line[100], state[10], who[40];
+	size_t plen = strlen(peer);
+	struct dirent *e;
+	struct stat st;
+	DIR *d;
+	FILE *f;
+	int pending;
+
+	notes_dir(dir, sizeof(dir));
+	if (stat(dir, &st) < 0 || st.st_uid != 0 || (st.st_mode & 077))
+		return 0;	/* not the daemon's own */
+	for (;;) {
+		pending = 0;
+		d = opendir(dir);
+		while (d && (e = readdir(d))) {
+			if (strncmp(e->d_name, peer, plen) || e->d_name[plen] != '.' || strstr(e->d_name, ".new"))
+				continue;
+			snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
+			f = fopen(path, "re");
+			if (!f)
+				continue;
+			if (fgets(line, sizeof(line), f) && sscanf(line, "%9s %39s", state, who) == 2 && !strcmp(who, user)) {
+				if (!strcmp(state, "in")) {
+					fclose(f);
+					closedir(d);
+					return 1;
+				}
+				pending = 1;
+			}
+			fclose(f);
+		}
+		if (d)
+			closedir(d);
+		if (!pending || now_ms() >= end)
+			return 0;
+		usleep(300 * 1000);
+	}
+}
+
+/* Refused: tell the client (MSG) and the log (WHY); the client hangs up, or ping_tick() closes it. */
+static void login_refuse(struct ctl *k, const char *why, const char *msg)
+{
+	login_note(k, NULL);
+	logmsg("%s: forward: refused: %s", k->peer, why);
+	ctl_send(k, "auth refused %s", msg);
+	k->login = LG_REFUSED;
+}
+
+/* No key (more) from the client: a password, if the user's line allows one. */
+static void login_password(struct ctl *k)
+{
+	struct access_rule ur;
+	char why[400];
+
+	if (!k->a.user[0]) {
+		login_refuse(k, "no user", "no user");
+		return;
+	}
+	if (!access_user_line(ACCESS_FILE, k->peer, k->a.user, &ur)) {
+		login_refuse(k, ur.why, "not allowed");
+		return;
+	}
+	if (ur.key) {
+		snprintf(why, sizeof(why), "user %s logs in with a key only (access list line %d), and no key of the client's did",
+			 k->a.user, ur.line);
+		login_refuse(k, why, "this user logs in with a key only");
+		return;
+	}
+	k->line_no = ur.line;
+	k->login = LG_PASSWORD;
+	ctl_send(k, "auth password");
+}
+
+static void logged_in(struct ctl *k, const char *how)
+{
+	k->login = LG_IN;
+	login_note(k, "in");
+	logmsg("%s: forward: logged in as %s %s (access list line %d)", k->peer, k->a.user, how, k->line_no);
+	ctl_send(k, "auth ok");
+}
+
+/* The password check's answer (passwd.c): one byte, and why. */
+static void on_pw(int fd, short revents, void *ud)
+{
+	struct ctl *k = ud;
+	char buf[400];
+	ssize_t n = read(fd, buf, sizeof(buf) - 1);
+
+	if (n < 0 && (errno == EAGAIN || errno == EINTR))
+		return;
+	ev_del(fd);
+	close(fd);
+	k->pw_fd = -1;
+	k->pw_pid = 0;
+	buf[n > 0 ? n : 0] = 0;
+	if (n > 0 && buf[0] == '1') {
+		logged_in(k, "with a password");
+		return;
+	}
+	logmsg("%s: forward: %s", k->peer, n > 1 ? buf + 1 : "the password check failed");
+	if (++k->pw_tries >= PW_TRIES || (n > 0 && buf[0] == '-')) {
+		login_refuse(k, k->pw_tries >= PW_TRIES ? "3 wrong passwords" : "the password can't be checked",
+			     "wrong password");
+		return;
+	}
+	k->login = LG_PASSWORD;
+	ctl_send(k, "auth no wrong password");
+}
+
+/* A key the client offers: a challenge if it would log in, else no. */
+static void login_key(struct ctl *k)
+{
+	struct access_rule ur;
+	char why[400], reply[200], desc[120];
+	int ok = pubkey_enabled;
+
+	if (!ok)
+		snprintf(why, sizeof(why), "keys are off (--no-pubkey)");
+	else if (!(ok = access_user_line(ACCESS_FILE, k->peer, k->a.user, &ur)))
+		snprintf(why, sizeof(why), "%s", ur.why);
+	if (ok)
+		ok = auth_key_allowed(&k->a, why, sizeof(why));
+	if (ok) {
+		k->line_no = ur.line;
+		auth_challenge(&k->a, box_addr(k), reply, sizeof(reply));
+		ctl_send(k, "auth %s", reply);
+		return;
+	}
+	auth_describe(&k->a, desc, sizeof(desc));
+	logmsg("%s: forward: %s for %s won't do: %s", k->peer, desc, k->a.user, why);
+	ctl_send(k, "auth no");
+}
+
+/* A line before the login is done: "auth ...", or what can't be had yet. */
+static void ctl_login(struct ctl *k, const char *line)
+{
+	const char *msg = line + 5;
+	char why[400], want[8], desc[120];
+	unsigned id;
+	int r;
+
+	if (!strcmp(line, "pong") || k->login == LG_REFUSED)
+		return;
+	if (sscanf(line, "open %u", &id) == 1 || sscanf(line, "listen %u", &id) == 1) {
+		ctl_send(k, "no %u not logged in", id);	/* a client from before 0.7 */
+		if (k->login == LG_START)
+			logmsg("%s: forward: refused: a client that doesn't log in (before 0.7)", k->peer);
+		return;
+	}
+	if (strncmp(line, "auth ", 5)) {
+		logmsg("%s: forward: a line that isn't ours (\"%.40s\"): closed", k->peer, line);
+		k->dead = 1;
+		return;
+	}
+	switch (k->login) {
+	case LG_START:
+		if (!auth_field(msg, "want", want, sizeof(want)) || !want[0] || strspn(want, "LR") != strlen(want)) {
+			login_refuse(k, "no want= in its first line", "say what you want (want=L, R or LR)");
+			return;
+		}
+		k->want_l = !!strchr(want, 'L');
+		k->want_r = !!strchr(want, 'R');
+		if (!access_forward_wanted(ACCESS_FILE, k->peer, k->want_l && !k->want_r, why, sizeof(why))) {
+			login_refuse(k, why, "nothing to forward for this device");
+			return;
+		}
+		k->login = LG_KEYS;
+		if (auth_field(msg, "user", why, sizeof(why)) && access_valid_user(why)) {
+			snprintf(k->a.user, sizeof(k->a.user), "%.32s", why);
+			login_note(k, "pending");	/* a console beside it waits for this login */
+		}
+		/* FALLTHROUGH: the first line is an offer too */
+		__attribute__((fallthrough));
+	case LG_KEYS:
+		if (!strncmp(msg, "sig=", 4)) {
+			auth_describe(&k->a, desc, sizeof(desc));
+			if (auth_check(&k->a, "forward", box_addr(k), msg + 4, why, sizeof(why))) {
+				char how[sizeof(desc) + sizeof(k->a.where) + 16];
+
+				snprintf(how, sizeof(how), "with %s (%s)", desc, k->a.where);
+				logged_in(k, how);
+			} else {
+				logmsg("%s: forward: %s for %s: %s", k->peer, desc, k->a.user, why);
+				ctl_send(k, "auth no");
+			}
+			return;
+		}
+		if (!strcmp(msg, "none")) {
+			login_password(k);
+			return;
+		}
+		r = auth_offer(&k->a, msg, why, sizeof(why));
+		if (r < 0)
+			login_refuse(k, why, "not a login btconsole takes");
+		else if (r == 0)
+			login_password(k);
+		else
+			login_key(k);
+		return;
+	case LG_PASSWORD:
+		if (!strncmp(msg, "password=", 9)) {
+			char pw[256];
+			int n = b64_decode(msg + 9, strlen(msg + 9), (uint8_t *)pw, sizeof(pw) - 1);
+
+			if (n < 0 || memchr(pw, 0, (size_t)n)) {
+				login_refuse(k, "a password that isn't one", "not a password");
+				return;
+			}
+			pw[n] = 0;
+			k->pw_pid = passwd_check_async(k->a.user, pw, &k->pw_fd);
+			explicit_bzero(pw, sizeof(pw));
+			if (k->pw_pid < 0) {
+				k->pw_fd = -1;
+				login_refuse(k, strerror(errno), "the password can't be checked");
+				return;
+			}
+			k->login = LG_CHECKING;
+			ev_add(k->pw_fd, POLLIN, on_pw, k);
+			return;
+		}
+		break;
+	default:
+		break;
+	}
+	logmsg("%s: forward: \"%.40s\" out of turn: closed", k->peer, line);
+	k->dead = 1;
+}
+
 static void ctl_request(struct ctl *k, const char *line)
 {
 	char proto[8], extra;
@@ -1267,17 +1594,26 @@ static void ctl_request(struct ctl *k, const char *line)
 	int port, num = 0, args;
 	struct fwd *c;
 
+	if (k->login != LG_IN) {
+		ctl_login(k, line);
+		return;
+	}
 	if (!strncmp(line, "open ", 5)) {
 		args = sscanf(line, "open %u %7s %d %i %c", &id, proto, &port, &num, &extra);
 		if ((args == 3 || args == 4) && port >= 1 && port <= 65535 && num >= 0 &&
 		    (!strcmp(proto, "tcp") || !strcmp(proto, "udp"))) {
-			open_request(k, id, !strcmp(proto, "udp"), port, args == 4 ? num : 0);
+			if (!k->want_l)
+				ctl_send(k, "no %u it said want=R: no -L", id);
+			else
+				open_request(k, id, !strcmp(proto, "udp"), port, args == 4 ? num : 0);
 			return;
 		}
 	} else if (!strncmp(line, "listen ", 7)) {
 		if (sscanf(line, "listen %u %7s %d %c", &id, proto, &port, &extra) == 3 && port >= 1 && port <= 65535) {
 			if (strcmp(proto, "tcp"))
 				ctl_send(k, "no %u -R is TCP only", id);
+			else if (!k->want_r)
+				ctl_send(k, "no %u it said want=L: no -R", id);
 			else
 				listen_request(k, id, port);
 			return;
@@ -1328,8 +1664,16 @@ static void ctl_close(struct ctl *k)
 		ev_del(k->fd);
 		close(k->fd);
 	}
+	if (k->pw_fd >= 0) {
+		ev_del(k->pw_fd);
+		close(k->pw_fd);
+		kill(k->pw_pid, SIGKILL);	/* serve's reap() collects it */
+	}
 	if (k->counted)
 		peers_forward_closed(k->peer, k->le);
+	if (k->login != LG_START)
+		login_note(k, NULL);
+	explicit_bzero(&k->a, sizeof(k->a));
 	k->used = 0;
 }
 
@@ -1382,6 +1726,7 @@ static void on_accept(int fd, short revents, void *ud)
 	k->la = la;
 	k->ra = ra;
 	k->started = k->heard = now_ms();
+	k->pw_fd = -1;
 	snprintf(k->peer, sizeof(k->peer), "%s", peer);
 	ev_add(sk, POLLIN, on_ctl_server, k);
 	logmsg("%s: forward: control channel open (%s)", peer, rfcomm ? "RFCOMM" : le ? "LE" : "L2CAP");
@@ -1497,6 +1842,12 @@ static void ping_tick(void *ud)
 		if (now - k->heard >= DEAD_MS) {
 			logmsg("%s: forward: control channel silent for %ld s: closed", k->peer, (now - k->heard) / 1000);
 			ctl_close(k);
+		} else if (k->login == LG_REFUSED ||
+			   (k->login != LG_IN && k->login != LG_CHECKING && now - k->started >= LOGIN_MS &&
+			    !(k->a.challenged && now < k->a.deadline))) {
+			if (k->login != LG_REFUSED)
+				logmsg("%s: forward: not logged in after %d s: closed", k->peer, LOGIN_MS / 1000);
+			ctl_close(k);
 		} else {
 			ctl_send(k, "ping");
 		}
@@ -1507,6 +1858,7 @@ static void ping_tick(void *ud)
 int forward_start(void)
 {
 	is_server = 1;
+	notes_clear();
 	ping_timer = ev_after(PING_MS, ping_tick, NULL);
 	if (opt.forward_channel)
 		listener_rc_open();
@@ -1654,6 +2006,14 @@ static int cc_target(const char *address, int le, const char *src, unsigned psm)
 /* next to a console (not -N): the terminal is raw, and losing the box ends only the forwards */
 static int with_console;
 static unsigned next_id;
+
+/* The client's login on the control channel (clientauth.h). */
+enum { FL_NONE, FL_SENT, FL_IN, FL_FAILED };
+static struct client_auth fca;
+static int fl_state = FL_NONE;	/* FL_NONE: no login (none asked for, or a box from before 0.7) */
+static int fl_wanted, fl_heard, fl_legacy;
+static void login_answer(const char *msg);
+static void login_failed(const char *why);
 
 static void say_client(const char *fmt, ...)
 {
@@ -1907,6 +2267,11 @@ static void ctl_answer(struct ctl *k, const char *line)
 		ctl_send(&cc, "pong");
 		return;
 	}
+	if (!strncmp(line, "auth ", 5)) {
+		if (fl_state == FL_SENT)
+			login_answer(line + 5);
+		return;
+	}
 	if (sscanf(line, "end %i %llu", &num, &n) == 2) {
 		if ((c = chan_by_num(num)))
 			peer_end(c, n);
@@ -1968,9 +2333,27 @@ static void ctl_answer(struct ctl *k, const char *line)
 
 /* The control channel went, or never came: the client ends (the box closes our data channels). */
 /* The control channel is gone: -N ends; next to a console, only the forwards do. */
+static void cc_up_now(void);
+
 static void cc_down(const char *why)
 {
 	int i;
+
+	if (cc_up && fl_state == FL_SENT && !fl_heard && !fl_legacy) {
+		/* closed at the login line, unanswered: a box from before 0.7, which takes no login */
+		fl_legacy = 1;
+		fl_state = FL_NONE;
+		if (client_verbose)
+			say_client("%s takes no login on the control channel (btconsole serve before 0.7): forwarding as before",
+				   box_name);
+		ev_del(cc.fd);
+		close(cc.fd);
+		cc.fd = -1;
+		cc_up = 0;
+		cc.linelen = 0;
+		cc_open();
+		return;
+	}
 
 	if (!cc_up && !with_console && alt.set) {	/* -N: never came up this way; the other, quietly */
 		alt.set = 0;
@@ -2032,19 +2415,218 @@ static void on_cc(int fd, short revents, void *ud)
 		ev_set_events(fd, POLLIN);
 		if (client_verbose)
 			say_client("connected to %s", box_name);
-		if (!with_console)	/* -N: up now; a console says so when it starts */
-			forward_announce(1);
-		for (i = 0; i < FWD_MAX; i++)	/* what came meanwhile */
-			if (fw[i].used && fw[i].st == S_ASKED)
-				ask(&fw[i]);
-		for (i = 0; i < nrv; i++) {
-			rv[i].id = ++next_id;
-			ctl_send(&cc, "listen %u tcp %d", rv[i].id, rv[i].spec.remote);
+		if (fl_wanted && !fl_legacy) {
+			char msg[1100];
+
+			ca_first(&fca, msg, sizeof(msg));
+			ctl_send(&cc, "auth want=%s%s %s", nls ? "L" : "", nrv ? "R" : "", msg);
+			fl_state = FL_SENT;
+			fl_heard = 0;
+			return;		/* the ports once logged in */
 		}
+		cc_up_now();
 		return;
 	}
+	(void)i;
 	if (ctl_read(&cc, ctl_answer) < 0)
 		cc_down("closed");
+}
+
+/* Logged in (or no login): announce the ports, and ask for what came meanwhile. */
+static void cc_up_now(void)
+{
+	int i;
+
+	if (!with_console)	/* -N: up now; a console says so when it starts */
+		forward_announce(1);
+	for (i = 0; i < FWD_MAX; i++)
+		if (fw[i].used && fw[i].st == S_ASKED)
+			ask(&fw[i]);
+	for (i = 0; i < nrv; i++) {
+		rv[i].id = ++next_id;
+		ctl_send(&cc, "listen %u tcp %d", rv[i].id, rv[i].spec.remote);
+	}
+}
+
+/*
+ * The password, from the terminal without echo, as ssh asks it: a source in the event loop, so the
+ * control channel keeps answering the box's pings (and a console beside it its login) meanwhile.
+ */
+static struct {
+	int fd;			/* /dev/tty while asking; -1 */
+	struct termios saved;
+	char pw[256];
+	size_t have;
+} pwp = { .fd = -1 };
+
+static void pw_prompt_stop(void)
+{
+	if (pwp.fd < 0)
+		return;
+	ev_del(pwp.fd);
+	tcsetattr(pwp.fd, TCSAFLUSH, &pwp.saved);
+	if (write(pwp.fd, "\n", 1) < 0) {
+		/* the terminal is gone: nothing to tidy */
+	}
+	close(pwp.fd);
+	pwp.fd = -1;
+	explicit_bzero(pwp.pw, sizeof(pwp.pw));
+	pwp.have = 0;
+	signal(SIGINT, SIG_DFL);
+	signal(SIGTERM, SIG_DFL);
+}
+
+/* ^C at the prompt: the terminal's echo back on first. */
+static void pw_prompt_signal(int sig)
+{
+	if (pwp.fd >= 0)
+		tcsetattr(pwp.fd, TCSAFLUSH, &pwp.saved);
+	signal(sig, SIG_DFL);
+	raise(sig);
+}
+
+static void on_pw_tty(int fd, short revents, void *ud)
+{
+	char b64[400], got[64];
+	ssize_t n;
+	size_t take;
+	char *nl;
+
+	(void)revents;
+	(void)ud;
+	n = read(fd, got, sizeof(got));
+	if (n < 0 && (errno == EINTR || errno == EAGAIN))
+		return;
+	if (n <= 0) {
+		explicit_bzero(got, sizeof(got));
+		pw_prompt_stop();
+		login_failed("not logged in: no password given");
+		return;
+	}
+	take = (size_t)n < sizeof(pwp.pw) - 1 - pwp.have ? (size_t)n : sizeof(pwp.pw) - 1 - pwp.have;
+	memcpy(pwp.pw + pwp.have, got, take);
+	explicit_bzero(got, sizeof(got));
+	pwp.have += take;
+	pwp.pw[pwp.have] = 0;
+	nl = strpbrk(pwp.pw, "\r\n");
+	if (!nl && pwp.have < sizeof(pwp.pw) - 1)
+		return;		/* the rest of the line */
+	if (nl)
+		*nl = 0;
+	b64_encode((const uint8_t *)pwp.pw, strlen(pwp.pw), b64, sizeof(b64));
+	pw_prompt_stop();
+	ctl_send(&cc, "auth password=%s", b64);
+	explicit_bzero(b64, sizeof(b64));
+}
+
+/* Ask: 0, or -1 (no terminal). */
+static int pw_prompt_start(const char *prompt)
+{
+	struct termios quiet;
+	int fd;
+
+	if (pwp.fd >= 0)
+		return 0;
+	if (!isatty(STDIN_FILENO) || (fd = open("/dev/tty", O_RDWR | O_CLOEXEC | O_NOCTTY)) < 0)
+		return -1;
+	if (tcgetattr(fd, &pwp.saved) < 0) {
+		close(fd);
+		return -1;
+	}
+	quiet = pwp.saved;
+	quiet.c_lflag &= ~(tcflag_t)ECHO;
+	quiet.c_lflag |= ICANON | ISIG;
+	tcsetattr(fd, TCSAFLUSH, &quiet);
+	if (write(fd, prompt, strlen(prompt)) < 0 || ev_add(fd, POLLIN, on_pw_tty, NULL) < 0) {
+		tcsetattr(fd, TCSAFLUSH, &pwp.saved);
+		close(fd);
+		return -1;
+	}
+	pwp.fd = fd;
+	pwp.have = 0;
+	signal(SIGINT, pw_prompt_signal);
+	signal(SIGTERM, pw_prompt_signal);
+	return 0;
+}
+
+/* Logging in failed: stop forwarding (and btconsole, for -N). */
+static void login_failed(const char *why)
+{
+	pw_prompt_stop();
+	fl_state = FL_FAILED;
+	say_client("%s: %s%s", box_name, why, with_console ? "; forwarding stopped" : "");
+	ca_wipe(&fca);
+	if (!with_console)
+		exit(1);
+	cc_down("not logged in");
+}
+
+/* The box's answer during the login. */
+static void login_answer(const char *msg)
+{
+	char out[1100], prompt[200];
+	enum ca_result r = ca_answer(&fca, msg, out, sizeof(out));
+
+	fl_heard = 1;
+	switch (r) {
+	case CA_REPLY:
+		if (!strcmp(out, "none") && fca.hint[0])
+			say_client("%s", fca.hint);
+		ctl_send(&cc, "auth %s", out);
+		break;
+	case CA_OK:
+		fl_state = FL_IN;
+		if (client_verbose)
+			say_client("forwarding: logged in as %s with %s", fca.user, out);
+		ca_wipe(&fca);
+		cc_up_now();
+		break;
+	case CA_WRONG:
+		say_client("%s", out[0] ? out : "wrong password");
+		/* FALLTHROUGH */
+		__attribute__((fallthrough));
+	case CA_PASSWORD:
+		snprintf(prompt, sizeof(prompt), "%s@%s's password (for forwarding): ", fca.user, box_name);
+		if (pw_prompt_start(prompt) < 0)
+			login_failed("not logged in: no key worked, and there's no terminal to ask the password at");
+		break;
+	case CA_REFUSED:
+		snprintf(prompt, sizeof(prompt), "refused: %.180s", out);
+		login_failed(prompt);
+		break;
+	default:
+		break;
+	}
+}
+
+void forward_login(const char *user, int explicit, const char *identity, const char *classic, const char *le)
+{
+	fl_wanted = 1;
+	ca_init(&fca, user, explicit, classic, le, "forward", identity);
+}
+
+int forward_login_wait(long ms, const struct console_io *io)
+{
+	long end = now_ms() + ms;
+
+	while (fl_wanted && (fl_state == FL_SENT || (fl_state == FL_NONE && !fl_legacy && cc.used && !cc_up)) &&
+	       now_ms() < end) {
+		struct pollfd p[385];
+		int timeout = (int)(end - now_ms()), n, more = io && io->pending && io->pending(io->ud);
+
+		if (more)
+			timeout = 0;
+		n = ev_fill(p + 1, 384, &timeout);
+		p[0] = (struct pollfd){ .fd = io ? io->fd : -1, .events = POLLIN };
+		if (poll(p, n + 1, timeout) < 0 && errno != EINTR)
+			break;
+		ev_dispatch(p + 1, n);
+		/* the console beside it: its own login goes on (its output waits for console_loop) */
+		if (io && (more || (p[0].revents & (POLLIN | POLLHUP | POLLERR))) && console_prefetch(io) < 0)
+			break;
+	}
+	pw_prompt_stop();	/* out of time: the console's raw mode next */
+	return fl_state == FL_IN || fl_state == FL_NONE ? 0 : -1;
 }
 
 static void cc_open(void)

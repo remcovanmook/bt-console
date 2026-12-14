@@ -1,0 +1,9 @@
+Test keys for tests/sshkey-test.c and tests/pubkey-test.c, made with ssh-keygen. They are
+throwaway keys for the tests only: never put them in an authorized_keys anyone uses.
+
+  ed25519, ecdsa          OpenSSH's own format, no passphrase
+  ecdsa-pem               the PEM "EC PRIVATE KEY" form (ssh-keygen -m PEM)
+  ed25519-encrypted       passphrase "secret"
+  ecdsa384, rsa           types btconsole doesn't do
+  msg, *.sig              ssh-keygen -Y sign -n btconsole -f KEY msg (ed25519-wrongns.sig: -n file)
+  *.fp                    ssh-keygen -lf KEY.pub, the fingerprint

@@ -433,7 +433,7 @@ static void receive_piece(const char *buf, size_t n)
 	int found = 0;
 
 	n = link_scan_feed(&ls, buf, n, lbuf, &found);
-	if (found) {
+	if (found & LINK_FOUND) {
 		link_news(prog, &link_local_none, ls.report, &link_shown);
 		link_done = 1;
 	} else if (!link_done && !ls.have && !ls.in_report) {
