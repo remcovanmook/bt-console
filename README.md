@@ -84,7 +84,15 @@ It installs `btconsole`, sets it up as one service for the box's init system (sy
   - OpenWrt 25.12 and later: `apk update && apk add --allow-untrusted ./btconsole_*_aarch64_cortex-a53.apk` (it isn't signed with OpenWrt's key). `cat /etc/apk/arch` shows the architecture.
   - OpenWrt 24.10 and earlier: `opkg update && opkg install ./btconsole_*_aarch64_cortex-a53.ipk`. `opkg print-architecture` shows the architecture.
 - **UniFi:** the consoles on UniFi OS (Dream Machines, Cloud Gateways, the Dream Router, UniFi Express, Cloud Key Gen2) are Debian on arm64: `dpkg -i btconsole_*_arm64.deb` as root. A firmware update replaces the system and takes it away; install it again after one. The USG and the EdgeRouters on EdgeOS take the `mips` deb (Octeon) or the `mipsel` one (ER-X), if their kernel has Bluetooth for a USB dongle.
-- **Home Assistant OS** (Green, Yellow, a Raspberry Pi) installs nothing on the host, so btconsole is an add-on there: add this repository's URL under Settings > Add-ons > Add-on Store > Repositories, and install **btconsole**. It runs through the host's Bluetooth beside Home Assistant's own, and its console has the `ha` command: a way in when the network is gone ([its documentation](packaging/homeassistant/btconsole/DOCS.md)).
+- **Home Assistant OS** (Green, Yellow, a Raspberry Pi, an x86 box) installs nothing on the host, so btconsole is an add-on there. It runs through the host's Bluetooth beside Home Assistant's own, and its console has the `ha` command: a way in when the network is gone.
+  1. **Add the repository:** Settings > Add-ons > Add-on Store, the ⋮ menu > Repositories, and add `https://github.com/remcovanmook/bt-console`.
+  2. **Install btconsole** from the store. The box builds the add-on itself: it fetches its own architecture's `btconsole-linux-ARCH.sh` from the release and checks it against `SHA256SUMS`.
+  3. **Configuration tab:** put your public key in **Authorized keys** (`ssh-ed25519 ...` or `ecdsa-sha2-nistp256 ...`), or set a **Password**. You log in as root.
+  4. **Start it.** With **Pairing mode when it starts** on (the default), the box can be paired for 2 minutes: pair your computer with it now ([Pair](#pair)).
+  5. **Connect:** `btconsole` on your computer finds the box and logs in with your key.
+  6. **Turn Pairing mode when it starts off** once your devices are paired.
+
+  The pairings are the host's; btconsole's own settings and access list are in the add-on's data and survive updates. [Its documentation](packaging/homeassistant/btconsole/DOCS.md) has the rest: port forwarding to Home Assistant's web interface, and what it can't do.
 - **Uninstall:** run the installer again with `-- --uninstall`. Your settings are kept.
 
 ## Pair
