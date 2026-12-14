@@ -1,0 +1,38 @@
+# btconsole for Arch Linux, from the release's source tarballs (packaging/recipes/README.md).
+# Maintainer: whoever puts it on the AUR
+pkgname=btconsole
+pkgver=0.7.0
+pkgrel=1
+_basu=v0.2.1
+pkgdesc='Login console over Bluetooth RFCOMM and Bluetooth Low Energy, server and client'
+arch=(x86_64 i686 aarch64 armv7h riscv64)
+url='https://github.com/remcovanmook/bt-console'
+license=('GPL-2.0-or-later' 'LGPL-2.1-or-later' 'MIT' 'BSD-2-Clause')
+makedepends=(meson ninja gperf git)	# git: 0.7.0's tools/basu.sh asks for it
+optdepends=('bluez: the server works through bluetoothd where it runs, and owns the controller where not')
+backup=(etc/btconsole/btconsole.conf)
+source=("$url/releases/download/v$pkgver/btconsole-v$pkgver-src.tar.gz"
+        "$url/releases/download/v$pkgver/basu-$_basu-src.tar.gz")
+sha256sums=('bedca08cb3f385d3a537f84a704040d9f649ebf3b328f7ce923dea66dfe41398'
+            'b8aa2849d4622acaac812b5b67b8fc27fb70d57402d495cb861a17127475c4a4')
+
+build() {
+	cd "btconsole-v$pkgver"
+	# static, as the releases: the console keeps working when the box's libraries don't
+	make VERSION="v$pkgver" BASU_SRC="$srcdir/basu-$_basu" LDFLAGS="$LDFLAGS -static" btconsole
+}
+
+check() {
+	cd "btconsole-v$pkgver"
+	make LDFLAGS="$LDFLAGS" check
+}
+
+package() {
+	cd "btconsole-v$pkgver"
+	make DESTDIR="$pkgdir" PREFIX=/usr UNITDIR=/usr/lib/systemd/system \
+		install-systemd install-conf install-man
+	install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname" README.md docs/*.md
+	install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE \
+		src/vendor/monocypher/LICENCE.md src/vendor/uecc/LICENSE.txt \
+		"$srcdir/basu-$_basu/LICENSE.LGPL2.1"
+}

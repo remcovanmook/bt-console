@@ -6,7 +6,7 @@ A serial port gives a login prompt to anyone who can plug into it. btconsole giv
 2. **The access list,** if you have one: which device may log in as whom, and over what kind of link.
 3. **The enrolment passkey,** if you set one: a newly paired device must know it before it gets a login prompt.
 4. **Link encryption,** with keys from that pairing.
-5. **A key or the login password:** an ssh key from the user's `authorized_keys`, or the password, and for some users ([access list](../README.md#access-list) `key`) only a key.
+5. **A key or the login password:** an ssh key from the user's `authorized_keys`, or the password, and for some users ([access list](../README.md#access-list) `key`) only a key. This uses ssh's keys, not ssh: see [Key logins](#key-logins-ssh-keys-not-ssh).
 
 Here is what that does and doesn't protect against.
 
@@ -26,7 +26,7 @@ Here is what that does and doesn't protect against.
   - **Keep `root` out:** with the access list (`*,!root`, or root only for some devices with `sc`), or with `pam_access` in `/etc/pam.d/login`, which also covers a real serial console.
   - **Unless the access list takes it away.** A device with `nopasswd` is logged in as its one user without a password (`login -f`): its bond, and the passkey if set, are all that stand in the way. Give it only to devices paired with Secure Connections (`sc`, or `mitm` where the device could confirm a passkey), and never for root. With `--kmsg` too, such a device sees the kernel log and a shell without any secret at all.
   - **`command=` runs as the server, as root,** on the session's terminal, with no login in between: the command itself is the only check. Give it a program that asks for nothing more than you'd give the device (a `picocom` on a serial port, not a shell), and keep that program from starting a shell.
-- **Keys are checked as sshd checks them,** from the user's own `~/.ssh/authorized_keys` ([README](../README.md#keys)): the file, `~/.ssh` and the home directory must not be writable by anyone but the user and root, or the file is ignored; lines with options btconsole can't honour (`command=`, `from=`, `principals=`, `cert-authority`, `expiry-time=`) are skipped rather than taken without them; locked accounts are refused. A key is challenged only after the access list allows the user from that device over that link. The signature covers a fresh 32-byte nonce, the box's address, the user and what it is for (console or forwarding), in ssh's signature format with its own namespace, so neither an ssh login's signature nor another box's challenge can stand in for it; the client won't sign a challenge that names another box than the one it connected to. `key` on a line takes the password away from those users altogether: a key stolen from the device's owner is then still needed, as well as the device.
+- **Keys are checked as sshd checks them,** from the user's own `~/.ssh/authorized_keys`, and only after the access list has let the user in from that device over that link. `key` on a line takes the password away from those users altogether. [Key logins](#key-logins-ssh-keys-not-ssh) has the rest.
 - **Forwarding logs in.** Each control channel logs in as a user, with a key or that user's password, before it may forward anything, and gets only the ports on that user's line. The password goes over the encrypted link, base64 encoded, to a check that runs as `unix_chkpwd` does for a screen locker (or reads `/etc/shadow`), with 3 tries and 3 seconds after each wrong one. A console beside a logged-in control channel of the same device goes by its login: both channels come from the same bonded device.
 - **Port forwarding gives a user nothing unless their line says so.** `btconsole -L` reaches ports on the box's localhost only, never another host, and only the ports `forward=` lists on the line the user logged in by; no access list means no forwarding ([FORWARDING.md](FORWARDING.md)). A forwarded port is as reachable as if the device were on the box: give a device a port whose service checks who connects (sshd), or one you'd open to that device anyway. Plain-text protocols get only the link's encryption.
 - **`btconsole -R` listens on the box's localhost, for any user logged in on a control channel, with no `forward=` needed.** The box connects nowhere for it: every connection to the port goes to the client, to a port the client chose on its own machine. Only ports 1024 and up, TCP only, and a port that is taken stays taken. While it is up, every local user and program on the box can connect to it, as with `ssh -R`, and reach what the client serves there.
@@ -37,6 +37,51 @@ Here is what that does and doesn't protect against.
 - **A session left logged in stays open** until the link drops or the user logs out. `btconsole serve --idle-timeout 15m` logs a session out after 15 minutes without a key press, with a warning a minute before; a shell's `TMOUT` does the same only at the prompt.
 - **`--kmsg` puts the kernel log on the console before login.** Every device that gets a `login:` prompt (paired, and enrolled when a passkey is set) also sees the kernel log, live and, if its client asks, what is buffered, without logging in. That is what a serial console with `console=ttyS0` gives anyone with a cable. The log can hold device names, addresses, mount points, process names, and messages from services that log to `/dev/kmsg`. It is off by default; don't turn it on where the log would tell a stranger something you'd rather they didn't know. The ping answer never carries it.
 - **Sessions are visible in the journal** with the peer's address: `journalctl -u btconsole`. Consider stopping the service when you don't need it.
+
+## Key logins: ssh keys, not ssh
+
+**btconsole is not ssh over Bluetooth.** No ssh protocol runs anywhere: there is no sshd on the box, no ssh key exchange, no host key, no ssh encryption of the session. What protects the session is the Bluetooth link: encrypted with the keys from pairing, as described above. Key logins take only ssh's *public key authentication framework*: the keys you already have, the agent that holds them, the user's `authorized_keys` on the box, and ssh's signature format. They replace typing a password with signing a challenge, over the link Bluetooth has already encrypted. Nothing more.
+
+This is the same in all three clients (Linux, macOS and Windows) and on the box from 0.7.
+
+### How a login goes
+
+1. **The client names the user and offers a public key,** in its first bytes on the link (an escape sequence terminals ignore). The box answers nothing until the bond, the access list and the enrolment passkey have let the device in.
+2. **The box challenges only a key that would log in:** an access-list line lets this device log in as that user over this link, the key is in the user's `authorized_keys`, and the account isn't locked. Otherwise it says no, and the client offers its next key, at most 6.
+3. **The client signs** with the agent or the key file. The signature is an SSHSIG (as `ssh-keygen -Y sign` makes) in the `btconsole` namespace, over a version string, the purpose (console or forwarding), a fresh 32-byte nonce from the box, the box's Bluetooth address and the user.
+4. **The box checks it** and starts `login -f` for that user, as `nopasswd` does. If no key works, the user's password is asked as before, unless the user's line says `key`.
+
+### What the signature protects
+
+- **It can't be replayed.** The nonce is new for each login, and the box keeps it only until the client answers (60 s).
+- **It is good for this box only.** The signed data names the box's address, and the client refuses to sign a challenge that names another box than the one it connected to. A rogue box that you paired with can't pass another box's challenge on to you.
+- **It is good for btconsole only.** The `btconsole` namespace keeps it apart from an ssh login's signature (and from `ssh-keygen -Y sign` with another namespace). A btconsole box can't use your signature to log in to an ssh server, and an ssh server can't use one to log in to a btconsole box.
+- **It is good for its purpose only:** a console login's signature doesn't log in a forwarding channel, nor the other way round.
+- **The private key never leaves the computer.** The client reads an unencrypted key file, or asks the agent to sign; an encrypted key file works only through the agent (`ssh-add` it). There is no agent forwarding: the box never gets to use your agent.
+
+### What it does not protect
+
+- **The session after the login.** It is protected by the link's encryption alone. There is no ssh MAC, no rekeying, nothing on top. Someone who can read or take over the link (who sat in the middle of an unauthenticated pairing, or broke a legacy one) can read and type into the session once it is logged in, key or no key. **A key login is as strong as the pairing it runs over:** pair with Secure Connections, and check the line the client prints before the login.
+- **Which box you reached.** There is no host key and no `known_hosts`. The client knows the box by its bond, the link key from pairing, and by its address. Whoever holds that link key is "the box". The address check stops one box relaying another's challenge; it doesn't tell you that the box you paired with was the right one.
+- **Your public keys and user name.** The client sends the user name and offers its public keys one by one, as ssh does, to a box that is paired and has let the device in. Such a box learns which keys you have, though not what they open. Over RFCOMM and GATT the client sends this only to a box it knows is `btconsole serve` (it sent a link report before, or you named a user), never to a serial adapter, which would put it on its serial line.
+- **A password, when one is asked.** With no key that works, the password goes over the link as you type it, to the box's `login`, or for forwarding base64 encoded to the box's check. A box that isn't the one you think learns it. A key signature tells such a box nothing it can use elsewhere: that is the main thing keys add, besides `key` lines, which leave a paired device with nothing to guess.
+
+### On the box
+
+- **`authorized_keys` as sshd reads it:** the user's `~/.ssh/authorized_keys` and `authorized_keys2`, and for root on OpenWrt `/etc/dropbear/authorized_keys`. The file, `~/.ssh` and the home directory must belong to the user or root and not be writable by group or others, or the file is ignored and the log says why.
+- **Options it can't honour skip the line,** rather than taking the key without them: `command=`, `from=`, `principals=`, `cert-authority`, `expiry-time=`, `no-pty`, and any it doesn't know. `restrict` and the other `no-` options are fine. FIDO (`sk-`) keys need the touch flag unless the line says `no-touch-required`, and user verification where it says `verify-required`.
+- **Locked and expired accounts are refused** (`!` or `*LK*` in `/etc/shadow`, or an expiry date that has passed), as sshd does without PAM.
+- **Key types:** Ed25519 and ECDSA P-256, and their FIDO forms. RSA keys and certificates aren't accepted.
+- **The crypto is vendored:** Monocypher (Ed25519, SHA-512) and micro-ecc (P-256), with btconsole's own SHA-256, so the static builds need no OpenSSL.
+- **The log names the key:** `logged in as kim with ED25519 key SHA256:... (/home/kim/.ssh/authorized_keys:3; access list line 2)`, and says why a key wouldn't do.
+- **`btconsole serve --no-pubkey`** (or `no-pubkey` in `btconsole.conf`) turns keys off: passwords only.
+
+### On the computer
+
+- **Keys:** `-I FILE` or the hosts file's `identity=` (per user with `identity=USER:FILE`) first, then the agent's, then `~/.ssh/id_ed25519` and `~/.ssh/id_ecdsa`.
+- **Linux and macOS:** the agent at `SSH_AUTH_SOCK`; on macOS that is the system's agent unless you set another, and keys whose passphrase is in the Keychain (`ssh-add --apple-use-keychain`) work through it.
+- **Windows:** OpenSSH's agent (the `ssh-agent` service, `\\.\pipe\openssh-ssh-agent`), and the key files under `%USERPROFILE%\.ssh`.
+- **A confirming agent or a FIDO key** asks only for a signature that will be used: the box challenges only a key that would log it in.
 
 ## Bluetooth Low Energy
 

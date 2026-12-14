@@ -40,6 +40,40 @@ const char *ca_local_user(void)
 	return name;
 }
 
+/* The length of V's "USER:" (without the ':'); 0: none, V is a file. */
+static size_t identity_user(const char *v)
+{
+	const char *c = strchr(v, ':');
+
+	if (!c || c == v)
+		return 0;
+	if (c - v == 1 && isalpha((unsigned char)v[0]) && (c[1] == '\\' || c[1] == '/'))
+		return 0;	/* C:\... */
+	if (strcspn(v, "/\\~") < (size_t)(c - v))
+		return 0;	/* a ':' further along a path */
+	return (size_t)(c - v);
+}
+
+const char *ca_identity(const char *const *ids, int n, const char *user)
+{
+	const char *any = NULL;
+	size_t u;
+	int i;
+
+	if (!user || !*user)
+		user = ca_local_user();
+	for (i = 0; i < n; i++) {
+		u = identity_user(ids[i]);
+		if (!u) {
+			if (!any)
+				any = ids[i];
+		} else if (strlen(user) == u && !strncmp(ids[i], user, u)) {
+			return ids[i] + u + 1;
+		}
+	}
+	return any;
+}
+
 static int have_key(const struct client_auth *ca, const struct sshkey *k)
 {
 	int i;
@@ -113,7 +147,11 @@ void ca_init(struct client_auth *ca, const char *user, int explicit, const char 
 	home = getenv("HOME");
 #endif
 	for (d = 0; home && d < sizeof(defaults) / sizeof(defaults[0]); d++) {
+#ifdef _WIN32
+		snprintf(path, sizeof(path), "%s\\.ssh\\%s", home, defaults[d]);
+#else
 		snprintf(path, sizeof(path), "%s/.ssh/%s", home, defaults[d]);
+#endif
 		add_file(ca, path, agent, nagent);
 	}
 }

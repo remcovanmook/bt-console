@@ -172,6 +172,9 @@ then the key or the password.
 A client may log in with an ssh key: a key in the user's
 .Pa ~/.ssh/authorized_keys
 on the box logs that user in.
+The clients on Linux, macOS and Windows do so from 0.7.
+This uses ssh's keys and signature format, not ssh: the session is protected
+by the Bluetooth link's encryption alone.
 .Bl -bullet
 .It
 On a line with user names, a key logs in as any user the line allows.

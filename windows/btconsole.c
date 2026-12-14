@@ -117,7 +117,8 @@ struct host {
 	char last[16];
 	long rfcomm_ms;		/* 0: not known */
 	char user[33];		/* who logs in; "": the local user */
-	char identity[260];	/* a key to offer first, as written (~/ for the home directory) */
+	char identity[8][260];	/* identity=FILE or USER:FILE: a key to offer first, as written (ca_identity()) */
+	int nidentity;
 	int box;		/* box=btconsole: it sent a link report, so it takes a key login */
 	char extra[512];	/* the keys this client doesn't use, as they were, each with a space before it */
 	char comment[256];	/* a trailing "# comment", without the # */
@@ -147,7 +148,7 @@ static void append(char *out, size_t len, const char *fmt, ...)
 /* One line of a hosts file: 1 and *h if it is an entry. BLE: the old %USERPROFILE%\.bleconsole form. */
 static int parse_line(const char *line, struct host *h, int ble)
 {
-	char buf[1024], *tok[32], *p;
+	char buf[4096], *tok[32], *p;
 	int n = 0, i, kv = 0;
 
 	memset(h, 0, sizeof(*h));
@@ -189,8 +190,9 @@ static int parse_line(const char *line, struct host *h, int ble)
 				h->rfcomm_ms = atol(v);
 			else if (v && !strcmp(tok[i], "user") && strlen(v) < sizeof(h->user))
 				snprintf(h->user, sizeof(h->user), "%s", v);
-			else if (v && !strcmp(tok[i], "identity") && strlen(v) < sizeof(h->identity))
-				snprintf(h->identity, sizeof(h->identity), "%s", v);
+			else if (v && !strcmp(tok[i], "identity") && strlen(v) < sizeof(h->identity[0]) &&
+				 h->nidentity < (int)(sizeof(h->identity) / sizeof(h->identity[0])))
+				snprintf(h->identity[h->nidentity++], sizeof(h->identity[0]), "%s", v);
 			else if (v && !strcmp(tok[i], "box") && !strcmp(v, "btconsole"))
 				h->box = 1;
 			else
@@ -234,8 +236,8 @@ static void format_host(const struct host *h, char *out, size_t len)
 		append(out, len, " box=btconsole");
 	if (h->user[0])
 		append(out, len, " user=%s", h->user);
-	if (h->identity[0])
-		append(out, len, " identity=%s", h->identity);
+	for (int i = 0; i < h->nidentity; i++)
+		append(out, len, " identity=%s", h->identity[i]);
 	append(out, len, "%s", h->extra);
 	if (h->comment[0])
 		append(out, len, "    # %s", h->comment);
@@ -244,7 +246,7 @@ static void format_host(const struct host *h, char *out, size_t len)
 /* NAME's entry in one hosts file (NULL: print them all); 1 if found. */
 static int hosts_read(const char *dir, int ble, const char *name, struct host *h)
 {
-	char path[MAX_PATH], line[1024], out[1024];
+	char path[MAX_PATH], line[4096], out[4096];
 	struct host e;
 	int found = 0;
 	FILE *f;
@@ -293,7 +295,7 @@ static int hosts_find(const char *name, struct host *h)
 /* H's line in %USERPROFILE%\.btconsole\hosts: replaced where it was, or added. */
 static void hosts_save(const struct host *h)
 {
-	char dir[MAX_PATH], path[MAX_PATH], tmp[MAX_PATH + 8], line[1024], out[1024];
+	char dir[MAX_PATH], path[MAX_PATH], tmp[MAX_PATH + 8], line[4096], out[4096];
 	struct host e;
 	int done = 0;
 	FILE *f, *t;
@@ -995,21 +997,29 @@ static void saw_report(void)
 	}
 }
 
-/* -I, or the hosts file's identity= (~/ for the home directory); NULL: none. */
-static const char *login_identity(const char *given, const struct host *h)
+/* -I, or the hosts file's identity= for USER (~/ for the home directory); NULL: none. */
+static const char *login_identity(const char *given, const struct host *h, const char *user)
 {
 	static char path[MAX_PATH + 300];
 	const char *home = getenv("USERPROFILE");
+	const char *ids[8], *id;
+	int i;
 
 	if (given)
 		return given;
-	if (!h->identity[0])
-		return NULL;
-	if ((!strncmp(h->identity, "~/", 2) || !strncmp(h->identity, "~\\", 2)) && home) {
-		snprintf(path, sizeof(path), "%s\\%s", home, h->identity + 2);
+	for (i = 0; i < h->nidentity; i++)
+		ids[i] = h->identity[i];
+	id = ca_identity(ids, h->nidentity, user);
+	if (id && (!strncmp(id, "~/", 2) || !strncmp(id, "~\\", 2)) && home) {
+		char *c;
+
+		snprintf(path, sizeof(path), "%s\\%s", home, id + 2);
+		for (c = path; *c; c++)		/* one kind of separator, as Windows shows paths */
+			if (*c == '/')
+				*c = '\\';
 		return path;
 	}
-	return h->identity;
+	return id;
 }
 
 static void usage(FILE *f)
@@ -1308,7 +1318,7 @@ int main(int argc, char **argv)
 	if (!user && t.h.user[0])
 		user = t.h.user;
 	explicit = user != NULL;
-	identity = login_identity(identity, &t.h);
+	identity = login_identity(identity, &t.h, user);
 	if (nfl || nrf)
 		fwd_login(user, explicit, identity, t.classic);
 	fwd_reverse(rf, nrf);

@@ -86,6 +86,19 @@ Accept any device, paired or not, and unencrypted links.
 .It Fl -storage Ar dir
 bluetoothd's state directory, to check bonds in; default
 .Pa /var/lib/bluetooth .
+Where it has nothing for an adapter, as in a container beside the host's
+bluetoothd, bluetoothd's own word on each device counts: its
+.Sy Bonded
+property.
+.It Fl -backend Cm auto | bluetoothd | own
+.Cm auto ,
+the default: through bluetoothd when it is on the system bus, else owning the
+controller itself.
+.Cm bluetoothd :
+only through bluetoothd, waiting for it when it isn't there yet; for a container
+beside the host's bluetoothd, which must keep the controller.
+.Cm own :
+always owning the controller, never looking for bluetoothd.
 .It Fl -idle-timeout Ar time
 Log a session out after
 .Ar time
@@ -268,7 +281,8 @@ Root, or the
 Read the configuration file again, and say what changed.
 New sessions get the new settings; open ones keep theirs.
 .Fl -adapter ,
-.Fl -storage
+.Fl -storage ,
+.Fl -backend
 and the control socket need a restart, and the answer says so.
 An option also given on the command line keeps the command line's value.
 A line it doesn't understand rejects the whole reload: nothing changes.
@@ -320,7 +334,7 @@ or an option it doesn't know are skipped;
 and the other
 .Cm no-
 options are fine.
-A locked account is refused.
+A locked or expired account is refused.
 .It Pa /etc/dropbear/authorized_keys
 root's keys too, on OpenWrt.
 .It Pa /etc/config/btconsole
@@ -351,4 +365,19 @@ Change a setting while it runs:
 .Xr btconsole-access 5 ,
 .Xr btconsole.conf 5 ,
 .Xr bluetoothd 8 ,
-.Xr btconsole-devices 8
+.Xr btconsole-devices 8 ,
+.Xr sshd 8
+.Sh SECURITY CONSIDERATIONS
+Key logins are not
+.Xr sshd 8 :
+no ssh protocol runs.
+The box checks the users'
+.Pa authorized_keys
+as sshd does and a signature in ssh's format over a fresh challenge; the
+session itself is protected by the Bluetooth link's encryption alone, as strong
+as the pairing.
+.Fl -no-pubkey
+leaves passwords only.
+The project's
+.Pa docs/SECURITY.md
+has the details.

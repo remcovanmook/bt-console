@@ -17,17 +17,28 @@ set -eu
 ZIG=${ZIG:-zig}
 VERSION=${VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo 0.1)}
 
-# name     zig target              meson cpu_family/endian   extra flags
+# Each build assumes no more than the distributions it is packaged for do: i686 (Debian i386, no
+# SSE2), ARMv7 with VFPv3-D16 and no NEON (Debian armhf's and Alpine's and Fedora's baseline),
+# ARMv5 soft-float (Debian armel; OpenWrt's ARM targets without an FPU), 32-bit PowerPC
+# soft-float (classic FPU or none, and e500's SPE alike), MIPS64r2 (Octeon, Loongson 3; Debian
+# mips64el's baseline). zig passes -fno-PIC for static builds, which the N64 ABI ignores, and
+# warns.
+# name       zig target               meson cpu_family/endian   extra flags
 TARGETS='
-x86_64   x86_64-linux-musl        x86_64/little
-i386     x86-linux-musl           x86/little
-aarch64  aarch64-linux-musl       aarch64/little
-armv7    arm-linux-musleabihf     arm/little       -mcpu=generic+v7a
-armv6    arm-linux-musleabihf     arm/little       -mcpu=arm1176jzf_s
-riscv64  riscv64-linux-musl       riscv64/little
-mips     mips-linux-musl          mips/big         -mcpu=mips32r2 -msoft-float
-mipsel   mipsel-linux-musl        mips/little      -mcpu=mips32r2 -msoft-float
-ppc64le  powerpc64le-linux-musl   ppc64/little
+x86_64       x86_64-linux-musl        x86_64/little
+i386         x86-linux-musl           x86/little       -mcpu=i686
+aarch64      aarch64-linux-musl       aarch64/little
+armv7        arm-linux-musleabihf     arm/little       -mcpu=generic+v7a+vfp3d16-neon-d32
+armv6        arm-linux-musleabihf     arm/little       -mcpu=arm1176jzf_s
+armv5        arm-linux-musleabi       arm/little       -mcpu=arm926ej_s
+riscv64      riscv64-linux-musl       riscv64/little
+mips         mips-linux-musl          mips/big         -mcpu=mips32r2 -msoft-float
+mipsel       mipsel-linux-musl        mips/little      -mcpu=mips32r2 -msoft-float
+mips64       mips64-linux-muslabi64   mips64/big       -mcpu=mips64r2 -Wno-option-ignored
+mips64el     mips64el-linux-muslabi64 mips64/little    -mcpu=mips64r2 -Wno-option-ignored
+ppc64le      powerpc64le-linux-musl   ppc64/little
+powerpc      powerpc-linux-musleabi   ppc/big          -mcpu=ppc
+loongarch64  loongarch64-linux-musl   loongarch64/little
 '
 
 cd "$(dirname "$0")/.."
@@ -53,6 +64,7 @@ meson_list() {
 #    model. Compiling and linking always use the exact target and flags.
 #  - preprocessing standard input ("-", basu's errno list): zig 0.17 doesn't find the libc headers
 #    for it, so the input goes through a file.
+#  - ARMv5: links in tools/armv5-atomics.c, the __sync_* functions zig's compiler_rt needs there.
 make_cc() {
 	name=$1 target=$2
 	shift 2
@@ -60,17 +72,24 @@ make_cc() {
 	x86-*) probe="x86_64-${target#x86-} -m32" ;;
 	*) probe=$target ;;
 	esac
+	extra=
+	if [ "$name" = armv5 ]; then
+		$ZIG cc -target "$target" "$@" -O2 -Wall -Wextra -Werror -c tools/armv5-atomics.c \
+			-o "build/$name/atomics.o" || return 1
+		extra="$TOP/build/$name/atomics.o"
+	fi
 	cat > "build/$name/cc" <<-EOF
 	#!/bin/sh
-	pp= stdin=
+	pp= stdin= link=$extra
 	for a; do
 		case "\$a" in
 		-Wl,--version) echo "LLD 18.1.6 (compatible with GNU linkers)"; exit 0 ;;
 		-E) pp=1 ;;
 		-) stdin=1 ;;
+		-c|-S|-fsyntax-only|-M|-MM|--version|-v|-dumpversion|-dumpmachine|-print-*) link= ;;
 		esac
 	done
-	[ -n "\$pp" ] || exec $ZIG cc -target $target $* "\$@"
+	[ -n "\$pp" ] || exec $ZIG cc -target $target $* "\$@" \$link
 	[ -n "\$stdin" ] || exec $ZIG cc -target $probe "\$@"
 	tmp=\$(mktemp -d) && cat > "\$tmp/stdin.c" || exit 1
 	n=\$#
@@ -89,8 +108,12 @@ make_cc() {
 
 # Static libbasu for one target, into build/NAME/prefix.
 build_basu() {
-	name=$1 family=${2%/*} endian=${2#*/}
-	[ -f "build/$name/prefix/lib/libbasu.a" ] && return 0
+	name=$1 family=${2%/*} endian=${2#*/} built="$3"
+	# built again when the target or the flags change: build/NAME/basu-built says what it was built for
+	if [ -f "build/$name/prefix/lib/libbasu.a" ] && [ "$(cat "build/$name/basu-built" 2>/dev/null)" = "$built" ]; then
+		return 0
+	fi
+	rm -rf "build/$name/prefix" "build/$name/basu"
 	# shellcheck disable=SC2086
 	cat > "build/$name/cross.ini" <<-EOF
 	[binaries]
@@ -103,6 +126,7 @@ build_basu() {
 	endian = '$endian'
 	EOF
 	tools/basu.sh "build/$name/prefix" "build/$name/cross.ini" || { echo "$name: basu build failed" >&2; return 1; }
+	echo "$built" > "build/$name/basu-built"
 }
 
 want=" ${*:-all} "
@@ -120,13 +144,13 @@ echo "$TARGETS" | while read -r name target meson flags; do
 			target=${target}eabi ;;
 	esac
 	# shellcheck disable=SC2086
-	make_cc "$name" "$target" $flags
-	if build_basu "$name" "$meson" &&
+	make_cc "$name" "$target" $flags || { echo "$name: FAILED (compiler wrapper)" >&2; echo "$name" >> build/failed; continue; }
+	if build_basu "$name" "$meson" "$target $flags" &&
 	   make -s clean &&
 	   make -s BASU="$TOP/build/$name/prefix" VERSION="$VERSION" CC="$TOP/build/$name/cc" \
 		CFLAGS="-Os ${WERROR:+-Werror}" LDFLAGS="-static -s" >/dev/null; then
 		mv btconsole "$out"
-		printf '%-9s %8s bytes  %s\n' "$name" "$(wc -c < "$out")" "$target $flags"
+		printf '%-12s %8s bytes  %s\n' "$name" "$(wc -c < "$out")" "$target $flags"
 	else
 		echo "$name: FAILED ($target $flags)" >&2
 		echo "$name" >> build/failed

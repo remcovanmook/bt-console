@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "ev.h"
@@ -23,16 +24,32 @@ static int chan = -1;		/* the L2CAP channel's listener */
 static unsigned chan_psm;
 static int on;			/* the BLE transports are up */
 
-int ble_bonded(const bdaddr_t *local, const char *peer)
+/*
+ * A key in bluetoothd's state directory, <storage>/<adapter>/<device>/info, says the device bonded.
+ * An encrypted link alone doesn't: with no pairing agent the kernel accepts "just works" pairing
+ * without bonding from any device, which gives an encrypted link with a throwaway key.
+ *
+ * Where the directory has nothing for the adapter, btconsole can't see it: in a container
+ * (Home Assistant's add-ons) bluetoothd's directory stays on the host. bluetoothd says then, by
+ * its Device1.Bonded, which is the same stored key. Our own backend makes the adapter's directory
+ * when it starts, so it is always the files there.
+ */
+int bonded_key(const bdaddr_t *local, const char *peer, int le)
 {
-	static const char *const groups[] = { "LongTermKey", "PeripheralLongTermKey", "SlaveLongTermKey" };
+	static const char *const ltks[] = { "LongTermKey", "PeripheralLongTermKey", "SlaveLongTermKey" };
 	char la[18], path[PATH_MAX], v[40];
+	struct stat st;
 	size_t i;
 
 	ba2str(local, la);
+	snprintf(path, sizeof(path), "%s/%s", opt.storage, la);
+	if (stat(path, &st) < 0)
+		return bluez_bonded(la, peer) == 1;
 	snprintf(path, sizeof(path), "%s/%s/%s/info", opt.storage, la, peer);
-	for (i = 0; i < sizeof(groups) / sizeof(groups[0]); i++)
-		if (keyfile_get(path, groups[i], "Key", v, sizeof(v)) == 0)
+	if (!le)
+		return keyfile_get(path, "LinkKey", "Key", v, sizeof(v)) == 0;
+	for (i = 0; i < sizeof(ltks) / sizeof(ltks[0]); i++)
+		if (keyfile_get(path, ltks[i], "Key", v, sizeof(v)) == 0)
 			return 1;
 	return 0;
 }
@@ -49,7 +66,7 @@ static void on_chan(int fd, short revents, void *ud)
 	ba2str(&peer.l2_bdaddr, who);
 	if (getsockname(s, (struct sockaddr *)&local, &llen) < 0)
 		local.l2_bdaddr = own_addr;
-	if (!opt.insecure && !ble_bonded(&local.l2_bdaddr, who)) {
+	if (!opt.insecure && !bonded_key(&local.l2_bdaddr, who, 1)) {
 		logmsg("%s: refused on the L2CAP channel: not paired with this adapter (no stored key)", who);
 		close(s);
 		return;

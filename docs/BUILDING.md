@@ -46,12 +46,12 @@ pip install ziglang
 ZIG="python3 -m ziglang" tools/cross-build.sh            # all of them, or name some: aarch64 mips
 ```
 
-`tools/cross-build.sh` cross-compiles with zig into `dist/`: static musl binaries of `btconsole` for x86_64, i386, aarch64, armv7, armv6, riscv64, mips, mipsel and ppc64le, and the Windows client for x86_64 and arm64. For each Linux target it builds basu and links it in; that needs meson, ninja and gperf.
+`tools/cross-build.sh` cross-compiles with zig into `dist/`: static musl binaries of `btconsole` for x86_64, i386 (i686), aarch64, armv7 (VFPv3-D16, no NEON), armv6, armv5 (soft-float), riscv64, mips, mipsel, mips64 and mips64el (MIPS64r2), ppc64le, powerpc (32-bit, soft-float) and loongarch64, each for the baseline of the distributions it is packaged for, and the Windows client for x86_64 and arm64. For each Linux target it builds basu and links it in; that needs meson, ninja and gperf.
 
 ## The clients
 
 - **Linux:** the same binary as the server: `make`.
-- **macOS:** `cd macos && make` (Xcode command line tools) builds `btconsole`. `make universal` builds for Apple silicon and Intel.
+- **macOS:** `cd macos && make` (Xcode command line tools) builds `btconsole`. `make universal` builds for Apple silicon and Intel. The key login's C (`src/clientauth.c`, `sshagent.c`, `sshkey.c` and the vendored crypto) is compiled per architecture with clang and called from Swift through `macos/src/bridge.h`.
 - **Windows:** `tools/cross-build.sh win-x86_64 win-aarch64`, on any machine with zig.
 
 ## Making a release
@@ -60,5 +60,6 @@ ZIG="python3 -m ziglang" tools/cross-build.sh            # all of them, or name 
 2. **On a Mac,** at the tag: `tools/build-macos.sh` makes `dist/btconsole-vX.Y.Z-macos.tar.gz`. Copy it to the build host.
 3. **On a Linux build host** (zig, meson, ninja, gperf, [nfpm](https://nfpm.goreleaser.com), fakeroot, and [apk-tools 3](https://gitlab.alpinelinux.org/alpine/apk-tools) for OpenWrt's packages: `APK=` if it isn't `apk` on the PATH), at the tag: `tools/release.sh --macos btconsole-vX.Y.Z-macos.tar.gz` builds everything into `release/vX.Y.Z/`. The header of `tools/release.sh` lists what a release holds.
 4. **Upload:** `--draft` also uploads it as a draft GitHub release; gh needs write access to the repository. Otherwise: `gh release create vX.Y.Z --draft --verify-tag --notes-file release/vX.Y.Z.notes release/vX.Y.Z/*`. Check the draft and publish it.
+5. **The recipes and the add-on:** update the version and the two source checksums in `packaging/recipes/` (its README says where), and the version in `packaging/homeassistant/btconsole/config.yaml` (Home Assistant builds the add-on from that release), once the release is out.
 
 **How the installer works:** `btconsole-install.ps1` is [hexec](https://github.com/remcovanmook/hexec) with its default filled in: a `uname` case that maps each platform to that release's installer and its SHA-256. `.../releases/latest/download/btconsole-install.ps1` always serves the newest release's copy, so that link never changes, while each copy installs only the files it was built with. On Linux and macOS it runs a self-installer (`packaging/install.sh` with the files appended, which needs only a POSIX shell); on Windows, `packaging/windows-install.ps1`.

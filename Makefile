@@ -40,7 +40,7 @@ all: btconsole
 HDRS      := $(wildcard src/*.h)
 
 $(LIBBASU):
-	tools/basu.sh $(BASU)
+	CC="$(CC)" tools/basu.sh $(BASU)
 
 btconsole: $(SRCS) $(HDRS) src/ble-profiles.inc $(LIBBASU)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $(SRCS) $(LDLIBS)
@@ -156,8 +156,8 @@ tests/term-test: tests/term-test.c src/term.c src/term.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $(LDFLAGS) -o $@ tests/term-test.c src/term.c
 
 # SSH keys and signatures, against ssh-keygen's (tests/sshkey-test.c, tests/sshkey/)
-tests/sshkey-test: tests/sshkey-test.c $(CRYPTO) src/sshagent.c $(HDRS)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $(LDFLAGS) -o $@ tests/sshkey-test.c $(CRYPTO) src/sshagent.c
+tests/sshkey-test: tests/sshkey-test.c $(CRYPTO) src/sshagent.c src/clientauth.c $(HDRS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $(LDFLAGS) -o $@ tests/sshkey-test.c $(CRYPTO) src/sshagent.c src/clientauth.c
 
 # the box's login checks: shadow formats and rules, authorized_keys, a signed login (tests/login-test.c)
 tests/login-test: tests/login-test.c $(LOGIN) $(CRYPTO) src/access.c src/util.c src/sha512crypt.c $(HDRS)

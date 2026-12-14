@@ -1010,20 +1010,23 @@ static const char *login_user(const struct target *t, int *explicit)
 	return NULL;
 }
 
-/* -I, or the hosts file's identity= (~/ for the home directory). */
+/* -I, or the hosts file's identity= for the user (~/ for the home directory). */
 static const char *login_identity(const struct target *t)
 {
 	static char path[PATH_MAX];
+	const char *ids[HOST_IDENTITIES], *id;
+	int explicit, i;
 
 	if (t->identity)
 		return t->identity;
-	if (!t->h.identity[0])
-		return NULL;
-	if (!strncmp(t->h.identity, "~/", 2)) {
-		home_dir(path, sizeof(path), t->h.identity + 2);
+	for (i = 0; i < t->h.nidentity; i++)
+		ids[i] = t->h.identity[i];
+	id = ca_identity(ids, t->h.nidentity, login_user(t, &explicit));
+	if (id && !strncmp(id, "~/", 2)) {
+		home_dir(path, sizeof(path), id + 2);
 		return path;
 	}
-	return t->h.identity;
+	return id;
 }
 
 /* The forwards log in too (forward.h). */

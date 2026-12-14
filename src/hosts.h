@@ -4,11 +4,12 @@
  *
  *   nanopi  classic=AA:BB:CC:DD:EE:FF le=AA:BB:CC:DD:EE:FF/public last=l2cap l2cap_ms=310 rfcomm_ms=1150
  *   aircon  le=11:22:33:44:55:66/random profile=airconsole
- *   lab     classic=11:22:33:44:55:77 user=ops identity=~/.ssh/lab_ed25519
+ *   lab     classic=11:22:33:44:55:77 user=ops identity=~/.ssh/lab_ed25519 identity=root:~/.ssh/lab_sk
  *
  * classic= and channel= are for RFCOMM, le= for Bluetooth LE (macOS writes a CoreBluetooth ID
  * there), profile= names a BLE serial adapter's kind; user= and identity= are who logs in, with
- * which key first, as ssh's User and IdentityFile (written by hand); last= and the times are what the client
+ * which key first, as ssh's User and IdentityFile (written by hand; identity=USER:FILE is that user's key,
+ * and there can be several); last= and the times are what the client
  * learned connecting (btconsole.c). Keys it doesn't know are kept as they are. Also read: lines of
  * the short form "name address [channel]" (classic), and ~/.bleconsole/hosts, whose lines are
  * "name address [public|random] [profile]" (LE).
@@ -18,6 +19,8 @@
 
 #include <stddef.h>
 
+#define HOST_IDENTITIES	8	/* identity= fields kept for a box */
+
 struct host {
 	char name[128];
 	char classic[18];	/* "": not known */
@@ -26,7 +29,8 @@ struct host {
 	int le_random;		/* -1: not said, 0: public, 1: random */
 	char profile[40];
 	char user[33];		/* user=: the user to log in as; "": not said */
-	char identity[256];	/* identity=: a key file to offer first; "": none */
+	char identity[HOST_IDENTITIES][256];	/* identity=FILE or USER:FILE: a key file to offer first (ca_identity()) */
+	int nidentity;
 	int box;		/* box=btconsole: it is btconsole serve (it sent a link report), so it takes a key login */
 	char last[8];		/* "rfcomm", "l2cap", "gatt" or "" */
 	long rfcomm_ms, l2cap_ms;	/* 0: not known */

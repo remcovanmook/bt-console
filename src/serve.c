@@ -46,6 +46,7 @@ static const struct option long_opts[] = {
 	{ "max-sessions", required_argument, NULL, 'n' },
 	{ "insecure", no_argument, NULL, 'I' },
 	{ "storage", required_argument, NULL, 's' },
+	{ "backend", required_argument, NULL, 'Z' },
 	{ "no-rfcomm", no_argument, NULL, 'R' },
 	{ "no-connectable", no_argument, NULL, 'C' },
 	{ "no-sdp", no_argument, NULL, 'S' },
@@ -129,6 +130,10 @@ static void serve_usage(FILE *f)
 		"      --insecure        accept any device, paired or not, and unencrypted links\n"
 		"      --storage DIR     bluetoothd's state directory, to check bonds (default\n"
 		"                        /var/lib/bluetooth)\n"
+		"      --backend B       auto (the default): through bluetoothd when it runs, else\n"
+		"                        owning the controller; bluetoothd: only through it, waiting\n"
+		"                        for it (a container beside the host's bluetoothd); own:\n"
+		"                        always owning the controller\n"
 		"      --idle-timeout T  log a session out after T with no input from the client\n"
 		"                        (seconds, or e.g. 15m, 1h; 0 = never, the default). It\n"
 		"                        warns a minute before\n"
@@ -231,6 +236,7 @@ static void defaults(struct options *o)
 {
 	memset(o, 0, sizeof(*o));
 	o->storage = "/var/lib/bluetooth";
+	o->want = -1;
 	o->max_sessions = DEFAULT_MAX_SESSIONS;
 	o->winsize = 1;
 	o->pubkey = 1;
@@ -385,6 +391,16 @@ static int parse_options(struct options *o, char *err, size_t errlen, int *help)
 			break;
 		case 'I': o->insecure = 1; break;
 		case 's': o->storage = a; break;
+		case 'Z':
+			if (!strcmp(a, "auto"))
+				o->want = -1;
+			else if (!strcmp(a, "bluetoothd"))
+				o->want = BACKEND_BLUETOOTHD;
+			else if (!strcmp(a, "own"))
+				o->want = BACKEND_OWN;
+			else
+				return snprintf(err, errlen, "--backend %s: auto, bluetoothd or own", a), -1;
+			break;
 		case 'R': o->rfcomm = 0; break;
 		case 'C': o->connectable = 0; break;
 		case 'S': o->sdp = 0; break;
@@ -597,6 +613,10 @@ int daemon_reload(say_fn say, void *ud)
 		say(ud, "restart needed: storage");
 		o.storage = old.storage;
 	}
+	if (o.want != old.want) {
+		say(ud, "restart needed: backend");
+		o.want = old.want;
+	}
 	if (!same_str(o.control, old.control) || !same_str(o.control_group, old.control_group)) {
 		say(ud, "restart needed: control socket");
 		o.control = old.control;
@@ -678,8 +698,8 @@ int daemon_reload(say_fn say, void *ud)
 
 enum backend backend;
 
-/* bluetoothd if org.bluez has an owner on the system bus; else our own. */
-static int choose_backend(void)
+/* Does org.bluez have an owner on the system bus? */
+static int bluetoothd_on_bus(void)
 {
 	sd_bus *bus = NULL;
 	sd_bus_message *m = NULL;
@@ -691,10 +711,39 @@ static int choose_backend(void)
 		sd_bus_message_read(m, "b", &owned);
 	sd_bus_message_unref(m);
 	sd_bus_unref(bus);
-	if (owned) {
-		backend = BACKEND_BLUETOOTHD;
-		logmsg("backend: bluetoothd (org.bluez is on the system bus)");
+	return owned;
+}
+
+/*
+ * bluetoothd if org.bluez has an owner on the system bus; else our own. --backend bluetoothd
+ * waits for bluetoothd instead (until SIGTERM or SIGINT, which are blocked here: -1); --backend
+ * own doesn't look.
+ */
+static int choose_backend(void)
+{
+	struct timespec two = { 2, 0 };
+	sigset_t stop;
+
+	if (opt.want == BACKEND_OWN) {
+		backend = BACKEND_OWN;
+		logmsg("backend: own (--backend own)");
 		return 0;
+	}
+	sigemptyset(&stop);
+	sigaddset(&stop, SIGTERM);
+	sigaddset(&stop, SIGINT);
+	for (int waiting = 0;; waiting = 1) {
+		if (bluetoothd_on_bus()) {
+			backend = BACKEND_BLUETOOTHD;
+			logmsg("backend: bluetoothd (org.bluez is on the system bus)");
+			return 0;
+		}
+		if (opt.want != BACKEND_BLUETOOTHD)
+			break;
+		if (!waiting)
+			logmsg("waiting for bluetoothd on the system bus (--backend bluetoothd)");
+		if (sigtimedwait(&stop, NULL, &two) > 0)
+			return -1;
 	}
 	backend = BACKEND_OWN;
 	logmsg("backend: own (no bluetoothd)");
@@ -722,7 +771,7 @@ static int on_name_owner(sd_bus_message *m, void *ud, sd_bus_error *e)
 
 	if (sd_bus_message_read(m, "sss", &name, &old, &new) < 0 || strcmp(name, "org.bluez"))
 		return 0;
-	if ((backend == BACKEND_OWN && *new) || (backend == BACKEND_BLUETOOTHD && !*new)) {
+	if ((backend == BACKEND_OWN && *new && opt.want != BACKEND_OWN) || (backend == BACKEND_BLUETOOTHD && !*new)) {
 		logmsg("bluetoothd %s the system bus: stopping, to start again on the %s backend",
 		       *new ? "appeared on" : "left", *new ? "bluetoothd" : "own");
 		backend_changed = 1;

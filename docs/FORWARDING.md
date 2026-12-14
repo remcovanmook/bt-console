@@ -1,6 +1,6 @@
 # Port forwarding
 
-`btconsole -L` reaches ports on a box's localhost over Bluetooth, and nothing beyond it, ssh style. It's for when the box's network is down, or the box has none: a shell over ssh, a web UI, a file of a few megabytes. `btconsole -R` is the other way round: a port on the box's localhost that reaches one on the laptop's, for a package manager on the box to fetch through a proxy on the laptop.
+`btconsole -L` reaches ports on a box's localhost over Bluetooth, and nothing beyond it, with ssh's options but not ssh: the forwards go over the Bluetooth link, protected by its encryption alone ([SECURITY.md](SECURITY.md#key-logins-ssh-keys-not-ssh)). It's for when the box's network is down, or the box has none: a shell over ssh, a web UI, a file of a few megabytes. `btconsole -R` is the other way round: a port on the box's localhost that reaches one on the laptop's, for a package manager on the box to fetch through a proxy on the laptop.
 
 ```bash
 # on the box, once: this laptop may reach ssh and the web UI
@@ -23,7 +23,7 @@ ssh -p 2222 kim@localhost        # in another terminal
 
 ## Logging in
 
-Forwarding logs in as a user, as the console does: `btconsole kim@nanopi -L 2222:22`, `-l kim`, or your own user name.
+Forwarding logs in as a user, as the console does, in all three clients: `btconsole kim@nanopi -L 2222:22`, `-l kim`, or your own user name.
 
 - **With a key** from the user's `~/.ssh/authorized_keys` on the box ([README](../README.md#keys)): nothing is asked.
 - **Else with the user's password,** which the client asks on its terminal, as ssh does: `kim@nanopi's password (for forwarding): `. The box checks it with PAM's `unix_chkpwd` where there is one (Debian, Ubuntu, Fedora, Alpine with linux-pam), else against `/etc/shadow` (`$6$`, `$5$` and `$1$`, as on OpenWrt). 3 tries, 3 seconds after each wrong one; a locked or expired account is refused. The rest of the system's PAM stack (2FA, LDAP) isn't run: a box that needs it can make the user's line `key`.
