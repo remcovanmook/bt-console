@@ -20,7 +20,9 @@ work=$(dirname "$prefix")
 log=$work/basu.log
 
 [ -f "$prefix/lib/libbasu.a" ] && exit 0
-for t in git meson ninja gperf; do
+need="meson ninja gperf"
+[ -d "$BASU_SRC" ] || need="git $need"	# git only to fetch it
+for t in $need; do
 	command -v "$t" >/dev/null || { echo "basu: $t is needed to build it (apt install git meson ninja-build gperf)" >&2; exit 1; }
 done
 if [ ! -d "$BASU_SRC" ]; then

@@ -1,7 +1,8 @@
 # nfpm config for the .deb, .rpm and Alpine .apk packages, and OpenWrt's .ipk. tools/release.sh
 # runs it once per architecture and format, with:
-#   ARCH       Go-style architecture (amd64, 386, arm64, arm7, arm6, riscv64, ppc64le), or for
-#              .ipk OpenWrt's (mips_24kc, mipsel_24kc)
+#   ARCH       Go-style architecture (amd64, 386, arm64, arm7, arm6, arm5, riscv64, ppc64le), or the
+#              format's own name (powerpc, loong64, loongarch64), or for .ipk OpenWrt's
+#              (aarch64_cortex-a53, mipsel_24kc, ...): tools/release.sh's pkg_arch
 #   VERSION    e.g. 0.1.0, or 0.0.0+git88de489 for an untagged build
 # It runs in a staging directory: btconsole, the service files with /usr/bin paths,
 # conf/, man/ (gzipped man pages, as under /usr/share/man), scripts/.

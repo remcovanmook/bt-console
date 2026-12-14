@@ -40,7 +40,7 @@ all: btconsole
 HDRS      := $(wildcard src/*.h)
 
 $(LIBBASU):
-	tools/basu.sh $(BASU)
+	CC="$(CC)" tools/basu.sh $(BASU)
 
 btconsole: $(SRCS) $(HDRS) src/ble-profiles.inc $(LIBBASU)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $(SRCS) $(LDLIBS)

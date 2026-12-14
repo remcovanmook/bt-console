@@ -17,8 +17,8 @@
 #   btconsole-macos.sh             the macOS client, as a self-installer (with --macos)
 #   btconsole-windows-ARCH.exe     the Windows client (x64, arm64), and
 #   btconsole-windows-install.ps1  what installs it for the user
-#   btconsole_*.deb, *.rpm, *.apk  packages, and for OpenWrt on mips and mipsel *_24kc.ipk (opkg,
-#                                  to 24.10) and *_24kc.apk (apk-tools 3, 25.12 on)
+#   btconsole_*.deb, *.rpm, *.apk  packages, and for OpenWrt *.ipk (opkg, to 24.10) and *.apk
+#                                  (apk-tools 3, 25.12 on), named for its architectures
 #   btconsole-VERSION-src.tar.gz, basu-TAG-src.tar.gz, SHA256SUMS
 #
 #   ZIG, BASU_SRC, BASU_TAG, BASU_URL   as for tools/cross-build.sh
@@ -131,22 +131,37 @@ self_installer() {	# self_installer ARCH TARGZ OUT
 	chmod 755 "$3"
 }
 
-# Go-style architecture for nfpm, and the package formats that have a distribution for it
+# The packages made from each Linux build, a line each: an architecture, and the formats that
+# call it that (FMT=NAME where one calls it otherwise). deb, rpm and apk (Alpine) take nfpm's
+# Go-style names; ipk (OpenWrt's opkg, to 24.10) and apk3 (OpenWrt's apk-tools 3, 25.12 on)
+# OpenWrt's, one package for each OpenWrt architecture the build runs on. A build is made for
+# the baseline of what it is packaged for (tools/cross-build.sh).
 pkg_arch() {
 	case $1 in
-	x86_64) echo "amd64 deb rpm apk" ;;
-	i386) echo "386 deb rpm apk" ;;
-	aarch64) echo "arm64 deb rpm apk" ;;
-	armv7) echo "arm7 rpm apk" ;;
-	armv6) echo "arm6 deb apk" ;;	# Debian armhf and Raspberry Pi OS (armv6) alike
-	riscv64) echo "riscv64 deb rpm apk" ;;
+	x86_64) echo "amd64 deb rpm apk"; openwrt x86_64 ;;
+	i386) echo "386 deb rpm apk"; openwrt i386_pentium4 ;;
+	aarch64) echo "arm64 deb rpm apk"
+		openwrt aarch64_generic aarch64_cortex-a53 aarch64_cortex-a72 aarch64_cortex-a76 ;;
+	armv7) echo "arm7 rpm apk"	# VFPv3-D16, no NEON: every OpenWrt ARMv7 target with an FPU
+		openwrt arm_cortex-a5_vfpv4 arm_cortex-a7_neon-vfpv4 arm_cortex-a7_vfpv4 arm_cortex-a8_vfpv3 \
+			arm_cortex-a9_neon arm_cortex-a9_vfpv3-d16 arm_cortex-a15_neon-vfpv4 ;;
+	armv6) echo "arm6 deb apk"	# Debian armhf and Raspberry Pi OS (armv6) alike
+		openwrt arm_arm1176jzf-s_vfp ;;
+	armv5) echo "arm5 deb"		# Debian armel; soft-float, so also the ARM targets without an FPU
+		openwrt arm_arm926ej-s arm_xscale arm_mpcore arm_cortex-a7 arm_cortex-a9 ;;
+	riscv64) echo "riscv64 deb rpm apk"; openwrt riscv64_riscv64 ;;
 	ppc64le) echo "ppc64le deb rpm apk" ;;
-	# OpenWrt's opkg (to 24.10): mips32r2 routers, ath79 and lantiq, ramips (MT7621, MT76x8)
-	mips) echo "mips_24kc ipk apk3" ;;
-	mipsel) echo "mipsel_24kc ipk apk3" ;;
-	*) echo "" ;;
+	# mips32r2 debs: EdgeOS (Debian), on the USG and the EdgeRouters: Octeon is mips, the ER-X mipsel
+	mips) echo "mips deb"; openwrt mips_24kc mips_4kec ;;		# ath79, lantiq, realtek
+	mipsel) echo "mipsle deb"; openwrt mipsel_24kc mipsel_74kc ;;	# ramips (MT7621, MT76x8)
+	mips64) openwrt mips64_octeonplus mips64_mips64r2 ;;	# octeon (EdgeRouter Lite, ER-4/6/12)
+	mips64el) echo "mips64le deb"; openwrt mips64el_mips64r2 ;;	# Debian ports; Loongson 3
+	powerpc) echo "powerpc deb"			# Debian ports; soft-float, so e500 (SPE) too
+		openwrt powerpc_8548 powerpc_464fp ;;
+	loongarch64) echo "loong64 deb rpm=loongarch64 apk=loongarch64"; openwrt loongarch64_generic ;;
 	esac
 }
+openwrt() { for a; do echo "$a ipk apk3"; done; }
 
 # OpenWrt 25.12's apk-tools 3 package, laid out as OpenWrt's own: the files, the lists sysupgrade
 # keeps the configuration by in lib/apk/packages, and the scripts, post-upgrade with PKG_UPGRADE=1.
@@ -193,24 +208,30 @@ for bin in dist/btconsole-linux-*; do
 	tar -C "$s" --owner=0 --group=0 --numeric-owner --sort=name -cf - . | gzip -9n > "$stage/$arch.tar.gz"
 	self_installer "$arch" "$stage/$arch.tar.gz" "$out/btconsole-linux-$arch.sh"
 
-	set -- $(pkg_arch "$arch")
-	[ $# -gt 0 ] || continue
-	goarch=$1
-	shift
+	pkg_arch "$arch" > "$stage/pkgs-$arch"
+	[ -s "$stage/pkgs-$arch" ] || continue
 	p=$stage/pkg-$arch	# package layout: /usr/bin/btconsole
 	cp -R "$s" "$p"
 	sed -i 's|@PREFIX@|/usr|g' "$p/systemd/"*.service
 	sed -i 's|/usr/local/bin/btconsole|/usr/bin/btconsole|g' "$p/sysvinit/"* "$p/openrc/"*
 	mkdir -p "$p/scripts"
 	cp packaging/postinstall.sh packaging/preremove.sh "$p/scripts/"
-	for fmt; do
-		if [ "$fmt" = apk3 ]; then
-			openwrt_apk "$p" "$goarch" "$out/btconsole_${pkgver}${pkgmeta:++$pkgmeta}_$goarch.apk"
-			continue
-		fi
-		(cd "$p" && ARCH=$goarch VERSION=$pkgver${pkgmeta:++$pkgmeta} \
-			"$NFPM" package -f "$TOP/packaging/nfpm.yaml" -p "$fmt" -t "$out/" >/dev/null)
-	done
+	while read -r line; do
+		set -- $line
+		name=$1
+		shift
+		for fmt; do
+			a=$name
+			case $fmt in *=*) a=${fmt#*=} fmt=${fmt%%=*} ;; esac
+			if [ "$fmt" = apk3 ]; then
+				rm -rf "$p/apk-root"
+				openwrt_apk "$p" "$a" "$out/btconsole_${pkgver}${pkgmeta:++$pkgmeta}_$a.apk"
+				continue
+			fi
+			(cd "$p" && ARCH=$a VERSION=$pkgver${pkgmeta:++$pkgmeta} \
+				"$NFPM" package -f "$TOP/packaging/nfpm.yaml" -p "$fmt" -t "$out/" >/dev/null)
+		done
+	done < "$stage/pkgs-$arch"
 done
 
 # ---- Windows: the client and the script that installs it --------------------------------------
@@ -254,11 +275,17 @@ cat > "$stage/hexec-defaults" <<-EOF
 	Linux/aarch64 | Linux/arm64) $(pick btconsole-linux-aarch64.sh) ;;
 	Linux/armv7* | Linux/armv8l) $(pick btconsole-linux-armv7.sh) ;;
 	Linux/armv6*) $(pick btconsole-linux-armv6.sh) ;;
+	Linux/armv5*) $(pick btconsole-linux-armv5.sh) ;;
+	Linux/ppc) $(pick btconsole-linux-powerpc.sh) ;;
+	Linux/loongarch64) $(pick btconsole-linux-loongarch64.sh) ;;
 	Linux/riscv64) $(pick btconsole-linux-riscv64.sh) ;;
 	Linux/ppc64le) $(pick btconsole-linux-ppc64le.sh) ;;
-	Linux/mips)	# uname doesn't tell the byte order: /bin/sh's ELF header does
-	    case \$(od -An -tx1 -j5 -N1 /bin/sh) in
-	    *01*) $(pick btconsole-linux-mipsel.sh) ;;
+	Linux/mips | Linux/mips64)	# uname tells neither the byte order nor the userland's word size:
+	    # /bin/sh's ELF header does (class 1 or 2: 32 or 64 bits; data 1 or 2: little or big-endian)
+	    case \$(od -An -tx1 -j4 -N2 /bin/sh | tr -d ' \\n') in
+	    0101) $(pick btconsole-linux-mipsel.sh) ;;
+	    0201) $(pick btconsole-linux-mips64el.sh) ;;
+	    0202) $(pick btconsole-linux-mips64.sh) ;;
 	    *) $(pick btconsole-linux-mips.sh) ;;
 	    esac ;;
 	$darwin
