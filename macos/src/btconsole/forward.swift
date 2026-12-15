@@ -411,6 +411,7 @@ final class Forwarder: NSObject {
             next()
             return
         }
+        cancelPassword()   // the login is over: the terminal back before a console takes it
         say("control channel to \(name): \(why)\(withConsole ? "; forwarding stopped" : "")")
         if reverses.contains(where: { !$0.up }) {   // what -R asked for never came: btconsole fails
             // a refused login has said why; this is for a box that closes on "listen"

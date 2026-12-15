@@ -74,6 +74,13 @@ static struct link_key lks[MAX_KEYS];
 static struct ltk ltks[MAX_KEYS];
 static struct irk irks[MAX_KEYS];
 static int n_lk, n_ltk, n_irk;
+/*
+ * The kernel takes a management command of 1028 bytes at most: 28 long-term keys (36 bytes each),
+ * where 40 link keys and 44 identity keys fit. One more and the whole load is refused, and no
+ * device gets in over LE. Kernels that let the socket's limit be raised (mgmt_open) take MAX_KEYS.
+ */
+#define LTKS_DEFAULT		28
+static int max_ltk = LTKS_DEFAULT, more_ltk;
 
 static int unhex(const char *s, uint8_t *out, int n)
 {
@@ -221,8 +228,16 @@ static int load_ltk(const char *peer, const char *group, int type, int central)
 	char key[40], v[32];
 	struct ltk *k = &ltks[n_ltk];
 
-	if (n_ltk == MAX_KEYS || info_get(peer, group, "Key", key, sizeof(key)) < 0 || strlen(key) < 32 ||
-	    unhex(key, k->val, 16) < 0)
+	if (info_get(peer, group, "Key", key, sizeof(key)) < 0 || strlen(key) < 32)
+		return 0;
+	if (n_ltk >= max_ltk) {
+		if (!more_ltk++)
+			logmsg("%s: its long-term key isn't loaded, nor those after it: the kernel takes %d at a time. "
+			       "These devices can't connect over LE until others are removed (btconsole devices remove)",
+			       peer, max_ltk);
+		return 0;
+	}
+	if (unhex(key, k->val, 16) < 0)
 		return 0;
 	set_addr(k->addr, peer, type);
 	k->central = central;
@@ -263,7 +278,7 @@ static void load_keys(void)
 	struct dirent *e;
 	DIR *d;
 
-	n_lk = n_ltk = n_irk = 0;
+	n_lk = n_ltk = n_irk = more_ltk = 0;
 	snprintf(dir, sizeof(dir), "%s/%s", storage, adapter_str);
 	d = opendir(dir);
 	if (!d)
@@ -309,6 +324,29 @@ static void mgmt_send(uint16_t op, const void *data, size_t len)
 }
 
 static long long pair_until;
+static char pair_who[18];	/* the device whose pairing closed pairing mode: the rest of its keys still come */
+
+/*
+ * A new key for WHO (ADDR: its address and type): not kept if pairing mode has closed, for
+ * another device, while this one was still pairing. The first device to pair is the one that was
+ * let in; a second one, accepted while the window was open, would be bonded behind its back.
+ * QUIET for the identity key, which comes before the others: they say it and unpair.
+ */
+static int key_unwanted(const char *who, const uint8_t *addr, int quiet)
+{
+	uint8_t cp[8];
+
+	if (pair_until || !strcmp(who, pair_who) || has_keys(who, 0) || has_keys(who, 1))
+		return 0;
+	if (quiet)
+		return 1;
+	logmsg("pairing: %s was still pairing when pairing mode closed: its key isn't kept, and it is unpaired", who);
+	memcpy(cp, addr, 7);
+	cp[7] = 1;	/* and disconnected */
+	mgmt_send(0x001b, cp, 8);
+	return 1;
+}
+
 static void pairing_done(const char *who);
 
 static int adapter_added;	/* Index Added for ours: set it up (again) */
@@ -410,16 +448,19 @@ static void mgmt_event(const uint8_t *buf, ssize_t n)
 		logmsg("pairing: %s asks for a %s: refused", addr_str(p, who), ev == 0x000e ? "PIN" : "passkey");
 		mgmt_send(ev == 0x000e ? 0x0017 : 0x001f, p, 7);
 		break;
-	case 0x0009:	/* New Link Key: store hint, address, type, key, PIN length */
+	case 0x0009: {	/* New Link Key: store hint, address, type, key, PIN length */
+		int keep;
+
 		addr_str(p + 1, who);
-		logmsg("pairing: link key for %s (type %u)%s", who, p[8], p[0] ? ": stored" : "");
+		keep = p[0] && !key_unwanted(who, p + 1, 0);
+		logmsg("pairing: link key for %s (type %u)%s", who, p[8], keep ? ": stored" : "");
 		if (!p[0] && has_keys(who, 0)) {
 			/* a key that isn't the stored one, on a link sessions would take for the bonded device's
 			 * (kernels before 5.7 pair again with a known address without asking) */
 			logmsg("%s: a new link key that isn't kept, for a device with a stored one: disconnected", who);
 			mgmt_send(0x0014, p + 1, 7);
 		}
-		if (p[0]) {
+		if (keep) {
 			info_set_key(who, "LinkKey", p + 9);
 			info_set_num(who, "LinkKey", "Type", p[8]);
 			info_set_num(who, "LinkKey", "PINLength", p[25]);
@@ -427,6 +468,7 @@ static void mgmt_event(const uint8_t *buf, ssize_t n)
 			pairing_done(who);
 		}
 		break;
+	}
 	case 0x000a: {	/* New Long Term Key: store hint, then a struct ltk */
 		const struct ltk *k = (const struct ltk *)(p + 1);
 		const char *groups[] = { k->central ? "LongTermKey" : "PeripheralLongTermKey",
@@ -435,6 +477,7 @@ static void mgmt_event(const uint8_t *buf, ssize_t n)
 		int keep = p[0] && !(k->addr[6] == BDADDR_LE_RANDOM && (k->addr[5] & 0xc0) != 0xc0), i;
 
 		addr_str(k->addr, who);
+		keep = keep && !key_unwanted(who, k->addr, 0);
 		logmsg("pairing: long-term key for %s (type %u, %s)%s", who, k->type, k->central ? "central" : "peripheral",
 		       keep ? ": stored" : "");
 		if (!p[0] && has_keys(who, 1)) {	/* as for a link key, above */
@@ -457,12 +500,16 @@ static void mgmt_event(const uint8_t *buf, ssize_t n)
 	}
 	case 0x0018:	/* New IRK: store hint, the private address it used, then identity address and key */
 		addr_str(p + 7, who);
-		logmsg("pairing: identity key for %s%s", who, p[0] ? ": stored" : "");
-		if (p[0]) {
+	{
+		int keep = p[0] && !key_unwanted(who, p + 7, 1);
+
+		logmsg("pairing: identity key for %s%s", who, keep ? ": stored" : "");
+		if (keep) {
 			info_set_key(who, "IdentityResolvingKey", p + 14);
 			info_set_type(who, p[13]);
 		}
 		break;
+	}
 	case 0x0011:
 		addr_str(p, who);
 		logmsg("pairing: %s failed (status 0x%02x)", who, p[7]);
@@ -538,6 +585,11 @@ static int mgmt_open(void)
 			close(mgmt);
 		mgmt = -1;
 		return -1;
+	}
+	{	/* room for MAX_KEYS long-term keys in one command, where the kernel allows it */
+		uint16_t mtu = 2048;
+
+		max_ltk = setsockopt(mgmt, SOL_BLUETOOTH, BT_SNDMTU, &mtu, sizeof(mtu)) == 0 ? MAX_KEYS : LTKS_DEFAULT;
 	}
 	return 0;
 }
@@ -824,6 +876,8 @@ static void pairing_close(const char *why, const char *who)
 
 static void pairing_done(const char *who)
 {
+	if (pair_until)
+		snprintf(pair_who, sizeof(pair_who), "%s", who);
 	pairing_close("paired with", who);
 }
 
@@ -847,6 +901,7 @@ int own_pair_open(unsigned secs, int ble, char *why, size_t len)
 		       "(no BLE on the controller?)", hci_index);
 		ble = 0;
 	}
+	pair_who[0] = 0;
 	pair_until = now_ms() + secs * 1000L;
 	pair_timer = ev_after(secs * 1000L, pair_timeout, NULL);
 	mgmt_cmd(0x0009, &on, 1, "bondable");

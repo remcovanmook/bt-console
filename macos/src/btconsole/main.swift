@@ -943,7 +943,8 @@ DispatchQueue.main.async {
         session!.start(hold: forwarder != nil)
         if let f = forwarder {
             f.onLogin = { f.announce(); session?.takeTerminal() }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 130) { session?.takeTerminal() }   // whatever became of it
+            // whatever became of it: a password still being asked gives the terminal back first
+            DispatchQueue.main.asyncAfter(deadline: .now() + 130) { cancelPassword(); session?.takeTerminal() }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { startForwards(over: link) }
         }
     }

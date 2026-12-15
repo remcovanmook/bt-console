@@ -175,6 +175,7 @@ struct fwd {
 	struct queue to_bt, to_net;
 	unsigned long long sent, rcvd, peer_total;
 	int net_eof;		/* nothing more from the local side: our end is due once to_bt is out */
+	int net_hup;		/* poll() has reported the local socket hung up, or failed: see update() */
 	int end_sent, peer_end, shut, discard;
 	int peer_reset;		/* the other end said "reset": it needn't hear one back */
 	unsigned timer;
@@ -334,7 +335,7 @@ static void conn_clear(struct fwd *c)
 	c->id = 0;
 	c->rev = 0;
 	c->sent = c->rcvd = c->peer_total = 0;
-	c->net_eof = c->end_sent = c->peer_end = c->shut = c->discard = c->peer_reset = 0;
+	c->net_eof = c->net_hup = c->end_sent = c->peer_end = c->shut = c->discard = c->peer_reset = 0;
 	c->dropped = 0;
 	c->since = c->last = now_ms();
 }
@@ -561,6 +562,8 @@ static void net_read(struct fwd *c)
 		}
 		return;		/* errors (an ICMP "port unreachable") don't end it */
 	}
+	if (c->to_bt.len >= Q_MAX)
+		return;		/* no room: asking for no bytes would read as the local side's end */
 	n = recv(c->net, iobuf, Q_MAX - c->to_bt.len < sizeof(iobuf) ? Q_MAX - c->to_bt.len : sizeof(iobuf),
 		 MSG_DONTWAIT);
 	if (n < 0 && (errno == EAGAIN || errno == EINTR))
@@ -623,9 +626,20 @@ static void progress(struct fwd *c)
 			ctl_send(ctl_of(c), "end %d %llu", c->num, c->sent);
 		}
 	}
-	if (c->end_sent && c->peer_end && c->rcvd == c->peer_total && !c->to_net.len)
+	if (c->end_sent && c->peer_end && c->rcvd == c->peer_total && !c->to_net.len) {
 		conn_done(c);
+		return;
+	}
+	if (!c->udp && c->net >= 0 && c->net_eof && c->shut) {
+		/* both directions of the local connection are over; what it sent is still on its way out
+		 * over Bluetooth, and its socket has nothing more to say */
+		ev_del(c->net);
+		close(c->net);
+		c->net = -1;
+	}
 }
+
+static void on_net(int fd, short revents, void *ud);
 
 /* After any event: what to wait for next. */
 static void update(struct fwd *c)
@@ -653,8 +667,20 @@ static void update(struct fwd *c)
 	}	/* asked, on a channel of ours: the box's first bytes may beat its "ok": they wait */
 	if (c->bt >= 0)
 		ev_set_events(c->bt, be);
-	if (c->net >= 0)
+	if (c->net >= 0 && c->net_hup) {
+		/*
+		 * A local program that sent its all and closed, once our side is shut too: poll() reports
+		 * the hangup every round, whatever is asked for, while what it sent is still to be read.
+		 * With no room to read it into, that is a loop of the whole daemon; so the socket is only
+		 * watched while there is something to do with it.
+		 */
+		if (!ne)
+			ev_del(c->net);
+		else if (ev_add(c->net, ne, on_net, c) < 0)
+			conn_reset(c);
+	} else if (c->net >= 0) {
 		ev_set_events(c->net, ne);
+	}
 }
 
 static void on_bt(int fd, short revents, void *ud)
@@ -679,6 +705,8 @@ static void on_net(int fd, short revents, void *ud)
 		update(c);
 		return;
 	}
+	if (revents & (POLLHUP | POLLERR))
+		c->net_hup = 1;
 	if (revents & POLLOUT)
 		net_write(c);
 	if (c->net >= 0 && (revents & (POLLIN | POLLHUP | POLLERR)))

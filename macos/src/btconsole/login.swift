@@ -45,16 +45,76 @@ final class KeyLogin {
 // The console's messages: OSC in, OSC out.
 let authOSC = "\u{1b}]btconsole;auth "
 
-// The password, from the terminal without echo, as ssh asks it: on a thread of its own, so the run loop goes on
-// answering the box (its pings, the console's login); DONE gets it on the main queue, nil when there's no
-// terminal or no answer.
+// The password, from the terminal without echo, as ssh asks it: a source on the main queue (as the Linux
+// client's, src/forward.c), so the run loop goes on answering the box (its pings, the console's login), and so
+// that the question can be taken back (cancelPassword) when the login ends some other way. A thread waiting in
+// readpassphrase() couldn't be: it kept the terminal, without echo, and took keys from the console that came
+// next. DONE gets the password, nil when there's no terminal or no answer. All on the main queue.
+private var pwFD: Int32 = -1
+private var pwSaved = termios()
+private var pwSource: DispatchSourceRead?
+private var pwBytes = [UInt8]()
+private var pwDone: ((String?) -> Void)?
+private var pwOldHandlers: [(Int32, sig_t?)] = []
+
+// Stop asking: the terminal as it was. The one who asked hears nothing more.
+func cancelPassword() {
+    guard pwFD >= 0 else { return }
+    pwSource?.cancel()
+    pwSource = nil
+    tcsetattr(pwFD, TCSAFLUSH, &pwSaved)
+    _ = write(pwFD, "\n", 1)
+    close(pwFD)
+    pwFD = -1
+    pwBytes.withUnsafeMutableBytes { _ = memset_s($0.baseAddress, $0.count, 0, $0.count) }
+    pwBytes = []
+    pwDone = nil
+    for (sig, old) in pwOldHandlers { signal(sig, old) }
+    pwOldHandlers = []
+}
+
 func askPassword(_ prompt: String, _ done: @escaping (String?) -> Void) {
+    guard pwFD < 0 else { return }
     guard isatty(STDIN_FILENO) != 0 else { done(nil); return }
-    Thread.detachNewThread {
-        var b = [CChar](repeating: 0, count: 256)
-        let got = readpassphrase(prompt, &b, b.count, RPP_REQUIRE_TTY) != nil
-        let pw = got ? String(cString: b) : nil
-        memset_s(&b, b.count, 0, b.count)
-        DispatchQueue.main.async { done(pw) }
+    let fd = open("/dev/tty", O_RDWR | O_NOCTTY | O_CLOEXEC)
+    guard fd >= 0, tcgetattr(fd, &pwSaved) == 0 else {
+        if fd >= 0 { close(fd) }
+        done(nil); return
     }
+    var quiet = pwSaved
+    quiet.c_lflag &= ~tcflag_t(ECHO)
+    quiet.c_lflag |= tcflag_t(ICANON | ISIG)
+    tcsetattr(fd, TCSAFLUSH, &quiet)
+    pwFD = fd
+    pwDone = done
+    // ^C at the question: the terminal's echo back on first
+    for sig in [SIGINT, SIGTERM] {
+        let old = signal(sig) { s in
+            if pwFD >= 0 { tcsetattr(pwFD, TCSAFLUSH, &pwSaved) }
+            signal(s, SIG_DFL)
+            raise(s)
+        }
+        pwOldHandlers.append((sig, old))
+    }
+    _ = prompt.withCString { write(fd, $0, strlen($0)) }
+    let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
+    src.setEventHandler {
+        guard pwFD >= 0 else { return }
+        var got = [UInt8](repeating: 0, count: 64)
+        let n = read(pwFD, &got, got.count)
+        if n < 0 && (errno == EINTR || errno == EAGAIN) { return }
+        var answer: String?
+        if n > 0 {
+            pwBytes += got[0..<n]
+            memset_s(&got, got.count, 0, got.count)
+            guard let end = pwBytes.firstIndex(where: { $0 == 0x0a || $0 == 0x0d }) ?? (pwBytes.count >= 255 ? pwBytes.count : nil)
+            else { return }   // the rest of the line
+            answer = String(decoding: pwBytes[0..<end], as: UTF8.self)
+        }
+        let d = pwDone
+        cancelPassword()
+        d?(answer)
+    }
+    pwSource = src
+    src.resume()
 }

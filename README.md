@@ -88,9 +88,9 @@ It installs `btconsole`, sets it up as one service for the box's init system (sy
   1. **Add the repository:** Settings > Add-ons > Add-on Store, the ⋮ menu > Repositories, and add `https://github.com/remcovanmook/bt-console`.
   2. **Install btconsole** from the store. The box builds the add-on itself: it fetches its own architecture's `btconsole-linux-ARCH.sh` from the release and checks it against `SHA256SUMS`.
   3. **Configuration tab:** put your public key in **Authorized keys** (`ssh-ed25519 ...` or `ecdsa-sha2-nistp256 ...`), or set a **Password**. You log in as root.
-  4. **Start it.** With **Pairing mode when it starts** on (the default), the box can be paired for 2 minutes: pair your computer with it now ([Pair](#pair)).
+  4. **Start it.** With **Pairing mode when it starts** on (the default) and no device paired yet, the box can be paired for 2 minutes: pair your computer with it now ([Pair](#pair)).
   5. **Connect:** `btconsole` on your computer finds the box and logs in with your key.
-  6. **Turn Pairing mode when it starts off** once your devices are paired.
+  6. **Another device later:** turn **Pairing mode every time it starts** on, restart the add-on, pair, and turn it off again.
 
   The pairings are the host's; btconsole's own settings and access list are in the add-on's data and survive updates. [Its documentation](packaging/homeassistant/btconsole/DOCS.md) has the rest: port forwarding to Home Assistant's web interface, and what it can't do.
 - **Uninstall:** run the installer again with `-- --uninstall`. Your settings are kept.
