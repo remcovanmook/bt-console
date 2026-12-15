@@ -29,8 +29,9 @@ start() {
 # start-stop-daemon --background starts a new session: the pidfile holds the sh running the
 # pipeline, with btconsole, logger and the console sessions' relays in its process group. Stop
 # them all, as systemd does; a session's getty or shell then gets a hangup from its pty.
-alive() {	# a zombie, not yet reaped, doesn't count
-	[ -r "/proc/$1/stat" ] && [ "$(cut -d' ' -f3 "/proc/$1/stat")" != Z ]
+alive() {	# a zombie, not yet reaped, doesn't count; nor one that goes while we look
+	state=$(cut -d' ' -f3 "/proc/$1/stat" 2>/dev/null)
+	[ -n "$state" ] && [ "$state" != Z ]
 }
 
 running() {

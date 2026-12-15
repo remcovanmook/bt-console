@@ -1107,10 +1107,16 @@ void own_advertise(void)
 static void on_mgmt(int fd, short revents, void *ud)
 {
 	uint8_t buf[1024];
-	ssize_t n = read(mgmt, buf, sizeof(buf));
+	ssize_t n;
 
-	if (n >= 6)
-		mgmt_event(buf, n);
+	/*
+	 * All that is waiting, not one event a round: a pairing's keys come as several events at once,
+	 * and a device that asks for a session right after pairing was refused between two of them
+	 * (its identity key stored, its long-term key not yet).
+	 */
+	while ((n = recv(mgmt, buf, sizeof(buf), MSG_DONTWAIT)) > 0)
+		if (n >= 6)
+			mgmt_event(buf, n);
 	if (candidate >= 0) {
 		int c = candidate;
 

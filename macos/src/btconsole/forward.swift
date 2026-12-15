@@ -413,7 +413,8 @@ final class Forwarder: NSObject {
         }
         say("control channel to \(name): \(why)\(withConsole ? "; forwarding stopped" : "")")
         if reverses.contains(where: { !$0.up }) {   // what -R asked for never came: btconsole fails
-            if ctlUp { say("-R: the box closed it unanswered: it needs btconsole serve 0.6.5 or later") }
+            // a refused login has said why; this is for a box that closes on "listen"
+            if ctlUp && loginState != .failed { say("-R: the box closed it unanswered: it needs btconsole serve 0.6.5 or later") }
             restoreTerminal(); exit(1)
         }
         guard withConsole else { exit(1) }

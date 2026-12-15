@@ -2422,7 +2422,7 @@ static void cc_down(const char *why)
 	say_client("control channel to %s: %s%s", box_name, why, with_console ? "; forwarding stopped" : "");
 	for (i = 0; i < nrv; i++)
 		if (!rv[i].up) {	/* what -R asked for never came */
-			if (cc_up)
+			if (cc_up && fl_state != FL_FAILED)	/* a refused login has said why */
 				say_client("-R: the box closed it unanswered: it needs btconsole serve 0.6.5 or later");
 			exit(1);
 		}
