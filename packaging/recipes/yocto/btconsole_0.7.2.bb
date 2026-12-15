@@ -13,7 +13,7 @@ LIC_FILES_CHKSUM = "file://LICENSE;md5=570a9b3749dd0463a1778803b12a6dce \
 BASU = "v0.2.1"
 SRC_URI = "https://github.com/remcovanmook/bt-console/releases/download/v${PV}/btconsole-v${PV}-src.tar.gz;name=btconsole \
            https://github.com/remcovanmook/bt-console/releases/download/v${PV}/basu-${BASU}-src.tar.gz;name=basu"
-SRC_URI[btconsole.sha256sum] = "daa33c77fcbd1dacdccae77ff1bf43ac5da1335283010974e34e413a17184a6b"
+SRC_URI[btconsole.sha256sum] = "279c6e5b4cdb891fcda160c017feecef37ae03fe8c613ce6fe985c1151ae260a"
 SRC_URI[basu.sha256sum] = "b8aa2849d4622acaac812b5b67b8fc27fb70d57402d495cb861a17127475c4a4"
 S = "${UNPACKDIR}/btconsole-v${PV}"
 

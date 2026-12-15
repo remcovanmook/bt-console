@@ -4,7 +4,7 @@
 #
 ################################################################################
 
-BTCONSOLE_VERSION = 0.7.1
+BTCONSOLE_VERSION = 0.7.2
 BTCONSOLE_SOURCE = btconsole-v$(BTCONSOLE_VERSION)-src.tar.gz
 BTCONSOLE_SITE = https://github.com/remcovanmook/bt-console/releases/download/v$(BTCONSOLE_VERSION)
 BTCONSOLE_BASU = v0.2.1

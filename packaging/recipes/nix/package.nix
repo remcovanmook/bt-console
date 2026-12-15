@@ -17,12 +17,12 @@ let
 in
 stdenv.mkDerivation (finalAttrs: {
   pname = "btconsole";
-  version = "0.7.1";
+  version = "0.7.2";
 
   srcs = [
     (fetchurl {
       url = "https://github.com/remcovanmook/bt-console/releases/download/v${finalAttrs.version}/btconsole-v${finalAttrs.version}-src.tar.gz";
-      hash = "sha256-2qM8d/y9Hazcyud/8b9DrF2hM1KDAQl0405BOhcYSms=";
+      hash = "sha256-J5xuW0zbiR/NoWDAF/7s7zeuA/6MYTzm/phcEVGuJgo=";
     })
     (fetchurl {
       url = "https://github.com/remcovanmook/bt-console/releases/download/v${finalAttrs.version}/basu-${basuVersion}-src.tar.gz";
