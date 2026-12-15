@@ -46,7 +46,7 @@ jobs:
 
   # the macOS client: Swift and the shared C, for this runner's architecture
   macos:
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - run: make -C macos
