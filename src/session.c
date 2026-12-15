@@ -318,6 +318,9 @@ static int output_csi(void *ud, const struct csi *c)
  * "btconsole ping": a client that sends PING_MARKER first gets one pong line and no session.
  * Every client sends its first byte (a CR) as soon as it connects, so waiting for that byte costs
  * them nothing; only something that sends nothing waits PING_WAIT_MS before its login prompt.
+ * A Mac's first bytes over RFCOMM come 180 to 340 ms after the channel is ours (IOBluetooth says
+ * late that it is open); at 300 ms about one connection in three was taken for a terminal that
+ * sends nothing: a ping got a session and no pong, and a key login its user's password prompt.
  * What isn't a ping is handed back in PRE for the session to use as its first input. (Not
  * MSG_PEEK: after a peek on RFCOMM, a read can block for good once the client hangs up.)
  * KMSG_REPLAY_MARKER in front is taken out, and sets *REPLAY.
@@ -325,7 +328,7 @@ static int output_csi(void *ud, const struct csi *c)
  * A client that logs in with a key starts with its "auth" message (auth.h) instead; that is kept in
  * AUTH for after the access list, and what came after it, up to and with the wake-up CR, dropped.
  */
-#define PING_WAIT_MS	300
+#define PING_WAIT_MS	1000
 #define AUTH_WAIT_MS	2000	/* for the rest of an auth message once it has begun (LE: in pieces) */
 #define AUTH_MSG_MAX	1024
 
