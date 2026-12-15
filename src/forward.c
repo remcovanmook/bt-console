@@ -75,6 +75,7 @@
 #include "bt.h"
 #include "daemon.h"
 #include "ev.h"
+#include "enrol.h"
 #include "forward.h"
 #include "link.h"
 #include "own.h"
@@ -910,12 +911,22 @@ static void on_data_accept(int fd, short revents, void *ud)
 	relay_start(c);
 }
 
+/* How control channel K's link is protected, for the access list's sc and mitm. */
+static void ctl_link(struct ctl *k, struct link_info *li)
+{
+	*li = (struct link_info)LINK_UNKNOWN;
+	li->le = k->le;
+	link_kernel(-1, &k->la, &k->ra, li);
+	link_socket(k->fd, li);
+	link_keys(opt.storage, &k->la, &k->ra, li);
+}
+
 /* What the access list and the link allow for a connection to port, and the local socket: 0, or -1
  * (why). */
 static int conn_open(struct fwd *c, struct ctl *k, int udp, int port, char *why, size_t len)
 {
 	struct access_rule r;
-	struct link_info li = LINK_UNKNOWN;
+	struct link_info li;
 
 	c->udp = udp;
 	c->port = port;
@@ -923,10 +934,7 @@ static int conn_open(struct fwd *c, struct ctl *k, int udp, int port, char *why,
 		snprintf(why, len, "%s", r.why);
 		return -1;
 	}
-	li.le = k->le;
-	link_kernel(-1, &k->la, &k->ra, &li);
-	link_socket(k->fd, &li);
-	link_keys(opt.storage, &k->la, &k->ra, &li);
+	ctl_link(k, &li);
 	if (!access_link_ok(&r, &li, why, len))
 		return -1;
 	c->net = connect_local(udp, port, why, len);
@@ -1393,6 +1401,7 @@ static void login_refuse(struct ctl *k, const char *why, const char *msg)
 static void login_password(struct ctl *k)
 {
 	struct access_rule ur;
+	struct link_info li;
 	char why[400];
 
 	if (!k->a.user[0]) {
@@ -1401,6 +1410,12 @@ static void login_password(struct ctl *k)
 	}
 	if (!access_user_line(ACCESS_FILE, k->peer, k->a.user, &ur)) {
 		login_refuse(k, ur.why, "not allowed");
+		return;
+	}
+	/* sc and mitm, before a password crosses a link the user's line doesn't take */
+	ctl_link(k, &li);
+	if (!access_link_ok(&ur, &li, why, sizeof(why))) {
+		login_refuse(k, why, "this user needs a better pairing from this device");
 		return;
 	}
 	if (ur.key) {
@@ -1454,6 +1469,7 @@ static void on_pw(int fd, short revents, void *ud)
 static void login_key(struct ctl *k)
 {
 	struct access_rule ur;
+	struct link_info li;
 	char why[400], reply[200], desc[120];
 	int ok = pubkey_enabled;
 
@@ -1461,6 +1477,10 @@ static void login_key(struct ctl *k)
 		snprintf(why, sizeof(why), "keys are off (--no-pubkey)");
 	else if (!(ok = access_user_line(ACCESS_FILE, k->peer, k->a.user, &ur)))
 		snprintf(why, sizeof(why), "%s", ur.why);
+	if (ok) {
+		ctl_link(k, &li);
+		ok = access_link_ok(&ur, &li, why, sizeof(why));
+	}
 	if (ok)
 		ok = auth_key_allowed(&k->a, why, sizeof(why));
 	if (ok) {
@@ -1503,6 +1523,12 @@ static void ctl_login(struct ctl *k, const char *line)
 		}
 		k->want_l = !!strchr(want, 'L');
 		k->want_r = !!strchr(want, 'R');
+		/* the enrolment passkey gates forwards as it gates the console: asked there, on a terminal */
+		if (enrol_required() && !enrol_check(k->peer)) {
+			login_refuse(k, "the device isn't enrolled (the passkey is asked on the console)",
+				     "this device isn't enrolled: connect to the console once and enter the passkey");
+			return;
+		}
 		if (!access_forward_wanted(ACCESS_FILE, k->peer, k->want_l && !k->want_r, why, sizeof(why))) {
 			login_refuse(k, why, "nothing to forward for this device");
 			return;
