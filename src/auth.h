@@ -29,7 +29,7 @@ struct auth {
 	int haskey;		/* the last offer had a key */
 	int offers;		/* keys offered so far */
 	int challenged;		/* a challenge is out for KEY */
-	long deadline;		/* when it runs out (ms) */
+	long long deadline;		/* when it runs out (ms) */
 	struct sshkey key;
 	struct authkey_opts opts;
 	char where[300];	/* the key's authorized_keys line, "FILE:LINE" */

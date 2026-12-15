@@ -12,7 +12,7 @@
  * The server accepts RFCOMM connections itself and runs a getty on a pseudo-terminal for each
  * one, instead of BlueZ's rfcomm(1) approach of a getty on the kernel's /dev/rfcommN tty:
  *  - rfcomm(1) waits for its getty in a ppoll() loop with a 200 ns timeout, so it spins a CPU
- *    core for as long as a session is open. Everything here blocks in poll().
+ *    core for as long long as a session is open. Everything here blocks in poll().
  *  - login(1) calls vhangup() on its terminal. On an RFCOMM tty a hangup closes the Bluetooth
  *    link, so the session dies as soon as a user name is entered. A pty takes the hangup.
  *  - No CONFIG_BT_RFCOMM_TTY needed, several sessions at once, and the adapter is kept
@@ -126,7 +126,7 @@ static void usage(FILE *f)
 		"port forwarding:\n"
 		"  -L LOCAL:REMOTE        listen on 127.0.0.1 port LOCAL and carry each connection (or each\n"
 		"                         UDP sender) to port REMOTE on the box's localhost, as ssh -L does,\n"
-		"                         for as long as the console session lasts; /udp for UDP; PORT alone\n"
+		"                         for as long long as the console session lasts; /udp for UDP; PORT alone\n"
 		"                         for the same port at both ends; LOCAL 0 for a free port, which it\n"
 		"                         says before the session starts. The box's access list must give\n"
 		"                         the port to this device (btconsole devices allow --forward).\n"
@@ -277,7 +277,7 @@ static const struct option client_opts[] = {
 struct extra {		/* what only one command takes */
 	struct forward_spec f[16], rf[16];
 	int nf, nrf, no_console;
-	long psm;
+	long long psm;
 	int count, all;
 };
 
@@ -287,7 +287,7 @@ static int parse_client(int argc, char **argv, int ping, struct target *t, struc
 	uint8_t u[16];
 	char *pos[3];
 	int c, k, npos = 0, le_only = 0;
-	long v;
+	long long v;
 	char *end;
 
 	memset(t, 0, sizeof(*t));
@@ -434,7 +434,7 @@ static int parse_client(int argc, char **argv, int ping, struct target *t, struc
 		if (!t->want.notify)
 			t->want.notify = t->want.write;
 		if (uuid_parse(t->want.service, u) < 0 || uuid_parse(t->want.write, u) < 0 || uuid_parse(t->want.notify, u) < 0) {
-			fprintf(stderr, "btconsole: a UUID is 4 hex digits (ffe0) or the long form (6e400001-b5a3-f393-e0a9-e50e24dcca9e)\n");
+			fprintf(stderr, "btconsole: a UUID is 4 hex digits (ffe0) or the long long form (6e400001-b5a3-f393-e0a9-e50e24dcca9e)\n");
 			return -1;
 		}
 	}
@@ -571,7 +571,7 @@ static int resolve(struct target *t, const char *who)
 struct conn {
 	int how;		/* RFCOMM, L2CAP, GATT */
 	struct gatt g;		/* the winner: g.stream for RFCOMM and the L2CAP channel */
-	long ms;		/* how long its connect took */
+	long long ms;		/* how long long its connect took */
 	int from;		/* RFCOMM: index into target.from */
 	/* why the attempts failed, where nothing won */
 	int rf_tried, rf_err, le_tried, le_err;
@@ -580,18 +580,18 @@ struct conn {
 
 struct rf {
 	int on, fd, src, busy, done, err;
-	long start, retry_at;
+	long long start, retry_at;
 };
 
 struct le {
 	int on, phase, fd, err;
-	long start, deadline;
+	long long start, deadline;
 	struct gatt g;		/* the ATT channel, from phase CHANNEL on */
 	char why[240];
 };
 enum { LE_IDLE, LE_ATT, LE_CHANNEL, LE_SERVICE, LE_FAILED };
 
-static long t0;
+static long long t0;
 
 static void __attribute__((format(printf, 2, 3))) trace(const struct target *t, const char *fmt, ...)
 {
@@ -599,7 +599,7 @@ static void __attribute__((format(printf, 2, 3))) trace(const struct target *t, 
 
 	if (client_verbose < 2)
 		return;
-	fprintf(stderr, "[btconsole] +%ld ms ", now_ms() - t0);
+	fprintf(stderr, "[btconsole] +%lld ms ", now_ms() - t0);
 	va_start(ap, fmt);
 	vfprintf(stderr, fmt, ap);
 	va_end(ap);
@@ -785,7 +785,7 @@ static int race(const struct target *t, struct conn *c, int modes)
 	struct rf r;
 	struct le l;
 	int first, won = -1, alive_rf;
-	long second_at, now, head;
+	long long second_at, now, head;
 
 	memset(c, 0, sizeof(*c));
 	memset(&r, 0, sizeof(r));
@@ -807,7 +807,7 @@ static int race(const struct target *t, struct conn *c, int modes)
 	else
 		first = r.on ? RFCOMM : L2CAP;
 	/*
-	 * The head start: half as long again as the first's smoothed time to connect, between
+	 * The head start: half as long long again as the first's smoothed time to connect, between
 	 * HEAD_MIN_MS and HEAD_MAX_MS. It only keeps the second off the radio while a quick first
 	 * finishes; a slow first is no reason to wait longer for the other.
 	 */
@@ -816,7 +816,7 @@ static int race(const struct target *t, struct conn *c, int modes)
 	head = head < HEAD_MIN_MS ? HEAD_MIN_MS : head > HEAD_MAX_MS ? HEAD_MAX_MS : head;
 	second_at = t0 + head;
 	if (r.on && l.on)
-		trace(t, "%s first, the other after %ld ms", first == RFCOMM ? "rfcomm" : "le", second_at - t0);
+		trace(t, "%s first, the other after %lld ms", first == RFCOMM ? "rfcomm" : "le", second_at - t0);
 	if (first == RFCOMM)
 		rf_start(t, &r);
 	else
@@ -857,7 +857,7 @@ static int race(const struct target *t, struct conn *c, int modes)
 			p[n] = (struct pollfd){ .fd = l.fd, .events = POLLOUT };
 			le_at = n++;
 		}
-#define SOONER(when) do { long w_ = (when) - now; if (w_ < 0) w_ = 0; \
+#define SOONER(when) do { long long w_ = (when) - now; if (w_ < 0) w_ = 0; \
 		if (timeout < 0 || w_ < timeout) timeout = w_; } while (0)
 		if ((r.on && !r.start) || (l.on && l.phase == LE_IDLE))
 			SOONER(second_at);
@@ -910,7 +910,7 @@ static int race(const struct target *t, struct conn *c, int modes)
 		c->ms = now - l.start;
 	}
 	if (won >= 0)
-		trace(t, "%s won after %ld ms", transport[won], c->ms);
+		trace(t, "%s won after %lld ms", transport[won], c->ms);
 	return won >= 0 ? 0 : -1;
 }
 
@@ -1154,7 +1154,7 @@ static int client(struct target *t, struct extra *x)
 
 /* ---- btconsole ping ---- */
 
-#define PING_REPLY_MS	3000	/* how long to wait for the pong once connected */
+#define PING_REPLY_MS	3000	/* how long long to wait for the pong once connected */
 #define SDP_MS		5000
 
 /*
@@ -1211,7 +1211,7 @@ static void ping_failed(const struct target *t, const struct conn *c)
 {
 	int e = c->rf_err, records = -1;
 	bdaddr_t src, dst;
-	long t1 = now_ms();
+	long long t1 = now_ms();
 
 	if (c->le_tried)
 		printf("no answer from %s (%s) over LE: %s\n", t->who, t->le, c->le_why);
@@ -1220,7 +1220,7 @@ static void ping_failed(const struct target *t, const struct conn *c)
 	str2ba(t->from[c->from], &src);
 	str2ba(t->h.classic, &dst);
 	if (sdp_ping(&src, &dst, &records) == 0) {
-		printf("%s (%s): the box answers (SDP in %ld ms", t->who, t->h.classic, now_ms() - t1);
+		printf("%s (%s): the box answers (SDP in %lld ms", t->who, t->h.classic, now_ms() - t1);
 		if (records >= 0)
 			printf(", %d Serial Port record%s", records, records == 1 ? "" : "s");
 		printf("), but channel %d doesn't: %s", t->channel, strerror(e));
@@ -1238,12 +1238,12 @@ static void ping_failed(const struct target *t, const struct conn *c)
 }
 
 /* One round over MODES. 1: pong, 0: no pong. */
-static int ping_once(struct target *t, int modes, long *connect_ms)
+static int ping_once(struct target *t, int modes, long long *connect_ms)
 {
 	char line[512], desc[512], *pong;
 	size_t len = 0;
 	struct conn c;
-	long t1, end;
+	long long t1, end;
 
 	if (race(t, &c, modes) < 0) {
 		ping_failed(t, &c);
@@ -1253,13 +1253,13 @@ static int ping_once(struct target *t, int modes, long *connect_ms)
 		remember(t, &c);
 	t1 = now_ms();
 	describe(t, &c, desc, sizeof(desc));
-	printf("connected to %s (%s) in %ld ms\n", t->who, desc, c.ms);
+	printf("connected to %s (%s) in %lld ms\n", t->who, desc, c.ms);
 	gatt_send(&c.g, PING_MARKER, sizeof(PING_MARKER) - 1);
 	end = t1 + PING_REPLY_MS;
 	line[0] = 0;
 	while (len < sizeof(line) - 1) {
 		struct pollfd p = { .fd = c.g.fd, .events = POLLIN };
-		long left = end - now_ms();
+		long long left = end - now_ms();
 		ssize_t n;
 		char *why;
 
@@ -1286,7 +1286,7 @@ static int ping_once(struct target *t, int modes, long *connect_ms)
 				li.le = 1;
 			close(c.g.fd);
 			describe_pong(pong, desc, sizeof(desc));
-			printf("  pong in %ld ms: %s\n", now_ms() - t1, desc);
+			printf("  pong in %lld ms: %s\n", now_ms() - t1, desc);
 			link_ping_line(pong, &li);
 			*connect_ms = c.ms;
 			return 1;
@@ -1307,7 +1307,7 @@ static int ping_main(int argc, char **argv)
 {
 	struct target t;
 	struct extra x;
-	long ms, min = -1, max = 0, sum = 0;
+	long long ms, min = -1, max = 0, sum = 0;
 	int modes[3], nmodes = 0, rounds = 0, pongs = 0, i, k, r;
 
 	r = parse_client(argc, argv, 1, &t, &x);
@@ -1315,7 +1315,7 @@ static int ping_main(int argc, char **argv)
 		return r < 0 ? 2 : 0;
 	if (optind >= argc || optind + 2 < argc) {
 		fprintf(stderr, "usage: btconsole ping [--all] [-c COUNT] [options] NAME|ADDRESS [channel]\n"
-			"  connects, asks the console for a pong without starting a login, and says how long\n"
+			"  connects, asks the console for a pong without starting a login, and says how long long\n"
 			"  it took and how the link is protected. Without an answer over RFCOMM, an SDP query\n"
 			"  says whether the box itself is there. Exit status 0 if any pong came back.\n"
 			"  -c, --count N   N rounds, a second apart\n"
@@ -1354,7 +1354,7 @@ static int ping_main(int argc, char **argv)
 	if (rounds > 1) {
 		printf("%d pings, %d pongs", rounds, pongs);
 		if (pongs)
-			printf(", connect min/avg/max %ld/%ld/%ld ms", min, sum / pongs, max);
+			printf(", connect min/avg/max %lld/%lld/%lld ms", min, sum / pongs, max);
 		printf("\n");
 	}
 	return pongs ? 0 : 1;
@@ -1388,7 +1388,7 @@ static int scan_main(int argc, char **argv)
 				"  lists the devices paired with this machine, and the LE devices in range that\n"
 				"  advertise a serial service it knows (btconsole serve's among them).\n"
 				"  -a, --all              every LE device (many adapters don't advertise their service)\n"
-				"  -t, --time SECONDS     how long to scan (default %d)\n"
+				"  -t, --time SECONDS     how long long to scan (default %d)\n"
 				"  -i, --adapter ADAPTER  with this adapter (hciN or its address)\n", SCAN_SECONDS);
 			return c == 'h' ? 0 : 2;
 		}

@@ -15,7 +15,7 @@
 #define DEFAULT_FORWARD_LE_PSM	0xc5	/* LE, next to the console's channel (0xc3) */
 
 /* A valid BR/EDR PSM for the control channel: odd, its upper byte even, 0x1001 or above. */
-int forward_psm_valid(long psm);
+int forward_psm_valid(long long psm);
 
 /* ---- the daemon ---- */
 
@@ -25,7 +25,7 @@ int forward_start(void);
  * logging in as USER, waits for it, at most WAIT_MS; while none has started, for EXPECT_MS (the
  * client said its forwards are coming). Its password counts for the console too.
  */
-int forward_logged_in(const char *peer, const char *user, long wait_ms, long expect_ms);
+int forward_logged_in(const char *peer, const char *user, long long wait_ms, long long expect_ms);
 #define FORWARD_EXPECT_MS	30000	/* forward=1: the control channel's first line within this */
 #define FORWARD_LOGIN_WAIT_MS	130000	/* the box gives a login LOGIN_MS (120 s), and a little */
 void forward_stop(void);
@@ -72,7 +72,7 @@ void forward_login(const char *user, int explicit, const char *identity, const c
  * (console_prefetch()). 0: logged in (or no login); -1: not.
  */
 struct console_io;
-int forward_login_wait(long ms, const struct console_io *io);
+int forward_login_wait(long long ms, const struct console_io *io);
 /* btconsole -N, before forward_connect: where to try once if the control channel never comes up there (the
  * other transport). Arguments as forward_connect's. */
 void forward_fallback(const char *address, int le, const char *src, unsigned psm);

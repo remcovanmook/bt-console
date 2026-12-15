@@ -6,7 +6,7 @@
  * on forward-channel (23) for clients that have only RFCOMM (Windows, macOS). Each forwarded
  * connection runs on a data channel of its own, with the kernel's flow control, and data channels
  * are reused, never closed while the client runs: macOS takes another channel to the device down
- * when one closes. The control channel lasts as long as the client: when it closes, the client
+ * when one closes. The control channel lasts as long long as the client: when it closes, the client
  * ends, and the box closes the client's data channels. On it, the client asks:
  *
  *   open ID tcp|udp PORT [CH]	a connection to PORT on the box's localhost, on a new data
@@ -15,7 +15,7 @@
  * and the box answers "ok ID CH" (for a new channel, the PSM or RFCOMM channel it listens on for it
  * alone) or "no ID why". The other way round (btconsole -R), the client asks:
  *
- *   listen ID tcp PORT		listen on PORT on the box's localhost (1024 and up), for as long as
+ *   listen ID tcp PORT		listen on PORT on the box's localhost (1024 and up), for as long long as
  *				this control channel lasts
  *
  * and the box answers "ok ID 0", or "no ID why" (the port is in use). For each connection there,
@@ -105,7 +105,7 @@ struct l2cap_options {
 #define Q_HARD		(4 << 20)	/* from a basic-mode channel: the most we hold */
 #define LINE_MAX	1024		/* an auth line with a key or a signature is the longest */
 #define PING_MS		15000		/* the box's "ping" on each control channel */
-#define DEAD_MS		40000		/* a control channel this long silent is gone */
+#define DEAD_MS		40000		/* a control channel this long long silent is gone */
 #define RC_SNDBUF	(16 * 1024)	/* an RFCOMM data channel's send buffer, on the box */
 #define REQ_MS		10000		/* for an answer, and for a new data channel to come */
 #define UDP_IDLE_MS	(5 * 60 * 1000)
@@ -142,7 +142,7 @@ struct ctl {			/* a control channel */
 	char peer[18];
 	char line[LINE_MAX];
 	size_t linelen;
-	long started, heard;	/* heard: its last line */
+	long long started, heard;	/* heard: its last line */
 	/* the box: the login */
 	enum login login;
 	int want_l, want_r;	/* what the client said it wants: -L, -R */
@@ -164,7 +164,7 @@ struct fwd {
 	unsigned omtu;
 	char peer[18];		/* the box: the device; the client: the box */
 	bdaddr_t ra;		/* the box: the device */
-	long started;
+	long long started;
 	/* the connection */
 	unsigned id;		/* the client's, for the answer */
 	int net;		/* the TCP socket, or the box's UDP socket; -1 for the client's UDP */
@@ -178,14 +178,14 @@ struct fwd {
 	int end_sent, peer_end, shut, discard;
 	int peer_reset;		/* the other end said "reset": it needn't hear one back */
 	unsigned timer;
-	long since, last;
+	long long since, last;
 	unsigned long dropped;
 };
 
 static struct fwd fw[FWD_MAX];
 static uint8_t iobuf[65536];
 
-int forward_psm_valid(long psm)
+int forward_psm_valid(long long psm)
 {
 	return psm >= 0x1001 && psm <= 0xffff && (psm & 0x0101) == 0x0001;
 }
@@ -434,7 +434,7 @@ static int ctl_read(struct ctl *k, void (*fn)(struct ctl *k, const char *line))
 		} else if (k->linelen < sizeof(k->line) - 1) {
 			k->line[k->linelen++] = iobuf[i];
 		} else {
-			return -1;	/* a line that long isn't ours */
+			return -1;	/* a line that long long isn't ours */
 		}
 	}
 	return 0;
@@ -1381,9 +1381,9 @@ static void notes_clear(void)
 		closedir(d);
 }
 
-int forward_logged_in(const char *peer, const char *user, long wait_ms, long expect_ms)
+int forward_logged_in(const char *peer, const char *user, long long wait_ms, long long expect_ms)
 {
-	long start = now_ms(), end = start + wait_ms;
+	long long start = now_ms(), end = start + wait_ms;
 	char dir[200], path[520], line[100], state[10], who[40];
 	size_t plen = strlen(peer);
 	struct dirent *e;
@@ -1690,7 +1690,7 @@ static void ctl_request(struct ctl *k, const char *line)
 static void conn_done(struct fwd *c)
 {
 	if (c->server)
-		note(c, "done after %ld s: %llu bytes in, %llu out", (now_ms() - c->since) / 1000, c->rcvd, c->sent);
+		note(c, "done after %lld s: %llu bytes in, %llu out", (now_ms() - c->since) / 1000, c->rcvd, c->sent);
 	conn_clear(c);
 	c->st = S_IDLE;
 	update(c);
@@ -1872,12 +1872,12 @@ static void listener_le_close(void)
 	listening_le_psm = 0;
 }
 
-/* "ping" on each control channel; one silent too long is gone. */
+/* "ping" on each control channel; one silent too long long is gone. */
 static unsigned ping_timer;
 
 static void ping_tick(void *ud)
 {
-	long now = now_ms();
+	long long now = now_ms();
 	int i;
 
 	for (i = 0; i < CTL_MAX; i++) {
@@ -1886,7 +1886,7 @@ static void ping_tick(void *ud)
 		if (!k->used)
 			continue;
 		if (now - k->heard >= DEAD_MS) {
-			logmsg("%s: forward: control channel silent for %ld s: closed", k->peer, (now - k->heard) / 1000);
+			logmsg("%s: forward: control channel silent for %lld s: closed", k->peer, (now - k->heard) / 1000);
 			ctl_close(k);
 		} else if (k->login == LG_REFUSED ||
 			   (k->login != LG_IN && k->login != LG_CHECKING && now - k->started >= LOGIN_MS &&
@@ -1965,7 +1965,7 @@ void forward_reload(const struct options *old, say_fn say, void *ud)
 
 void forward_status(say_fn say, void *ud)
 {
-	long now = now_ms();
+	long long now = now_ms();
 	int i;
 
 	if (lsk < 0 && lsk_rc < 0 && lsk_le < 0 && !fwd_count(-1)) {	/* no control channels either */
@@ -1976,7 +1976,7 @@ void forward_status(say_fn say, void *ud)
 	    listening_le_psm, fwd_count(-1), fwd_count(S_RELAY));
 	for (i = 0; i < CTL_MAX; i++)
 		if (ctls[i].used)
-			say(ud, "forward control peer=%s via=%s age=%lds", ctls[i].peer,
+			say(ud, "forward control peer=%s via=%s age=%llds", ctls[i].peer,
 			    ctls[i].rfcomm ? "rfcomm" : ctls[i].le ? "le" : "l2cap",
 			    (now - ctls[i].started) / 1000);
 	for (i = 0; i < RL_MAX; i++)
@@ -1988,12 +1988,12 @@ void forward_status(say_fn say, void *ud)
 		if (!c->used)
 			continue;
 		if (c->st != S_RELAY)
-			say(ud, "forward peer=%s %s=%d state=%s age=%lds", c->peer,
+			say(ud, "forward peer=%s %s=%d state=%s age=%llds", c->peer,
 			    c->rfcomm ? "channel" : c->le ? "le-psm" : "psm", c->num,
 			    state_names[c->st], (now - c->started) / 1000);
 		else
 			say(ud, "forward peer=%s %s=%d state=relay port=%d/%s%s mode=%s in=%llu out=%llu queued=%zu/%zu "
-			    "for=%lds dropped=%lu", c->peer, c->rfcomm ? "channel" : c->le ? "le-psm" : "psm", c->num, c->port,
+			    "for=%llds dropped=%lu", c->peer, c->rfcomm ? "channel" : c->le ? "le-psm" : "psm", c->num, c->port,
 			    c->udp ? "udp" : "tcp", c->rev ? " reverse" : "", c->rfcomm ? "rfcomm" : c->le ? "le" : c->ertm ? "ertm" : "basic", c->rcvd, c->sent,
 			    c->to_bt.len, c->to_net.len, (now - c->since) / 1000, c->dropped);
 	}
@@ -2075,7 +2075,7 @@ static void say_client(const char *fmt, ...)
 int forward_parse(const char *s, struct forward_spec *f)
 {
 	char *end;
-	long a, b;
+	long long a, b;
 
 	memset(f, 0, sizeof(*f));
 	a = strtol(s, &end, 10);
@@ -2097,7 +2097,7 @@ int forward_parse(const char *s, struct forward_spec *f)
 int forward_parse_reverse(const char *s, struct forward_spec *f)
 {
 	char *end;
-	long a, b;
+	long long a, b;
 
 	memset(f, 0, sizeof(*f));
 	if (!(s[0] >= '0' && s[0] <= '9'))
@@ -2651,9 +2651,9 @@ void forward_login(const char *user, int explicit, const char *identity, const c
 	ca_init(&fca, user, explicit, classic, le, "forward", identity);
 }
 
-int forward_login_wait(long ms, const struct console_io *io)
+int forward_login_wait(long long ms, const struct console_io *io)
 {
-	long end = now_ms() + ms;
+	long long end = now_ms() + ms;
 
 	while (fl_wanted && (fl_state == FL_SENT || (fl_state == FL_NONE && !fl_legacy && cc.used && !cc_up)) &&
 	       now_ms() < end) {

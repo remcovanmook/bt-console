@@ -28,7 +28,7 @@ static int tio_saved;
 
 /* Keys the far end hasn't answered yet, in the cursor's shape (term.h). */
 static int pend_on, pend, pend_shown, far_shape;
-static long pend_since;
+static long long pend_since;
 static struct out_track out_at;
 
 /* Also from a signal handler. */
@@ -257,14 +257,14 @@ int console_loop(const struct console_io *io, const char *no_output_hint)
 		int nev;
 
 		if (pend && !pend_shown) {	/* when the cursor would change */
-			long left = PENDING_MS - (now_ms() - pend_since);
+			long long left = PENDING_MS - (now_ms() - pend_since);
 
 			left = left < 0 ? 0 : left;
 			if (timeout < 0 || left < timeout)
 				timeout = (int)left;
 		}
 		nev = ev_fill(p + 3, CONSOLE_EV_MAX, &timeout);
-		long t0 = now_ms();
+		long long t0 = now_ms();
 		ssize_t n;
 		int r = poll(p, 3 + nev, timeout);
 
@@ -391,23 +391,23 @@ int console_loop(const struct console_io *io, const char *no_output_hint)
 
 /* ---- the pong line ---- */
 
-static void fmt_uptime(long s, char *out, size_t len)
+static void fmt_uptime(long long s, char *out, size_t len)
 {
 	if (s < 0)
 		snprintf(out, len, "?");
 	else if (s >= 86400)
-		snprintf(out, len, "%ldd %ldh", s / 86400, s % 86400 / 3600);
+		snprintf(out, len, "%lldd %lldh", s / 86400, s % 86400 / 3600);
 	else if (s >= 3600)
-		snprintf(out, len, "%ldh %ldm", s / 3600, s % 3600 / 60);
+		snprintf(out, len, "%lldh %lldm", s / 3600, s % 3600 / 60);
 	else
-		snprintf(out, len, "%ldm", s / 60);
+		snprintf(out, len, "%lldm", s / 60);
 }
 
 /* "btconsole-pong k=v ..." -> a readable description. */
 void describe_pong(const char *line, char *out, size_t len)
 {
 	char host[128] = "?", version[64] = "", up[32];
-	long uptime = -1;
+	long long uptime = -1;
 	int sessions = -1, enrolled = 1;
 	const char *p;
 

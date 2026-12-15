@@ -46,16 +46,16 @@ void text_clean(char *s)
 			*s = '?';
 }
 
-long now_ms(void)
+long long now_ms(void)
 {
 	struct timespec ts;
 
 	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return ts.tv_sec * 1000L + ts.tv_nsec / 1000000;
+	return ts.tv_sec * 1000LL + ts.tv_nsec / 1000000;
 }
 
 /* "90", "90s", "15m", "1h" -> milliseconds; -1 if it's none of those, or over 30 days. */
-long parse_duration_ms(const char *s)
+long long parse_duration_ms(const char *s)
 {
 	unsigned long v;
 	char *end;
@@ -72,7 +72,7 @@ long parse_duration_ms(const char *s)
 		end++;
 	if (*end || v > 30UL * 24 * 3600)
 		return -1;
-	return (long)v * 1000;
+	return (long long)v * 1000;
 }
 
 /* The next line of an /etc file split at ':' into at most max fields; the count, or -1 at the end. */

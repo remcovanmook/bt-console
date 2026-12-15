@@ -234,22 +234,22 @@ static void exec_command(char **command, const char *pty_path, const struct acce
 int winsize_enabled = 1;
 
 /*
- * --idle-timeout: a session with no input from the client for this long is logged out, with a
+ * --idle-timeout: a session with no input from the client for this long long is logged out, with a
  * warning a minute before. Input, not output: a forgotten "top" or "tail -f" mustn't keep a
  * logged-in console open for good. 0: off.
  */
-long idle_ms;
+long long idle_ms;
 #define IDLE_WARN_MS	60000
 
 /*
- * --first-input-timeout: a connection that hasn't sent a key this long after connecting is
+ * --first-input-timeout: a connection that hasn't sent a key this long long after connecting is
  * dropped, without a warning; nobody is there to read one. The client's wake-up CR and its
  * terminal-size replies don't count. 0: off.
  */
-long first_input_ms = 30000;
+long long first_input_ms = 30000;
 
 #define WINSIZE_QUERY	"\033[18t" "\0337\033[999;999H\033[6n\0338" "\033[?2048h"
-#define PROBE_MS	3000	/* how long a reply to the start-up query counts as one */
+#define PROBE_MS	3000	/* how long long a reply to the start-up query counts as one */
 
 struct sess {
 	int master;
@@ -356,7 +356,7 @@ static int ping_check(int sk, const char *peer, const char *link, int sessions, 
 		      int *replay, char *auth, size_t authlen)
 {
 	char host[256] = "?", msg[512];
-	long end = now_ms() + PING_WAIT_MS;
+	long long end = now_ms() + PING_WAIT_MS;
 	struct sysinfo si;
 	size_t have = 0;
 	int len, c, scrubbed = 0;
@@ -365,7 +365,7 @@ static int ping_check(int sk, const char *peer, const char *link, int sessions, 
 	auth[0] = 0;
 	for (;;) {
 		struct pollfd p = { .fd = sk, .events = POLLIN };
-		long left = end - now_ms();
+		long long left = end - now_ms();
 		ssize_t n;
 
 		if (left <= 0 || poll(&p, 1, left) <= 0)
@@ -426,8 +426,8 @@ pong:
 	} else {
 		if (sysinfo(&si) < 0)
 			si.uptime = -1;
-		len = snprintf(msg, sizeof(msg), "\r\nbtconsole-pong host=%s version=%s uptime=%ld sessions=%d %s\r\n",
-			       host, VERSION, (long)si.uptime, sessions, link ? link : "");
+		len = snprintf(msg, sizeof(msg), "\r\nbtconsole-pong host=%s version=%s uptime=%lld sessions=%d %s\r\n",
+			       host, VERSION, (long long)si.uptime, sessions, link ? link : "");
 	}
 	write_all(sk, msg, len);
 	logmsg("%s: ping", peer);
@@ -437,7 +437,7 @@ pong:
 	 */
 	{
 		struct pollfd p = { .fd = sk, .events = POLLIN };
-		long until = now_ms() + 2000;
+		long long until = now_ms() + 2000;
 		char junk[64];
 
 		while (now_ms() < until && poll(&p, 1, (int)(until - now_ms())) > 0) {
@@ -482,7 +482,7 @@ static void auth_send(int sk, const char *msg)
  * The client's next auth message into MSG, by DEADLINE (ms): 1; 0: none came; -1: it's gone.
  * Whatever else comes meanwhile is dropped: keys typed ahead of the login.
  */
-static int auth_read(int sk, char *msg, size_t len, long deadline)
+static int auth_read(int sk, char *msg, size_t len, long long deadline)
 {
 	static char buf[AUTH_MSG_MAX + 64];
 	static size_t have;
@@ -490,7 +490,7 @@ static int auth_read(int sk, char *msg, size_t len, long deadline)
 	for (;;) {
 		char *esc = memchr(buf, 0x1b, have), *bel;
 		struct pollfd p = { .fd = sk, .events = POLLIN };
-		long left;
+		long long left;
 		ssize_t n;
 
 		while (esc && (size_t)(buf + have - esc) >= ALEN && memcmp(esc, auth_osc, ALEN))
@@ -508,7 +508,7 @@ static int auth_read(int sk, char *msg, size_t len, long deadline)
 				return 1;
 			}
 			if (have == sizeof(buf))
-				have = 0;	/* too long to be ours */
+				have = 0;	/* too long long to be ours */
 		}
 		left = deadline - now_ms();
 		if (left <= 0 || poll(&p, 1, left) <= 0)
@@ -653,7 +653,7 @@ static void split_command(char *s, char **argv, int max)
  */
 #define KMSG_BACKLOG	4096
 #define KMSG_RETRY_MS	50	/* how soon to look again while lines wait */
-#define KMSG_UNSAFE_MS	200	/* how long a line waits for the output to end a sequence */
+#define KMSG_UNSAFE_MS	200	/* how long long a line waits for the output to end a sequence */
 
 /*
  * A Bluetooth LE credit-based channel (the client's L2CAP channel) refuses any one write longer
@@ -676,10 +676,10 @@ struct out {
 	int col0;		/* the last byte out ended a line */
 	struct esc_track esc;	/* inside an escape sequence ... */
 	int utf8;		/* ... or a UTF-8 character: no line goes in there */
-	long last_ms;		/* the session's last output */
+	long long last_ms;		/* the session's last output */
 };
 
-static long link_backlog(const struct out *o)
+static long long link_backlog(const struct out *o)
 {
 	int v, sndbuf;
 	socklen_t l = sizeof(sndbuf);
@@ -832,7 +832,7 @@ void session(int sk, const char *peer, const char *box, const char *link, char *
 	 */
 	static uint8_t inq[64 * 1024];
 	size_t inq_len = 0;
-	long probe_end = 0, last_input = now_ms(), first_end = first_input_ms ? last_input + first_input_ms : 0;
+	long long probe_end = 0, last_input = now_ms(), first_end = first_input_ms ? last_input + first_input_ms : 0;
 	int master, hold, sfd, first_input = 1, warned = 0, replay = 0;
 	struct sockaddr_storage ss;
 	socklen_t sslen = sizeof(ss);
@@ -991,7 +991,7 @@ void session(int sk, const char *peer, const char *box, const char *link, char *
 			{ .fd = out.km && kmsg_want_read(out.km) ? out.km->fd : -1, .events = POLLIN },
 		};
 		ssize_t n;
-		long now = now_ms();
+		long long now = now_ms();
 		int timeout = kmsg_waiting ? KMSG_RETRY_MS : -1, r;
 
 		if (st.probing && now >= probe_end)
@@ -1003,8 +1003,8 @@ void session(int sk, const char *peer, const char *box, const char *link, char *
 		if (npre)
 			timeout = 0;	/* the bytes ping_check read come first */
 		if (idle_ms) {
-			long warn_at = last_input + idle_ms - IDLE_WARN_MS, end = last_input + idle_ms;
-			long next = !warned && idle_ms >= 2 * IDLE_WARN_MS && warn_at > now ? warn_at : end;
+			long long warn_at = last_input + idle_ms - IDLE_WARN_MS, end = last_input + idle_ms;
+			long long next = !warned && idle_ms >= 2 * IDLE_WARN_MS && warn_at > now ? warn_at : end;
 
 			if (timeout < 0 || next - now < timeout)
 				timeout = next > now ? (int)(next - now) : 0;
@@ -1018,7 +1018,7 @@ void session(int sk, const char *peer, const char *box, const char *link, char *
 			break;
 		}
 		if (first_end && now_ms() >= first_end) {
-			logmsg("%s: no input within %ld s of connecting: dropped", peer, first_input_ms / 1000);
+			logmsg("%s: no input within %lld s of connecting: dropped", peer, first_input_ms / 1000);
 			break;
 		}
 		if (idle_ms) {
@@ -1029,13 +1029,13 @@ void session(int sk, const char *peer, const char *box, const char *link, char *
 			if (now >= last_input + idle_ms) {
 				len = snprintf(msg, sizeof(msg), "\r\n[%s] no input: logged out\r\n", prog);
 				out_write(&out, msg, len);
-				logmsg("%s: no input for %ld s: logged out", peer, idle_ms / 1000);
+				logmsg("%s: no input for %lld s: logged out", peer, idle_ms / 1000);
 				break;
 			}
 			if (!warned && idle_ms >= 2 * IDLE_WARN_MS && now >= last_input + idle_ms - IDLE_WARN_MS) {
 				warned = 1;
 				len = snprintf(msg, sizeof(msg),
-					       "\r\n[%s] no input for %ld min: logging out in 1 min\r\n",
+					       "\r\n[%s] no input for %lld min: logging out in 1 min\r\n",
 					       prog, (idle_ms - IDLE_WARN_MS) / 60000);
 				out_write(&out, msg, len);
 			}

@@ -34,7 +34,7 @@ struct options {
 	char **command;
 	int insecure, max_sessions, winsize, kmsg_level;
 	int pubkey;			/* key logins (--no-pubkey: 0) */
-	long idle_ms, first_input_ms;
+	long long idle_ms, first_input_ms;
 	/* RFCOMM */
 	int rfcomm, channel, sdp, connectable;
 	/* BLE: the L2CAP channel's PSM (0: none), the advertised name (NULL: the adapter's) */
@@ -45,7 +45,7 @@ struct options {
 	/* pairing mode: the button (DEVICE[:KEY]) that opens it, held for hold_ms; an LED; the window */
 	const char *button, *led;
 	int grab;
-	long hold_ms;
+	long long hold_ms;
 	unsigned pairing_window;
 	int pairing_classic;	/* the button opens it discoverable over classic too */
 	/* the control socket */
@@ -96,7 +96,7 @@ void ble_reload(const struct options *old, say_fn say, void *ud);
 void ble_status(say_fn say, void *ud);
 
 /*
- * Did a pairing leave a key for PEER with the adapter at LOCAL: a long-term key (le), or a link
+ * Did a pairing leave a key for PEER with the adapter at LOCAL: a long long-term key (le), or a link
  * key? An encrypted link alone doesn't say so. bluetoothd's state directory says; where it has
  * nothing for the adapter (btconsole in a container), bluetoothd itself (bluez_bonded()).
  */
@@ -115,7 +115,7 @@ int bluez_service_on(void);
 void bluez_status(say_fn say, void *ud);
 int bluez_pair_open(unsigned secs, int ble, char *why, size_t len);
 void bluez_pair_stop(void);
-long bluez_pair_left(void);
+long long bluez_pair_left(void);
 int bluez_remove(const char *peer);
 /* From links.c: a link came up (other centrals go during a session on the service); a pairing failed. */
 void bluez_link_up(int index, const char *addr, enum bearer b, int central);
@@ -131,7 +131,7 @@ void own_status(say_fn say, void *ud);
 /* Pairing mode: open for secs, BLE: discoverable over BLE only (0, or -1 and why); stop; seconds left (0: closed). */
 int own_pair_open(unsigned secs, int ble, char *why, size_t len);
 void own_pair_stop(void);
-long own_pair_left(void);
+long long own_pair_left(void);
 /* Unpair a device, ending its sessions and links: 1, or 0 if it isn't known. */
 int own_remove(const char *peer);
 /* The own backend's SDP server (sdp.c): add a record (a data element sequence), remove it. */
@@ -152,7 +152,7 @@ void pairing_status(say_fn say, void *ud);
  */
 int pairing_open(unsigned secs, int classic, char *why, size_t len);
 void pairing_stop(void);
-long pairing_left(void);
+long long pairing_left(void);
 /* The backend closed the window (control_pair_event): the LED as it was. */
 void pairing_closed(void);
 

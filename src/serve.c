@@ -117,7 +117,7 @@ static void serve_usage(FILE *f)
 		"usage: btconsole serve [options] [-- command ...]\n"
 		"\n"
 		"The console server: one console, the same on every transport. Options come from\n"
-		"%s (one a line, its long name without the dashes:\n"
+		"%s (one a line, its long long name without the dashes:\n"
 		"\"kmsg warn\", \"idle-timeout 15m\"; \"command ...\" for the session command), then\n"
 		"from the command line, which wins. SIGHUP or \"btconsole reload\" reads them again.\n"
 		"\n"
@@ -175,17 +175,17 @@ static void serve_usage(FILE *f)
 		"                        kernel's default is 30-50)\n"
 		"\n"
 		"Pairing mode (btconsole pairing --now opens it too):\n"
-		"      --button DEV[:KEY] a long press of this input device's key (name or number;\n"
+		"      --button DEV[:KEY] a long long press of this input device's key (name or number;\n"
 		"                        default: any key on it) opens it, e.g.\n"
 		"                        /dev/input/by-path/platform-gpio-keys-event:KEY_RESTART\n"
 		"                        (btconsole pairing --list-buttons). Bluetooth and\n"
 		"                        virtual input devices are refused\n"
-		"      --hold SECONDS    how long to hold it (default 3)\n"
+		"      --hold SECONDS    how long long to hold it (default 3)\n"
 		"      --no-grab         don't take the button for ourselves (then logind and\n"
 		"                        others see the press too)\n"
 		"      --led NAME        blink /sys/class/leds/NAME while it is open\n"
 		"      --pairing-window SECONDS\n"
-		"                        how long it stays open (default 120)\n"
+		"                        how long long it stays open (default 120)\n"
 		"      --pairing-classic discoverable over classic too, for devices without BLE\n"
 		"                        (by default only over BLE: a computer that does both pairs\n"
 		"                        over BLE then, and gets the classic key with it)\n"
@@ -451,7 +451,7 @@ static int parse_options(struct options *o, char *err, size_t errlen, int *help)
 		case 'f': break;	/* read above */
 		case 'b': o->button = a; break;
 		case 'H':
-			o->hold_ms = (long)(atof(a) * 1000);
+			o->hold_ms = (long long)(atof(a) * 1000);
 			if (o->hold_ms < 100 || o->hold_ms > 60000)
 				return snprintf(err, errlen, "--hold %s: 0.1 to 60 seconds", a), -1;
 			break;
@@ -507,7 +507,7 @@ static void apply_session_options(void)
  * Close every fd from LOW up. The session's process never execs (its command runs in a child of
  * its own), so O_CLOEXEC doesn't close them: what the daemon had open that the event loop doesn't
  * know of (a bluetoothd backend's socketpairs, the bus, ...) would otherwise stay open in it, and
- * hold the other ends of those sockets open for as long as the session lasts.
+ * hold the other ends of those sockets open for as long long as the session lasts.
  */
 static void close_from(int low)
 {
@@ -585,11 +585,11 @@ static int same_command(char **a, char **b)
 	return !*a && !*b;
 }
 
-static const char *duration(long ms, char *buf, size_t len)
+static const char *duration(long long ms, char *buf, size_t len)
 {
 	if (!ms)
 		return "off";
-	snprintf(buf, len, "%lds", ms / 1000);
+	snprintf(buf, len, "%llds", ms / 1000);
 	return buf;
 }
 

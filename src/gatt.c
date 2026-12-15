@@ -311,7 +311,7 @@ static size_t att_other(struct gatt *g, const uint8_t *pdu, size_t n)
  */
 static int att_req(struct gatt *g, const uint8_t *req, size_t len, uint8_t *rsp, size_t max)
 {
-	long end = now_ms() + ATT_TIMEOUT_MS;
+	long long end = now_ms() + ATT_TIMEOUT_MS;
 
 	g->att_error = 0;
 	if (att_write(g, req, len) < 0) {
@@ -320,7 +320,7 @@ static int att_req(struct gatt *g, const uint8_t *req, size_t len, uint8_t *rsp,
 	}
 	for (;;) {
 		struct pollfd p = { .fd = g->fd, .events = POLLIN };
-		long left = end - now_ms();
+		long long left = end - now_ms();
 		uint8_t pdu[ATT_MAX_MTU + 8];
 		ssize_t n;
 		size_t off;

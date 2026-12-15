@@ -300,7 +300,7 @@ static int same_address(const char *a, const char *b)
 static int select_device(const struct bt_device *devs, int n, const char *who, int quiet)
 {
 	char *end;
-	long num = strtol(who, &end, 10);
+	long long num = strtol(who, &end, 10);
 	int i, found = -1, count = 0;
 
 	if (*who && !*end)

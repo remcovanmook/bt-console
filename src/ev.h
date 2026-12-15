@@ -8,7 +8,7 @@
 #define BTCONSOLE_EV_H
 
 typedef void (*ev_fd_cb)(int fd, short revents, void *ud);
-/* Before each poll(): what to wait for (POLLIN, ...) and how long at most, in ms (-1: no limit). */
+/* Before each poll(): what to wait for (POLLIN, ...) and how long long at most, in ms (-1: no limit). */
 typedef short (*ev_prepare_cb)(int fd, void *ud, int *timeout_ms);
 typedef void (*ev_timer_cb)(void *ud);
 
@@ -21,7 +21,7 @@ void ev_set_events(int fd, short events);
 void ev_del(int fd);
 
 /* Call cb once, ms from now; an id for ev_cancel (never 0). */
-unsigned ev_after(long ms, ev_timer_cb cb, void *ud);
+unsigned ev_after(long long ms, ev_timer_cb cb, void *ud);
 void ev_cancel(unsigned id);
 
 /* In a forked child: close every watched descriptor and forget the timers. */

@@ -348,7 +348,7 @@ static void start_session(struct conn *c)
 
 		logmsg("%s: refused on the service: %s", c->peer, why);
 		if (len > (int)sizeof(n) - 4)
-			len = sizeof(n) - 4;	/* what snprintf() wrote: a long reason is cut */
+			len = sizeof(n) - 4;	/* what snprintf() wrote: a long long reason is cut */
 		if (len > c->mtu - 3)
 			len = c->mtu - 3;
 		if (write(c->fd, n, 3 + len) < 0) { }

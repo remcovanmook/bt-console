@@ -89,13 +89,13 @@ static struct {
 	int index;
 	int sess, notify;	/* our end of the session's stream; our end of AcquireNotify's socket */
 	size_t chunk;
-	long next;		/* not before: the gap */
+	long long next;		/* not before: the gap */
 	unsigned timer;
 	int ending;		/* its output is done: lingering */
 } ss = { .sess = -1, .notify = -1 };
 
 /* The pairing window. */
-static long pair_until;
+static long long pair_until;
 static int pair_ble;	/* pairing mode discoverable over BLE only: the advertisement says so, the adapter doesn't */
 static unsigned pair_timer;
 static int agent;		/* registered */
@@ -465,7 +465,7 @@ static void resume(void *ud)
 static void on_sess(int fd, short revents, void *ud)
 {
 	char buf[512];
-	long now = now_ms();
+	long long now = now_ms();
 	ssize_t n;
 
 	if (ss.timer)
@@ -1036,9 +1036,9 @@ void bluez_pair_stop(void)
 	pair_close("as asked", NULL);
 }
 
-long bluez_pair_left(void)
+long long bluez_pair_left(void)
 {
-	long left = pair_until - now_ms();
+	long long left = pair_until - now_ms();
 
 	return pair_until ? (left > 0 ? (left + 999) / 1000 : 1) : 0;
 }
@@ -1342,6 +1342,6 @@ void bluez_status(say_fn say, void *ud)
 		say(ud, "gatt service=on registered=%d/%d handle=0x%04x psm=%s session=%s", apps, n_ad, handle,
 		    psm ? "yes" : "no", busy() ? ss.peer : "none");
 	if (pair_until)
-		say(ud, "pairing open left=%lds", bluez_pair_left());
+		say(ud, "pairing open left=%llds", bluez_pair_left());
 }
 

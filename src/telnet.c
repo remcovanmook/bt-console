@@ -48,7 +48,7 @@ static size_t comport(uint8_t *out, size_t o, uint8_t what, const uint8_t *v, si
 	return o;
 }
 
-size_t telnet_start(struct telnet *t, long baud, uint8_t *out)
+size_t telnet_start(struct telnet *t, long long baud, uint8_t *out)
 {
 	size_t o = 0;
 

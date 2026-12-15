@@ -13,7 +13,7 @@ struct telnet {
 };
 
 /* What to send first: our options and, with BAUD > 0, the line settings (8N1). Into OUT (64 bytes). */
-size_t telnet_start(struct telnet *t, long baud, uint8_t *out);
+size_t telnet_start(struct telnet *t, long long baud, uint8_t *out);
 /* Bytes to send -> OUT, which holds 2 * N. */
 size_t telnet_encode(struct telnet *t, const uint8_t *in, size_t n, uint8_t *out);
 /* Bytes received, decoded in place; answers to the far end's negotiation go to REPLY (3 * N). */
