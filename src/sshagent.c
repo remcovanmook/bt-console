@@ -39,7 +39,9 @@ typedef HANDLE agent_t;
 
 static agent_t agent_open(void)
 {
-	HANDLE h = CreateFileA("\\\\.\\pipe\\openssh-ssh-agent", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+	HANDLE h = CreateFileA("\\\\.\\pipe\\openssh-ssh-agent", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+			       /* whatever serves the pipe may identify us, not act as us */
+			       SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
 
 	return h;
 }

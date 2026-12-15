@@ -373,7 +373,7 @@ static int paired_devices(struct paired *out, int max)
 	int n = 0, i;
 
 	if (!lib)
-		lib = LoadLibraryA("bthprops.cpl");
+		lib = LoadLibraryExA("bthprops.cpl", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);	/* Windows' own, not one beside the exe */
 	if (!lib)
 		return -1;
 	first = (find_first_fn)(void *)GetProcAddress(lib, "BluetoothFindFirstDevice");

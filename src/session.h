@@ -17,8 +17,8 @@
 /* serve options (see usage) */
 extern int winsize_enabled;
 extern int pubkey_enabled;	/* key logins: 0 with --no-pubkey */
-extern long idle_ms;
-extern long first_input_ms;
+extern long long idle_ms;
+extern long long first_input_ms;
 
 /* The first getty or login installed, as an argv with "{pty}" for the pty's name; NULL: none. */
 char **default_command(void);

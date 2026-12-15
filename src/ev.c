@@ -24,7 +24,7 @@ static unsigned gen;
 
 static struct timer {
 	unsigned id;		/* 0: free */
-	long at;
+	long long at;
 	ev_timer_cb cb;
 	void *ud;
 } timers[MAX_TIMERS];
@@ -92,7 +92,7 @@ void ev_del(int fd)
 		n_sources--;
 }
 
-unsigned ev_after(long ms, ev_timer_cb cb, void *ud)
+unsigned ev_after(long long ms, ev_timer_cb cb, void *ud)
 {
 	int i;
 
@@ -136,7 +136,7 @@ void ev_stop(void)
 /* Run the timers that are due; the ms until the next, or -1. */
 static int run_timers(void)
 {
-	long now = now_ms(), next = -1;
+	long long now = now_ms(), next = -1;
 	int i;
 
 	for (i = 0; i < MAX_TIMERS; i++)

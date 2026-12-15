@@ -27,7 +27,7 @@ static long clock_ms = 1000000;
 static struct { unsigned id; long at; ev_timer_cb cb; void *ud; } timers[32];
 static unsigned next_id = 1;
 
-long now_ms(void) { return clock_ms; }
+long long now_ms(void) { return clock_ms; }
 
 void logmsg(const char *fmt, ...)
 {
@@ -42,7 +42,7 @@ void logmsg(const char *fmt, ...)
 	putchar('\n');
 }
 
-unsigned ev_after(long ms, ev_timer_cb cb, void *ud)
+unsigned ev_after(long long ms, ev_timer_cb cb, void *ud)
 {
 	int i;
 

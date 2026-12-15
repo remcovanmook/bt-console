@@ -101,7 +101,7 @@ static struct retry {
 	int used;
 	uint16_t index;
 	int wait_ms;
-	long at;		/* now_ms() */
+	long long at;		/* now_ms() */
 } retries[RETRY_SLOTS];
 
 static void retry_later(uint16_t index)
@@ -143,7 +143,7 @@ static void retry_done(uint16_t index)
 /* Send the retries that are due. The time until the next one, for poll(), or -1. */
 static int retry_run(int fd)
 {
-	long now = now_ms(), next = -1;
+	long long now = now_ms(), next = -1;
 	int i;
 
 	for (i = 0; i < RETRY_SLOTS; i++) {
@@ -285,7 +285,7 @@ _Static_assert(sizeof(sdp_record) == 2 + 0x4c, "SDP record length");
 
 /*
  * Register the record with bluetoothd over its local SDP socket (bluetoothd --compat), or with
- * the own backend. It stays published as long as the returned socket is open. -1 on failure, said once:
+ * the own backend. It stays published as long long as the returned socket is open. -1 on failure, said once:
  * serve tries again every SDP_RETRY_MS, quietly, until it works (sdp_quiet).
  */
 #define SDP_RETRY_MS	2000

@@ -198,7 +198,7 @@ static void on_client(int fd, short revents, void *ud)
 	c->buf[c->n] = 0;
 	if (!(nl = strchr(c->buf, '\n'))) {
 		if (c->n == sizeof(c->buf) - 1) {
-			say(c, "error request too long");
+			say(c, "error request too long long");
 			client_close(c);
 		}
 		return;
@@ -304,7 +304,7 @@ int control_start(void)
 	for (i = 0; i < MAX_CLIENTS; i++)
 		clients[i].fd = -1;
 	if (strlen(path) >= sizeof(un.sun_path)) {
-		logmsg("control socket %s: path too long", path);
+		logmsg("control socket %s: path too long long", path);
 		return -1;
 	}
 	if (opt.control_group) {

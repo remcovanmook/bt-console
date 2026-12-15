@@ -37,6 +37,7 @@
 #include "bt.h"
 #include "devices.h"
 #include "enrol.h"
+#include "util.h"
 
 #define MAX_DEVICES 64
 
@@ -62,7 +63,7 @@ static int read_props(sd_bus_message *m, struct bt_device *d)
 		if (!strcmp(key, "Address") && sd_bus_message_read(m, "v", "s", &s) >= 0)
 			snprintf(d->address, sizeof(d->address), "%s", s);
 		else if (!strcmp(key, "Alias") && sd_bus_message_read(m, "v", "s", &s) >= 0)
-			snprintf(d->name, sizeof(d->name), "%s", s);
+			snprintf(d->name, sizeof(d->name), "%s", s), text_clean(d->name);	/* the device chose it */
 		else if (!strcmp(key, "Adapter") && sd_bus_message_read(m, "v", "o", &s) >= 0)
 			snprintf(d->adapter, sizeof(d->adapter), "%s", s);
 		else if (!strcmp(key, "Paired") && sd_bus_message_read(m, "v", "b", &b) >= 0)
@@ -162,6 +163,7 @@ static int list_stored(const char *adapter, struct bt_device *devs, int max)
 				for (c = dv.name; (c = strchr(c, ':')); )
 					*c = '-';
 			}
+			text_clean(dv.name);
 			devs[n++] = dv;
 		}
 		closedir(d);
@@ -298,7 +300,7 @@ static int same_address(const char *a, const char *b)
 static int select_device(const struct bt_device *devs, int n, const char *who, int quiet)
 {
 	char *end;
-	long num = strtol(who, &end, 10);
+	long long num = strtol(who, &end, 10);
 	int i, found = -1, count = 0;
 
 	if (*who && !*end)

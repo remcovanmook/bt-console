@@ -231,7 +231,7 @@ size_t link_scan_feed(struct link_scan *st, const char *in, size_t n, char *out,
 				st->have = 0;
 			} else if (st->have + 1 < sizeof(st->cur)) {
 				st->cur[st->have++] = c;
-			}	/* else: too long, the rest is dropped until BEL */
+			}	/* else: too long long, the rest is dropped until BEL */
 			continue;
 		}
 		if (!st->have)

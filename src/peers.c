@@ -16,14 +16,14 @@ struct plink {
 	int central;		/* LE: the box is central (it connected out); -1: not known */
 	int dropping;		/* the daemon asked to disconnect it */
 	int used;		/* classic: a session or forward has run on it */
-	long since;
+	long long since;
 	unsigned timer;		/* the idle policy's */
 };
 
 struct psess {
 	pid_t pid;
 	enum transport t;
-	long started;
+	long long started;
 	int ending;		/* its link went down: it ends when its process sees that */
 };
 
@@ -375,11 +375,11 @@ void peers_kill_all(int sig)
 			env.kill(peers[i].s[k].pid, sig);
 }
 
-static const char *link_state(const struct plink *l, long now, char *buf, size_t len)
+static const char *link_state(const struct plink *l, long long now, char *buf, size_t len)
 {
 	if (!l->up)
 		return "down";
-	snprintf(buf, len, "up,%lds%s%s%s", (now - l->since) / 1000,
+	snprintf(buf, len, "up,%llds%s%s%s", (now - l->since) / 1000,
 		 l->central == 1 ? ",central" : l->central == 0 ? ",peripheral" : "",
 		 l->dropping ? ",dropping" : "", l->timer ? ",idle" : "");
 	return buf;
@@ -387,7 +387,7 @@ static const char *link_state(const struct plink *l, long now, char *buf, size_t
 
 void peers_status(say_fn say, void *ud)
 {
-	long now = now_ms();
+	long long now = now_ms();
 	char a[64], b[64], fw[24];
 	int i, k;
 
@@ -402,7 +402,7 @@ void peers_status(say_fn say, void *ud)
 		    link_state(&p->link[BEARER_LE], now, b, sizeof(b)), p->n,
 		    p->forwards ? (snprintf(fw, sizeof(fw), " forwards=%d", p->forwards), fw) : "");
 		for (k = 0; k < p->n; k++)
-			say(ud, "session pid=%d peer=%s transport=%s age=%lds%s", (int)p->s[k].pid, p->addr,
+			say(ud, "session pid=%d peer=%s transport=%s age=%llds%s", (int)p->s[k].pid, p->addr,
 			    transport_name(p->s[k].t), (now - p->s[k].started) / 1000, p->s[k].ending ? " ending" : "");
 	}
 }

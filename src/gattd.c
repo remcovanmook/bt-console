@@ -348,7 +348,7 @@ static void start_session(struct conn *c)
 
 		logmsg("%s: refused on the service: %s", c->peer, why);
 		if (len > (int)sizeof(n) - 4)
-			len = sizeof(n) - 4;	/* what snprintf() wrote: a long reason is cut */
+			len = sizeof(n) - 4;	/* what snprintf() wrote: a long long reason is cut */
 		if (len > c->mtu - 3)
 			len = c->mtu - 3;
 		if (write(c->fd, n, 3 + len) < 0) { }
@@ -545,7 +545,9 @@ static void att_pdu(struct conn *c, const uint8_t *p, ssize_t n)
 			}
 			if (c->subscribed)
 				start_session(c);
-		} else if (c->sess >= 0 && n > 3 && write(c->sess, p + 3, n - 3) < 0) {
+		} else if (c->sess >= 0 && n > 3 && send(c->sess, p + 3, n - 3, MSG_DONTWAIT | MSG_NOSIGNAL) < 0) {
+			/* the session isn't reading (its pty is full): the input is dropped, as under bluetoothd;
+			 * waiting here would stop every transport, this being the daemon's one loop */
 		}
 		if (p[0] == 0x52)
 			return;

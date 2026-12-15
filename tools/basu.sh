@@ -9,6 +9,8 @@ set -eu
 
 BASU_URL=${BASU_URL:-https://git.sr.ht/~emersion/basu}
 BASU_TAG=${BASU_TAG:-v0.2.1}
+# the commit that tag names: a tag can be moved, so a fresh clone is checked against this
+BASU_COMMIT=${BASU_COMMIT:-684a41d68cfbb05e38aacb60a8548e21ddfbecdb}
 
 prefix=${1:?usage: tools/basu.sh PREFIX [CROSS_FILE]}
 cross=${2:-}
@@ -27,6 +29,12 @@ for t in $need; do
 done
 if [ ! -d "$BASU_SRC" ]; then
 	git -c advice.detachedHead=false clone -q --depth 1 --branch "$BASU_TAG" "$BASU_URL" "$BASU_SRC"
+	got=$(git -C "$BASU_SRC" rev-parse HEAD)
+	if [ "$got" != "$BASU_COMMIT" ]; then
+		echo "basu: $BASU_TAG is $got, not $BASU_COMMIT: not building it (BASU_COMMIT= to accept another)" >&2
+		rm -rf "$BASU_SRC"
+		exit 1
+	fi
 fi
 rm -rf "$work/basu"
 if meson setup "$work/basu" "$BASU_SRC" ${cross:+--cross-file "$cross"} \
