@@ -1,7 +1,7 @@
 # Template file for 'btconsole': srcpkgs/btconsole/template in void-packages
 # (packaging/recipes/README.md)
 pkgname=btconsole
-version=0.7.1
+version=0.7.2
 revision=1
 _basu=v0.2.1
 hostmakedepends="make meson ninja gperf"
@@ -11,7 +11,7 @@ license="GPL-2.0-or-later, LGPL-2.1-or-later, MIT, BSD-2-Clause"
 homepage="https://github.com/remcovanmook/bt-console"
 distfiles="${homepage}/releases/download/v${version}/btconsole-v${version}-src.tar.gz
  ${homepage}/releases/download/v${version}/basu-${_basu}-src.tar.gz"
-checksum="daa33c77fcbd1dacdccae77ff1bf43ac5da1335283010974e34e413a17184a6b
+checksum="279c6e5b4cdb891fcda160c017feecef37ae03fe8c613ce6fe985c1151ae260a
  b8aa2849d4622acaac812b5b67b8fc27fb70d57402d495cb861a17127475c4a4"
 conf_files="/etc/btconsole/btconsole.conf"
 # both tarballs unpack side by side in wrksrc

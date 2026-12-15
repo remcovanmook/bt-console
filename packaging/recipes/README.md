@@ -6,10 +6,10 @@ The releases' packages (`.deb`, `.rpm`, Alpine's and OpenWrt's) and self-install
 |---|---|---|
 | `arch/PKGBUILD` | Arch Linux and derivatives; for the AUR | `makepkg` in an Arch container, tests included |
 | `void/template` | Void Linux (`xbps-src`), glibc and musl | `xbps-src pkg` in a Void container; the build steps on musl too |
-| `gentoo/btconsole-0.7.1.ebuild` | Gentoo, for an overlay | `emerge` in a Gentoo stage3 container, tests included |
+| `gentoo/btconsole-0.7.2.ebuild` | Gentoo, for an overlay | `emerge` in a Gentoo stage3 container, tests included |
 | `nix/package.nix` | Nix and NixOS (`callPackage`) | `nix build` against nixos-25.05, tests included |
 | `buildroot/` | Buildroot: copy to `package/btconsole/`, and source its `Config.in` from `package/Config.in` | `make btconsole` on Buildroot 2025.02 for aarch64 (Bootlin toolchain) |
-| `yocto/btconsole_0.7.1.bb` | Yocto/OpenEmbedded (Styhead 5.1 and later), in a layer of yours | `bitbake -c install btconsole` on Poky walnascar for qemux86-64, sysvinit (packaging not run: pseudo fails on the test host) |
+| `yocto/btconsole_0.7.2.bb` | Yocto/OpenEmbedded (Styhead 5.1 and later), in a layer of yours | `bitbake -c install btconsole` on Poky walnascar for qemux86-64, sysvinit (packaging not run: pseudo fails on the test host) |
 
 **A new release:** change the version and the two checksums (from the release's `SHA256SUMS`) in each, and rename the Gentoo and Yocto files.
 

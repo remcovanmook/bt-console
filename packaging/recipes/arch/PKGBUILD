@@ -1,7 +1,7 @@
 # btconsole for Arch Linux, from the release's source tarballs (packaging/recipes/README.md).
 # Maintainer: whoever puts it on the AUR
 pkgname=btconsole
-pkgver=0.7.1
+pkgver=0.7.2
 pkgrel=1
 _basu=v0.2.1
 pkgdesc='Login console over Bluetooth RFCOMM and Bluetooth Low Energy, server and client'
@@ -13,7 +13,7 @@ optdepends=('bluez: the server works through bluetoothd where it runs, and owns 
 backup=(etc/btconsole/btconsole.conf)
 source=("$url/releases/download/v$pkgver/btconsole-v$pkgver-src.tar.gz"
         "$url/releases/download/v$pkgver/basu-$_basu-src.tar.gz")
-sha256sums=('daa33c77fcbd1dacdccae77ff1bf43ac5da1335283010974e34e413a17184a6b'
+sha256sums=('279c6e5b4cdb891fcda160c017feecef37ae03fe8c613ce6fe985c1151ae260a'
             'b8aa2849d4622acaac812b5b67b8fc27fb70d57402d495cb861a17127475c4a4')
 
 build() {
