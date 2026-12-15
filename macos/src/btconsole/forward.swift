@@ -137,6 +137,8 @@ final class RFCOMMOpener: PipeOpener {
     init(_ device: IOBluetoothDevice) { self.device = device }
 
     func open(_ num: Int, _ done: @escaping (Pipe?, String?) -> Void) {
+        // the box names the channel: one that isn't an RFCOMM channel would trap in the conversion below
+        guard (1...30).contains(num) else { done(nil, "\(num) isn't an RFCOMM channel"); return }
         let p = RFCOMMPipe()
         pipes.append(p)
         p.opened = done
@@ -210,6 +212,7 @@ final class LEOpener: PipeOpener {
 
     func open(_ num: Int, _ done: @escaping (Pipe?, String?) -> Void) {
         guard let p = link.peripheral else { done(nil, "no LE link"); return }
+        guard (1...0xffff).contains(num) else { done(nil, "\(num) isn't a PSM"); return }
         waiting = done
         trace("open LE PSM 0x\(String(num, radix: 16))")
         p.openL2CAPChannel(CBL2CAPPSM(num))

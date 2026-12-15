@@ -285,7 +285,7 @@ _Static_assert(sizeof(sdp_record) == 2 + 0x4c, "SDP record length");
 
 /*
  * Register the record with bluetoothd over its local SDP socket (bluetoothd --compat), or with
- * the own backend. It stays published as long long as the returned socket is open. -1 on failure, said once:
+ * the own backend. It stays published as long as the returned socket is open. -1 on failure, said once:
  * serve tries again every SDP_RETRY_MS, quietly, until it works (sdp_quiet).
  */
 #define SDP_RETRY_MS	2000

@@ -42,7 +42,7 @@ The options are in `/etc/btconsole/btconsole.conf` on all of them.
 ## Static builds for every architecture
 
 ```bash
-pip install ziglang
+pip install ziglang==0.17.1          # the version CI builds with
 ZIG="python3 -m ziglang" tools/cross-build.sh            # all of them, or name some: aarch64 mips
 ```
 

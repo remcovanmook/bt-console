@@ -10,7 +10,7 @@
 #define VERSION "0.1"
 #endif
 
-#define FLUSH_MS	30	/* an unfinished escape sequence waits this long long for its end */
+#define FLUSH_MS	30	/* an unfinished escape sequence waits this long for its end */
 
 /* The program's name in what it prints: "btconsole" unless main() sets it. */
 extern const char *prog;

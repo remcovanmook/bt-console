@@ -857,11 +857,22 @@ static const sd_bus_vtable adv_named_vtable[] = {
 static int agent_accept(sd_bus_message *m, void *ud, sd_bus_error *err)
 {
 	const char *dev = "?";
+	int paired = 0;
 
 	sd_bus_message_read(m, "o", &dev);
 	if (!from_bluez(m) || !pair_until) {
 		logmsg("%s for %s refused: pairing mode is closed", sd_bus_message_get_member(m), dev);
 		return sd_bus_reply_method_errorf(m, "org.bluez.Error.Rejected", "pairing mode is closed");
+	}
+	/*
+	 * bluetoothd asks only about the bearer the pairing is on; a device with keys on the other one
+	 * is refused here, as on our own backend: the keys are kept by address.
+	 */
+	sd_bus_get_property_trivial(bus, "org.bluez", dev, "org.bluez.Device1", "Paired", NULL, 'b', &paired);
+	if (paired) {
+		logmsg("%s for %s refused: paired here already; \"btconsole devices remove\" it first",
+		       sd_bus_message_get_member(m), dev);
+		return sd_bus_reply_method_errorf(m, "org.bluez.Error.Rejected", "paired already");
 	}
 	logmsg("%s for %s: accepted", sd_bus_message_get_member(m), dev);
 	return sd_bus_reply_method_return(m, "");

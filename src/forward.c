@@ -6,7 +6,7 @@
  * on forward-channel (23) for clients that have only RFCOMM (Windows, macOS). Each forwarded
  * connection runs on a data channel of its own, with the kernel's flow control, and data channels
  * are reused, never closed while the client runs: macOS takes another channel to the device down
- * when one closes. The control channel lasts as long long as the client: when it closes, the client
+ * when one closes. The control channel lasts as long as the client: when it closes, the client
  * ends, and the box closes the client's data channels. On it, the client asks:
  *
  *   open ID tcp|udp PORT [CH]	a connection to PORT on the box's localhost, on a new data
@@ -15,7 +15,7 @@
  * and the box answers "ok ID CH" (for a new channel, the PSM or RFCOMM channel it listens on for it
  * alone) or "no ID why". The other way round (btconsole -R), the client asks:
  *
- *   listen ID tcp PORT		listen on PORT on the box's localhost (1024 and up), for as long long as
+ *   listen ID tcp PORT		listen on PORT on the box's localhost (1024 and up), for as long as
  *				this control channel lasts
  *
  * and the box answers "ok ID 0", or "no ID why" (the port is in use). For each connection there,
@@ -105,7 +105,7 @@ struct l2cap_options {
 #define Q_HARD		(4 << 20)	/* from a basic-mode channel: the most we hold */
 #define LINE_MAX	1024		/* an auth line with a key or a signature is the longest */
 #define PING_MS		15000		/* the box's "ping" on each control channel */
-#define DEAD_MS		40000		/* a control channel this long long silent is gone */
+#define DEAD_MS		40000		/* a control channel this long silent is gone */
 #define RC_SNDBUF	(16 * 1024)	/* an RFCOMM data channel's send buffer, on the box */
 #define REQ_MS		10000		/* for an answer, and for a new data channel to come */
 #define UDP_IDLE_MS	(5 * 60 * 1000)
@@ -434,7 +434,7 @@ static int ctl_read(struct ctl *k, void (*fn)(struct ctl *k, const char *line))
 		} else if (k->linelen < sizeof(k->line) - 1) {
 			k->line[k->linelen++] = iobuf[i];
 		} else {
-			return -1;	/* a line that long long isn't ours */
+			return -1;	/* a line that long isn't ours */
 		}
 	}
 	return 0;
@@ -1872,7 +1872,7 @@ static void listener_le_close(void)
 	listening_le_psm = 0;
 }
 
-/* "ping" on each control channel; one silent too long long is gone. */
+/* "ping" on each control channel; one silent too long is gone. */
 static unsigned ping_timer;
 
 static void ping_tick(void *ud)

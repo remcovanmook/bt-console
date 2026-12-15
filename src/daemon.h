@@ -96,7 +96,7 @@ void ble_reload(const struct options *old, say_fn say, void *ud);
 void ble_status(say_fn say, void *ud);
 
 /*
- * Did a pairing leave a key for PEER with the adapter at LOCAL: a long long-term key (le), or a link
+ * Did a pairing leave a key for PEER with the adapter at LOCAL: a long-term key (le), or a link
  * key? An encrypted link alone doesn't say so. bluetoothd's state directory says; where it has
  * nothing for the adapter (btconsole in a container), bluetoothd itself (bluez_bonded()).
  */

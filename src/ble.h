@@ -34,7 +34,7 @@
 
 /* "6e400001-b5a3-f393-e0a9-e50e24dcca9e", or 4 or 8 hex digits for a Bluetooth SIG one; 0 or -1. */
 int uuid_parse(const char *s, uint8_t out[16]);
-/* Always the long long form, lower case; buf holds 37 bytes. */
+/* Always the long form, lower case; buf holds 37 bytes. */
 void uuid_str(const uint8_t u[16], char buf[37]);
 
 /* ---- the adapters we know (ble-profiles.h, ble-profiles.inc) ---- */
@@ -65,7 +65,7 @@ struct gatt {
 	uint16_t mtu;
 	uint16_t write_handle, notify_handle;
 	int with_response;	/* the write characteristic only takes writes with a response */
-	int pace_ms;		/* wait this long long after each packet sent (--pace) */
+	int pace_ms;		/* wait this long after each packet sent (--pace) */
 	size_t chunk;		/* most bytes in one write */
 	struct telnet *telnet;	/* NULL: plain bytes */
 	char profile[40];

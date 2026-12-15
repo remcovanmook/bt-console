@@ -2,7 +2,7 @@
 /*
  * Pairing mode, for headless boxes (docs/DESIGN.md, "Pairing mode").
  *
- * In the daemon: the window, on either backend (own.c, bluez.c), opened by a long long press of a
+ * In the daemon: the window, on either backend (own.c, bluez.c), opened by a long press of a
  * button (--button, --hold) or over the control socket, with an LED blinking while it is open
  * (--led). The window makes the adapter discoverable and pairable for --pairing-window seconds,
  * accepts the first device that pairs ("just works": the box has no display or keyboard to
@@ -419,7 +419,7 @@ static void pairing_usage(FILE *f)
 		"\n"
 		"      --now               open pairing mode now; at a terminal, wait until it\n"
 		"                          closes (Ctrl-C closes it)\n"
-		"  -w, --window SECONDS    how long long it stays open (default: the daemon's\n"
+		"  -w, --window SECONDS    how long it stays open (default: the daemon's\n"
 		"                          pairing-window, 120 s)\n"
 		"      --classic           discoverable over classic too, for a device without BLE\n"
 		"      --detach            return as soon as it is open (as without a terminal)\n"
