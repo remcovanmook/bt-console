@@ -1,4 +1,6 @@
-# Builds and unit tests on every push to main and every pull request. Nothing here needs Bluetooth.
+# The fast gate: builds and unit tests on every push to main and every pull request, Linux runners
+# only, a few minutes end to end. Nothing here needs Bluetooth. No macOS: the client is built and
+# tested on a Mac.
 name: CI
 
 on:
@@ -17,6 +19,7 @@ jobs:
   # make, and make check: the unit tests and the man pages (rendered with mandoc, options complete)
   check:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y meson ninja-build gperf mandoc
@@ -27,6 +30,7 @@ jobs:
   # the unit tests again, with the address and undefined-behaviour sanitizers (dynamic: no -static)
   sanitizers:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - run: >
@@ -34,27 +38,36 @@ jobs:
           CFLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined"
 
   # the release's static musl builds, with zig: a 64-bit, a 32-bit little-endian and a 32-bit
-  # big-endian target, and the Windows client; warnings are errors
+  # big-endian target, and the Windows client; warnings are errors. One job per target, in parallel,
+  # with zig's cache and each target's libbasu kept between runs.
   cross:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64, aarch64, armv5, mips, win-x86_64, win-aarch64]
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y meson ninja-build gperf
       - run: pip install ziglang==0.17.1
-      - run: WERROR=1 ZIG="python3 -m ziglang" tools/cross-build.sh x86_64 aarch64 armv5 mips win-x86_64 win-aarch64
-      - run: ls -l dist && dist/btconsole-linux-x86_64 --version
-
-  # the macOS client: Swift and the shared C, for this runner's architecture
-  macos:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: make -C macos
-      - run: macos/btconsole --version
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/zig
+            build/${{ matrix.target }}/prefix
+            build/${{ matrix.target }}/basu-built
+          key: cross-${{ matrix.target }}-zig0.17.1-${{ hashFiles('tools/cross-build.sh', 'tools/basu.sh') }}
+          restore-keys: cross-${{ matrix.target }}-zig0.17.1-
+      - run: WERROR=1 ZIG="python3 -m ziglang" tools/cross-build.sh ${{ matrix.target }}
+      - run: ls -l dist
+      - if: matrix.target == 'x86_64'
+        run: dist/btconsole-linux-x86_64 --version
 
   # the shell scripts: errors only (the scripts use "VAR= command" and "mkdir -m -p" on purpose)
   shellcheck:
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - run: >
