@@ -18,6 +18,8 @@ extern const char *prog;
 void logmsg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 int write_all(int fd, const void *buf, size_t len);
 long now_ms(void);
+/* Text from the other end, before it is printed or logged: control characters become '?'. */
+void text_clean(char *s);
 long parse_duration_ms(const char *s);
 
 /*

@@ -415,6 +415,8 @@ void describe_pong(const char *line, char *out, size_t len)
 		sscanf(p + 5, "%127s", host);
 	if ((p = strstr(line, "version=")))
 		sscanf(p + 8, "%63s", version);
+	text_clean(host);	/* the box's words, on our terminal */
+	text_clean(version);
 	if ((p = strstr(line, "uptime=")))
 		uptime = strtol(p + 7, NULL, 10);
 	if ((p = strstr(line, "sessions=")))

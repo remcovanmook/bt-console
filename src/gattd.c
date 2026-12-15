@@ -545,7 +545,9 @@ static void att_pdu(struct conn *c, const uint8_t *p, ssize_t n)
 			}
 			if (c->subscribed)
 				start_session(c);
-		} else if (c->sess >= 0 && n > 3 && write(c->sess, p + 3, n - 3) < 0) {
+		} else if (c->sess >= 0 && n > 3 && send(c->sess, p + 3, n - 3, MSG_DONTWAIT | MSG_NOSIGNAL) < 0) {
+			/* the session isn't reading (its pty is full): the input is dropped, as under bluetoothd;
+			 * waiting here would stop every transport, this being the daemon's one loop */
 		}
 		if (p[0] == 0x52)
 			return;

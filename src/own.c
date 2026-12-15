@@ -174,7 +174,8 @@ static void info_set(const char *peer, const char *group, const char *key, const
 		fprintf(out, "%s=%s\n", key, value);
 	else if (!done)
 		fprintf(out, "%s[%s]\n%s=%s\n", any ? "\n" : "", group, key, value);
-	if (fclose(out) || rename(tmp, path) < 0)
+	/* on disk before it replaces the old one: a power cut mustn't cost the bond */
+	if (fflush(out) || fsync(fd) < 0 || fclose(out) || rename(tmp, path) < 0)
 		logmsg("%s: %s", path, strerror(errno));
 }
 
@@ -390,7 +391,10 @@ static void mgmt_event(const uint8_t *buf, ssize_t n)
 		 * decide, which is pairing mode's yes while it is open. Outside it there is no agent and
 		 * bluetoothd refuses (user_confirm_request_callback).
 		 */
-		int again = p[7] && has_keys(addr_str(p, who), p[6]);
+		int again;
+
+		addr_str(p, who);	/* for the log, whatever the hint says */
+		again = p[7] && has_keys(who, p[6]);
 
 		logmsg("pairing: %s asks to pair: %s", who, again ? "refused: paired here already; \"btconsole devices remove\" it first" :
 		       pair_until ? "accepted (pairing mode)" : "refused: pairing mode is closed");

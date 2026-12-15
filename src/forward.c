@@ -425,6 +425,7 @@ static int ctl_read(struct ctl *k, void (*fn)(struct ctl *k, const char *line))
 			if (k->linelen && k->line[k->linelen - 1] == '\r')
 				k->linelen--;
 			k->line[k->linelen] = 0;
+			text_clean(k->line);	/* it is logged, and the client prints the box's reasons */
 			k->linelen = 0;
 			k->heard = now_ms();
 			fn(k, k->line);
@@ -731,6 +732,36 @@ static unsigned listening_psm, listening_le_psm;
 static struct ctl ctls[CTL_MAX];
 
 
+/*
+ * connect() on a non-blocking socket to localhost, which answers at once or, with a listener whose
+ * queue is full, not for minutes: this is the daemon's one loop, so it waits LOCAL_CONNECT_MS at
+ * most. 0, or -1 (errno; ETIMEDOUT).
+ */
+#define LOCAL_CONNECT_MS	250
+
+static int connect_soon(int fd, const struct sockaddr *a, socklen_t len)
+{
+	struct pollfd p = { .fd = fd, .events = POLLOUT };
+	socklen_t el = sizeof(int);
+	int e = 0, r;
+
+	if (connect(fd, a, len) == 0)
+		return 0;
+	if (errno != EINPROGRESS)
+		return -1;
+	do
+		r = poll(&p, 1, LOCAL_CONNECT_MS);
+	while (r < 0 && errno == EINTR);
+	if (r <= 0) {
+		errno = r == 0 ? ETIMEDOUT : errno;
+		return -1;
+	}
+	if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &el) < 0)
+		return -1;
+	errno = e;
+	return e ? -1 : 0;
+}
+
 /* A socket to port on localhost: TCP to 127.0.0.1, else ::1; UDP to 127.0.0.1. fd, or -1 (why). */
 static int connect_local(int udp, int port, char *why, size_t len)
 {
@@ -739,15 +770,15 @@ static int connect_local(int udp, int port, char *why, size_t len)
 	struct sockaddr_in6 a6 = { .sin6_family = AF_INET6, .sin6_port = htons(port), .sin6_addr = IN6ADDR_LOOPBACK_INIT };
 	int fd, e;
 
-	fd = socket(AF_INET, (udp ? SOCK_DGRAM : SOCK_STREAM) | SOCK_CLOEXEC, 0);
-	if (fd >= 0 && connect(fd, (struct sockaddr *)&a4, sizeof(a4)) == 0)
+	fd = socket(AF_INET, (udp ? SOCK_DGRAM : SOCK_STREAM) | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+	if (fd >= 0 && connect_soon(fd, (struct sockaddr *)&a4, sizeof(a4)) == 0)
 		goto ok;
 	e = errno;
 	if (fd >= 0)
 		close(fd);
 	if (!udp && e == ECONNREFUSED) {
-		fd = socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0);
-		if (fd >= 0 && connect(fd, (struct sockaddr *)&a6, sizeof(a6)) == 0)
+		fd = socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+		if (fd >= 0 && connect_soon(fd, (struct sockaddr *)&a6, sizeof(a6)) == 0)
 			goto ok;
 		if (fd >= 0)
 			close(fd);
@@ -755,7 +786,6 @@ static int connect_local(int udp, int port, char *why, size_t len)
 	snprintf(why, len, "nothing on localhost port %d (%s)", port, strerror(e));
 	return -1;
 ok:
-	fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
 	return fd;
 }
 
@@ -1327,11 +1357,18 @@ static void login_note(const struct ctl *k, const char *state)
 /* At the start: an empty directory (what a daemon before left there is no login now). */
 static void notes_clear(void)
 {
-	char dir[200], path[520];
+	char dir[200], path[520], *slash;
 	struct dirent *e;
 	DIR *d;
 
 	notes_dir(dir, sizeof(dir));
+	/* its parent, the control socket's directory, which control_start() makes only after this */
+	slash = strrchr(dir, '/');
+	if (slash && slash != dir) {
+		*slash = 0;
+		mkdir(dir, 0750);
+		*slash = '/';
+	}
 	mkdir(dir, 0700);
 	chmod(dir, 0700);
 	d = opendir(dir);

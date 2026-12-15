@@ -39,6 +39,13 @@ int write_all(int fd, const void *buf, size_t len)
 	return 0;
 }
 
+void text_clean(char *s)
+{
+	for (; *s; s++)
+		if ((unsigned char)*s < 0x20 || *s == 0x7f)
+			*s = '?';
+}
+
 long now_ms(void)
 {
 	struct timespec ts;

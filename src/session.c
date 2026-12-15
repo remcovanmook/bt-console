@@ -95,10 +95,26 @@ static void cooked(void)
 	}
 }
 
+/*
+ * login(1) gets TERM (-p keeps it) and a PATH, not the rest of the daemon's environment: -p would
+ * hand that on to the user's shell.
+ */
+static void login_env(void)
+{
+	const char *t = getenv("TERM");
+	char term[64];
+
+	snprintf(term, sizeof(term), "%s", t && *t ? t : "xterm-256color");
+	clearenv();
+	setenv("TERM", term, 1);
+	setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
+}
+
 /* login(1) for one user, as LP says: doesn't return. */
 static void __attribute__((noreturn)) login_plan_exec(const struct login_plan *lp, const char *login, int logfd)
 {
 	cooked();
+	login_env();
 	if (lp->how == LOGIN_NO_PASSWORD)
 		execl(login, "login", "-p", "-f", lp->user, (char *)NULL);
 	else
@@ -160,6 +176,7 @@ static void login_as(const struct access_rule *r, const char *peer, const char *
 				_exit(0);
 		}
 	}
+	login_env();
 	if (ur.nopasswd) {
 		/* the access list vouches for this device: no password (login -f, as a getty's autologin) */
 		dprintf(logfd, "%s: logged in as %s without a password (access list line %d)\n", peer, name, ur.line);

@@ -667,7 +667,7 @@ int daemon_reload(say_fn say, void *ud)
 		rfcomm_reload(&old, say, ud);
 		changes++;
 	}
-	if (opt.ble != old.ble || opt.psm != old.psm || !same_str(opt.name, old.name)) {
+	if (opt.ble != old.ble || opt.psm != old.psm || opt.insecure != old.insecure || !same_str(opt.name, old.name)) {
 		ble_reload(&old, say, ud);
 		changes++;
 	}

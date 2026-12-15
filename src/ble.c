@@ -155,14 +155,16 @@ void ble_reload(const struct options *old, say_fn say, void *ud)
 {
 	int was = on;
 
-	if (opt.ble == old->ble && opt.psm == old->psm && !strcmp(opt.name ? opt.name : "", old->name ? old->name : ""))
+	if (opt.ble == old->ble && opt.psm == old->psm && opt.insecure == old->insecure &&
+	    !strcmp(opt.name ? opt.name : "", old->name ? old->name : ""))
 		return;
 	if (!opt.ble) {
 		ble_stop("turned off");
 		say(ud, "BLE: off");
 		return;
 	}
-	if (opt.psm != old->psm || !was) {
+	/* insecure: the channel's security level and the service's encrypt flags are set as it opens */
+	if (opt.psm != old->psm || opt.insecure != old->insecure || !was) {
 		ble_stop("reopening");
 		ble_start();
 		say(ud, "BLE: %s, L2CAP channel %s", was ? "reopened" : "on",
