@@ -23,6 +23,8 @@ sudo make install
 
 `make` builds `btconsole`, the server and the client in one binary. `make check` runs the unit tests, and checks the man pages in `man/`: that they render without warnings (with `mandoc` or `groff`, where one is installed), and that every long option the binary takes is in them (`tools/check-man.sh`).
 
+`make fuzz` builds and runs four fuzzers of what reads bytes from the other end (`tests/fuzz.c`): the SDP and ATT servers, the Telnet decoder and the box's side of the forwarding control channel, 200,000 mutated inputs each. They find something only under the sanitizers: `make fuzz CC=gcc LDFLAGS= CFLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined"`, which is what CI runs.
+
 **`make install`** puts the binaries in `/usr/local/bin` (`/usr/bin` on OpenWrt), `/etc/btconsole/btconsole.conf` if there is none yet, the man pages in `$(PREFIX)/share/man` (`make install-man`; `MANDIR=` puts them elsewhere), and one service, `btconsole serve`, for the init system it finds: systemd, procd (OpenWrt), OpenRC, runit or sysvinit. `make install INIT=runit` picks one. The service files are in `init/`:
 
 | Init system | Installs | Then |
@@ -61,5 +63,11 @@ ZIG="python3 -m ziglang" tools/cross-build.sh            # all of them, or name 
 3. **On a Linux build host** (zig, meson, ninja, gperf, [nfpm](https://nfpm.goreleaser.com), fakeroot, and [apk-tools 3](https://gitlab.alpinelinux.org/alpine/apk-tools) for OpenWrt's packages: `APK=` if it isn't `apk` on the PATH), at the tag: `tools/release.sh --macos btconsole-vX.Y.Z-macos.tar.gz` builds everything into `release/vX.Y.Z/`. The header of `tools/release.sh` lists what a release holds.
 4. **Upload:** `--draft` also uploads it as a draft GitHub release; gh needs write access to the repository. Otherwise: `gh release create vX.Y.Z --draft --verify-tag --notes-file release/vX.Y.Z.notes release/vX.Y.Z/*`. Check the draft and publish it.
 5. **The recipes and the add-on:** update the version and the two source checksums in `packaging/recipes/` (its README says where), and the version in `packaging/homeassistant/btconsole/config.yaml` (Home Assistant builds the add-on from that release), once the release is out.
+
+**Hardened:** the binaries `tools/cross-build.sh` makes are static position-independent executables, loaded at an address the kernel picks each time, and built with the stack protector. That is 4 to 10% more bytes. `make` on the box itself builds a plain static binary.
+
+**Pinned:** `tools/release.sh` refuses another zig or nfpm than the versions it names (`ZIG_VERSION`, `NFPM_VERSION`; set one to release with another on purpose), takes hexec at one commit, by its whole hash, and basu at a tag whose commit `tools/basu.sh` checks.
+
+**Signed:** with `MINISIGN_KEY=FILE` the release gets `SHA256SUMS.minisig`, a [minisign](https://jedisct1.github.io/minisign/) signature over the checksums and so over every file, checked against `packaging/minisign.pub` before the script ends; the release notes then say how to check it. Once, to make the key: `minisign -G -s FILE -p packaging/minisign.pub`, and commit the public key. Without `MINISIGN_KEY` the release is as before, and the script says it isn't signed.
 
 **How the installer works:** `btconsole-install.ps1` is [hexec](https://github.com/remcovanmook/hexec) with its default filled in: a `uname` case that maps each platform to that release's installer and its SHA-256. `.../releases/latest/download/btconsole-install.ps1` always serves the newest release's copy, so that link never changes, while each copy installs only the files it was built with. On Linux and macOS it runs a self-installer (`packaging/install.sh` with the files appended, which needs only a POSIX shell); on Windows, `packaging/windows-install.ps1`.

@@ -16,3 +16,7 @@ release/
 /tests/sshkey-test
 /tests/login-test
 /macos/.c-*
+/tests/fuzz-sdp
+/tests/fuzz-att
+/tests/fuzz-telnet
+/tests/fuzz-ctl

@@ -163,11 +163,39 @@ tests/sshkey-test: tests/sshkey-test.c $(CRYPTO) src/sshagent.c src/clientauth.c
 tests/login-test: tests/login-test.c $(LOGIN) $(CRYPTO) src/access.c src/util.c src/sha512crypt.c $(HDRS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $(LDFLAGS) -o $@ tests/login-test.c $(LOGIN) $(CRYPTO) src/access.c src/util.c src/sha512crypt.c
 
+# Fuzzers for what reads the other end's bytes (tests/fuzz.c): the SDP and ATT servers, the Telnet
+# decoder, and the box's side of the forwarding control channel. They say something only under the
+# sanitizers: make fuzz CC=gcc LDFLAGS= CFLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined"
+FUZZ_INPUTS ?= 200000
+# no access list, passkey or control socket of this machine's: the lines fuzzed must not reach them
+FUZZ_FLAGS := -Isrc -Wno-unused-function -Wno-unused-variable -Wno-unused-const-variable \
+	      -USYSCONFDIR -DSYSCONFDIR='"/nonexistent/btconsole-fuzz"'
+fuzz: tests/fuzz-sdp tests/fuzz-att tests/fuzz-telnet tests/fuzz-ctl
+	tests/fuzz-sdp $(FUZZ_INPUTS)
+	tests/fuzz-att $(FUZZ_INPUTS)
+	tests/fuzz-telnet $(FUZZ_INPUTS)
+	tests/fuzz-ctl $(FUZZ_INPUTS)
+
+tests/fuzz-sdp: tests/fuzz.c src/sdp.c $(HDRS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(FUZZ_FLAGS) -DFUZZ_SDP $(LDFLAGS) -o $@ tests/fuzz.c
+
+tests/fuzz-att: tests/fuzz.c src/gattd.c $(HDRS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(FUZZ_FLAGS) -DFUZZ_ATT $(LDFLAGS) -o $@ tests/fuzz.c
+
+tests/fuzz-telnet: tests/fuzz.c src/telnet.c src/telnet.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(FUZZ_FLAGS) -DFUZZ_TELNET $(LDFLAGS) -o $@ tests/fuzz.c
+
+# the control channel's lines reach the login's own code: the real access list, key and signature checks
+FUZZ_CTL := src/access.c src/auth.c src/pubkey.c src/crypt.c src/sha512crypt.c src/ev.c $(CRYPTO) $(CLIENTKEYS)
+tests/fuzz-ctl: tests/fuzz.c src/forward.c src/util.c $(FUZZ_CTL) $(HDRS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(FUZZ_FLAGS) -DFUZZ_CTL $(LDFLAGS) -o $@ tests/fuzz.c $(FUZZ_CTL)
+
 # the peer table against a fake loop and backend (tests/peers-test.c)
 tests/peers-test: tests/peers-test.c src/peers.c $(HDRS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $(LDFLAGS) -o $@ tests/peers-test.c src/peers.c
 
 clean:
-	rm -f btconsole btconsole.service.tmp bluetooth-compat.conf.tmp tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test tests/term-test tests/sshkey-test tests/login-test
+	rm -f btconsole btconsole.service.tmp bluetooth-compat.conf.tmp tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test tests/term-test tests/sshkey-test tests/login-test \
+		tests/fuzz-sdp tests/fuzz-att tests/fuzz-telnet tests/fuzz-ctl
 
-.PHONY: all check install install-bin install-conf install-systemd install-procd install-openrc install-sysvinit install-runit install-sdp install-man uninstall clean
+.PHONY: all check fuzz install install-bin install-conf install-systemd install-procd install-openrc install-sysvinit install-runit install-sdp install-man uninstall clean

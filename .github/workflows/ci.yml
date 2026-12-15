@@ -27,7 +27,8 @@ jobs:
       - run: make check CFLAGS="-O2 -g -Werror"
       - run: ./btconsole --version
 
-  # the unit tests again, with the address and undefined-behaviour sanitizers (dynamic: no -static)
+  # the unit tests again, with the address and undefined-behaviour sanitizers (dynamic: no -static),
+  # and under them the fuzzers of what reads the other end's bytes, for a few seconds
   sanitizers:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -35,6 +36,9 @@ jobs:
       - uses: actions/checkout@v4
       - run: >
           make check CC=gcc LDFLAGS=
+          CFLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined"
+      - run: >
+          make fuzz CC=gcc LDFLAGS=
           CFLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined"
 
   # the release's static musl builds, with zig: a 64-bit, a 32-bit little-endian and a 32-bit
