@@ -234,7 +234,7 @@ static void exec_command(char **command, const char *pty_path, const struct acce
 int winsize_enabled = 1;
 
 /*
- * --idle-timeout: a session with no input from the client for this long long is logged out, with a
+ * --idle-timeout: a session with no input from the client for this long is logged out, with a
  * warning a minute before. Input, not output: a forgotten "top" or "tail -f" mustn't keep a
  * logged-in console open for good. 0: off.
  */
@@ -242,14 +242,14 @@ long long idle_ms;
 #define IDLE_WARN_MS	60000
 
 /*
- * --first-input-timeout: a connection that hasn't sent a key this long long after connecting is
+ * --first-input-timeout: a connection that hasn't sent a key this long after connecting is
  * dropped, without a warning; nobody is there to read one. The client's wake-up CR and its
  * terminal-size replies don't count. 0: off.
  */
 long long first_input_ms = 30000;
 
 #define WINSIZE_QUERY	"\033[18t" "\0337\033[999;999H\033[6n\0338" "\033[?2048h"
-#define PROBE_MS	3000	/* how long long a reply to the start-up query counts as one */
+#define PROBE_MS	3000	/* how long a reply to the start-up query counts as one */
 
 struct sess {
 	int master;
@@ -508,7 +508,7 @@ static int auth_read(int sk, char *msg, size_t len, long long deadline)
 				return 1;
 			}
 			if (have == sizeof(buf))
-				have = 0;	/* too long long to be ours */
+				have = 0;	/* too long to be ours */
 		}
 		left = deadline - now_ms();
 		if (left <= 0 || poll(&p, 1, left) <= 0)
@@ -653,7 +653,7 @@ static void split_command(char *s, char **argv, int max)
  */
 #define KMSG_BACKLOG	4096
 #define KMSG_RETRY_MS	50	/* how soon to look again while lines wait */
-#define KMSG_UNSAFE_MS	200	/* how long long a line waits for the output to end a sequence */
+#define KMSG_UNSAFE_MS	200	/* how long a line waits for the output to end a sequence */
 
 /*
  * A Bluetooth LE credit-based channel (the client's L2CAP channel) refuses any one write longer

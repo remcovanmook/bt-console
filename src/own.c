@@ -427,7 +427,7 @@ static void mgmt_event(const uint8_t *buf, ssize_t n)
 		int keep = p[0] && !(k->addr[6] == BDADDR_LE_RANDOM && (k->addr[5] & 0xc0) != 0xc0), i;
 
 		addr_str(k->addr, who);
-		logmsg("pairing: long long-term key for %s (type %u, %s)%s", who, k->type, k->central ? "central" : "peripheral",
+		logmsg("pairing: long-term key for %s (type %u, %s)%s", who, k->type, k->central ? "central" : "peripheral",
 		       keep ? ": stored" : "");
 		for (i = 0; keep && i < 2 && groups[i]; i++) {
 			info_set_key(who, groups[i], k->val);
@@ -570,7 +570,7 @@ static void adapter_wait(void)
  */
 static void adapter_setup(void)
 {
-	/* the largest of the three key lists: 32 long long-term keys are 1154 bytes */
+	/* the largest of the three key lists: 32 long-term keys are 1154 bytes */
 	uint8_t on = 1, off = 0, io = 3, buf[3 + MAX_KEYS * sizeof(ltks[0])], name[260];
 
 	_Static_assert(sizeof(lks[0]) <= sizeof(ltks[0]) && sizeof(irks[0]) <= sizeof(ltks[0]), "buf");
@@ -581,11 +581,11 @@ static void adapter_setup(void)
 	mgmt_cmd(0x0012, buf, 3 + n_lk * sizeof(lks[0]), "load link keys");
 	buf[0] = n_ltk; buf[1] = 0;
 	memcpy(buf + 2, ltks, n_ltk * sizeof(ltks[0]));
-	mgmt_cmd(0x0013, buf, 2 + n_ltk * sizeof(ltks[0]), "load long long-term keys");
+	mgmt_cmd(0x0013, buf, 2 + n_ltk * sizeof(ltks[0]), "load long-term keys");
 	buf[0] = n_irk; buf[1] = 0;
 	memcpy(buf + 2, irks, n_irk * sizeof(irks[0]));
 	mgmt_cmd(0x0030, buf, 2 + n_irk * sizeof(irks[0]), "load identity keys");
-	logmsg("keys loaded: %d link keys, %d long long-term keys, %d identity keys", n_lk, n_ltk, n_irk);
+	logmsg("keys loaded: %d link keys, %d long-term keys, %d identity keys", n_lk, n_ltk, n_irk);
 
 	mgmt_cmd(0x000b, &on, 1, "simple pairing");
 	mgmt_cmd(0x000d, &on, 1, "low energy");

@@ -8,7 +8,7 @@
 #define BTCONSOLE_EV_H
 
 typedef void (*ev_fd_cb)(int fd, short revents, void *ud);
-/* Before each poll(): what to wait for (POLLIN, ...) and how long long at most, in ms (-1: no limit). */
+/* Before each poll(): what to wait for (POLLIN, ...) and how long at most, in ms (-1: no limit). */
 typedef short (*ev_prepare_cb)(int fd, void *ud, int *timeout_ms);
 typedef void (*ev_timer_cb)(void *ud);
 

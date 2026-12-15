@@ -71,7 +71,7 @@ ssize_t kmsg_format(const char *rec, size_t len, int maxlevel, unsigned long lon
 		return -1;
 	n = snprintf(out, outlen, "[%5llu.%06llu] ", ts / 1000000, ts % 1000000);
 	if ((size_t)(eol - text) > outlen - n - 2)
-		eol = text + (outlen - n - 2);		/* too long long for OUT: cut */
+		eol = text + (outlen - n - 2);		/* too long for OUT: cut */
 	memcpy(out + n, text, eol - text);
 	n += eol - text;
 	out[n++] = '\r';

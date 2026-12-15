@@ -12,7 +12,7 @@
  * The server accepts RFCOMM connections itself and runs a getty on a pseudo-terminal for each
  * one, instead of BlueZ's rfcomm(1) approach of a getty on the kernel's /dev/rfcommN tty:
  *  - rfcomm(1) waits for its getty in a ppoll() loop with a 200 ns timeout, so it spins a CPU
- *    core for as long long as a session is open. Everything here blocks in poll().
+ *    core for as long as a session is open. Everything here blocks in poll().
  *  - login(1) calls vhangup() on its terminal. On an RFCOMM tty a hangup closes the Bluetooth
  *    link, so the session dies as soon as a user name is entered. A pty takes the hangup.
  *  - No CONFIG_BT_RFCOMM_TTY needed, several sessions at once, and the adapter is kept
@@ -126,7 +126,7 @@ static void usage(FILE *f)
 		"port forwarding:\n"
 		"  -L LOCAL:REMOTE        listen on 127.0.0.1 port LOCAL and carry each connection (or each\n"
 		"                         UDP sender) to port REMOTE on the box's localhost, as ssh -L does,\n"
-		"                         for as long long as the console session lasts; /udp for UDP; PORT alone\n"
+		"                         for as long as the console session lasts; /udp for UDP; PORT alone\n"
 		"                         for the same port at both ends; LOCAL 0 for a free port, which it\n"
 		"                         says before the session starts. The box's access list must give\n"
 		"                         the port to this device (btconsole devices allow --forward).\n"
@@ -434,7 +434,7 @@ static int parse_client(int argc, char **argv, int ping, struct target *t, struc
 		if (!t->want.notify)
 			t->want.notify = t->want.write;
 		if (uuid_parse(t->want.service, u) < 0 || uuid_parse(t->want.write, u) < 0 || uuid_parse(t->want.notify, u) < 0) {
-			fprintf(stderr, "btconsole: a UUID is 4 hex digits (ffe0) or the long long form (6e400001-b5a3-f393-e0a9-e50e24dcca9e)\n");
+			fprintf(stderr, "btconsole: a UUID is 4 hex digits (ffe0) or the long form (6e400001-b5a3-f393-e0a9-e50e24dcca9e)\n");
 			return -1;
 		}
 	}
@@ -571,7 +571,7 @@ static int resolve(struct target *t, const char *who)
 struct conn {
 	int how;		/* RFCOMM, L2CAP, GATT */
 	struct gatt g;		/* the winner: g.stream for RFCOMM and the L2CAP channel */
-	long long ms;		/* how long long its connect took */
+	long long ms;		/* how long its connect took */
 	int from;		/* RFCOMM: index into target.from */
 	/* why the attempts failed, where nothing won */
 	int rf_tried, rf_err, le_tried, le_err;
@@ -807,7 +807,7 @@ static int race(const struct target *t, struct conn *c, int modes)
 	else
 		first = r.on ? RFCOMM : L2CAP;
 	/*
-	 * The head start: half as long long again as the first's smoothed time to connect, between
+	 * The head start: half as long again as the first's smoothed time to connect, between
 	 * HEAD_MIN_MS and HEAD_MAX_MS. It only keeps the second off the radio while a quick first
 	 * finishes; a slow first is no reason to wait longer for the other.
 	 */
@@ -1154,7 +1154,7 @@ static int client(struct target *t, struct extra *x)
 
 /* ---- btconsole ping ---- */
 
-#define PING_REPLY_MS	3000	/* how long long to wait for the pong once connected */
+#define PING_REPLY_MS	3000	/* how long to wait for the pong once connected */
 #define SDP_MS		5000
 
 /*
@@ -1315,7 +1315,7 @@ static int ping_main(int argc, char **argv)
 		return r < 0 ? 2 : 0;
 	if (optind >= argc || optind + 2 < argc) {
 		fprintf(stderr, "usage: btconsole ping [--all] [-c COUNT] [options] NAME|ADDRESS [channel]\n"
-			"  connects, asks the console for a pong without starting a login, and says how long long\n"
+			"  connects, asks the console for a pong without starting a login, and says how long\n"
 			"  it took and how the link is protected. Without an answer over RFCOMM, an SDP query\n"
 			"  says whether the box itself is there. Exit status 0 if any pong came back.\n"
 			"  -c, --count N   N rounds, a second apart\n"
@@ -1388,7 +1388,7 @@ static int scan_main(int argc, char **argv)
 				"  lists the devices paired with this machine, and the LE devices in range that\n"
 				"  advertise a serial service it knows (btconsole serve's among them).\n"
 				"  -a, --all              every LE device (many adapters don't advertise their service)\n"
-				"  -t, --time SECONDS     how long long to scan (default %d)\n"
+				"  -t, --time SECONDS     how long to scan (default %d)\n"
 				"  -i, --adapter ADAPTER  with this adapter (hciN or its address)\n", SCAN_SECONDS);
 			return c == 'h' ? 0 : 2;
 		}
