@@ -31,6 +31,10 @@ struct client_auth {
 void ca_init(struct client_auth *ca, const char *user, int explicit, const char *box, const char *box2,
 	     const char *purpose, const char *identity);
 
+/* The box's address, learned after ca_init() (a client the system tells none: the box's own report,
+ * once it is known to be a paired device's); kept if none was given, else nothing changes. */
+void ca_box(struct client_auth *ca, const char *addr);
+
 /* The first message ("user=... explicit=... key=..."), without "auth " in front. */
 void ca_first(struct client_auth *ca, char *out, size_t len);
 

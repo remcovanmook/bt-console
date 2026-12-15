@@ -25,10 +25,12 @@ options:
   authorized_keys: []
   password: ""
   pairing_on_start: true
+  pairing_every_start: false
   name: ""
 schema:
   authorized_keys:
     - str
   password: password
   pairing_on_start: bool
+  pairing_every_start: bool?
   name: str?

@@ -20,12 +20,17 @@
 #   btconsole_*.deb, *.rpm, *.apk  packages, and for OpenWrt *.ipk (opkg, to 24.10) and *.apk
 #                                  (apk-tools 3, 25.12 on), named for its architectures
 #   btconsole-VERSION-src.tar.gz, basu-TAG-src.tar.gz, SHA256SUMS
+#   SHA256SUMS.minisig             its signature, when MINISIGN_KEY is given
 #
 #   ZIG, BASU_SRC, BASU_TAG, BASU_URL   as for tools/cross-build.sh
 #   NFPM                      nfpm command (default: nfpm)
 #   APK                       apk-tools 3's apk, for OpenWrt's packages (default: apk), run
 #                             under fakeroot
 #   HEXEC_SRC                 hexec checkout (default: build/hexec-src, fetched at HEXEC_REF)
+#   ZIG_VERSION, NFPM_VERSION what the release is built with; another version of either is
+#                             refused, unless named here
+#   MINISIGN_KEY              the minisign secret key that signs SHA256SUMS (minisign asks its
+#                             password); the public key is packaging/minisign.pub
 #   BASE_URL                  where the files are downloaded from (default: this repository's
 #                             GitHub release for the tag); for testing
 #   ALLOW_DIRTY=1             build from a tree with uncommitted changes
@@ -34,7 +39,12 @@ set -eu
 NFPM=${NFPM:-nfpm}
 APK=${APK:-apk}
 HEXEC_URL=${HEXEC_URL:-https://github.com/remcovanmook/hexec}
-HEXEC_REF=${HEXEC_REF:-ae37eb3}
+# a commit by its whole hash: what is checked out is checked against it
+HEXEC_REF=${HEXEC_REF:-ae37eb3b3a9b4d61ea1db6006b0adc3e449a10fd}
+# The compiler and the packager of a release: what CI builds with (.github/workflows/ci.yml,
+# docs/BUILDING.md), and the nfpm the packages have been made with so far.
+ZIG_VERSION=${ZIG_VERSION:-0.17.1}
+NFPM_VERSION=${NFPM_VERSION:-2.49.0}
 BASU_TAG=${BASU_TAG:-v0.2.1}
 BASU_URL=${BASU_URL:-https://git.sr.ht/~emersion/basu}
 
@@ -59,6 +69,16 @@ export BASU_SRC BASU_TAG BASU_URL
 
 [ -z "$(git status --porcelain)" ] || [ -n "${ALLOW_DIRTY:-}" ] || die "uncommitted changes (ALLOW_DIRTY=1 to build anyway)"
 command -v "$NFPM" >/dev/null || die "nfpm not found (NFPM=...)"
+# shellcheck disable=SC2086
+have=$(${ZIG:-zig} version 2>/dev/null || true)
+[ "$have" = "$ZIG_VERSION" ] || die "zig is ${have:-not found}, not $ZIG_VERSION (ZIG=..., or ZIG_VERSION=$have to release with it)"
+have=$("$NFPM" --version 2>/dev/null | sed -n 's/^GitVersion: *//p')
+[ "$have" = "$NFPM_VERSION" ] || die "nfpm is ${have:-of an unknown version}, not $NFPM_VERSION (NFPM=..., or NFPM_VERSION=$have to release with it)"
+if [ -n "${MINISIGN_KEY:-}" ]; then
+	command -v minisign >/dev/null || die "minisign not found, to sign with MINISIGN_KEY"
+	[ -f "$MINISIGN_KEY" ] || die "no such file: $MINISIGN_KEY (MINISIGN_KEY)"
+	[ -f packaging/minisign.pub ] || die "packaging/minisign.pub is missing: the public key of MINISIGN_KEY, for those who check"
+fi
 "$APK" --version 2>/dev/null | grep -q '^apk-tools 3\.' || die "apk-tools 3 not found (APK=...)"
 command -v fakeroot >/dev/null || die "fakeroot not found"
 umask 022	# the packages and tarballs take their modes from the files staged here
@@ -257,6 +277,8 @@ if [ ! -d "$HEXEC_SRC" ]; then
 fi
 git -C "$HEXEC_SRC" -c advice.detachedHead=false checkout -q "$HEXEC_REF" 2>/dev/null ||
 	{ git -C "$HEXEC_SRC" fetch -q origin && git -C "$HEXEC_SRC" -c advice.detachedHead=false checkout -q "$HEXEC_REF"; }
+have=$(git -C "$HEXEC_SRC" rev-parse HEAD)
+[ "$have" = "$HEXEC_REF" ] || die "hexec: HEXEC_REF ($HEXEC_REF) is commit $have: name the commit by its whole hash"
 pick() {	# pick FILE: a case branch body
 	printf 'DEFAULT_URL=%s/%s DEFAULT_SUM=%s' "$BASE_URL" "$1" "$(sum "$1")"
 }
@@ -307,10 +329,31 @@ grep -q "^\\\$DefaultSum = '[0-9a-f]\{64\}'" "$out/btconsole-install.ps1" || die
 # ---- checksums -----------------------------------------------------------------------------------
 rm -rf "$stage"
 (cd "$out" && sha256sum -- * > SHA256SUMS)
+# ---- the signature: over the checksums, and so over every file ---------------------------------
+if [ -n "${MINISIGN_KEY:-}" ]; then
+	minisign -S -s "$MINISIGN_KEY" -m "$out/SHA256SUMS" -x "$out/SHA256SUMS.minisig" \
+		-t "btconsole $VERSION" >&2 || die "minisign: SHA256SUMS wasn't signed"
+	minisign -V -q -p packaging/minisign.pub -m "$out/SHA256SUMS" -x "$out/SHA256SUMS.minisig" ||
+		die "SHA256SUMS.minisig doesn't check against packaging/minisign.pub: the wrong key?"
+else
+	say "SHA256SUMS is not signed (MINISIGN_KEY=...)"
+fi
 ls -l "$out" | tail -n +2 >&2
 
 notes=$TOP/release/$VERSION.notes
 sed -e "s|@REPO@|$repo|g" -e "s|@VERSION@|$VERSION|g" packaging/release-notes.md > "$notes"
+if [ -f "$out/SHA256SUMS.minisig" ]; then
+	cat >> "$notes" <<-EOF
+
+	## Check it
+
+	\`SHA256SUMS\` lists every file here, and \`SHA256SUMS.minisig\` is its [minisign](https://jedisct1.github.io/minisign/) signature. The public key is [\`packaging/minisign.pub\`](https://github.com/$repo/blob/main/packaging/minisign.pub) in the repository:
+
+	\`\`\`bash
+	minisign -V -p minisign.pub -m SHA256SUMS && sha256sum -c --ignore-missing SHA256SUMS
+	\`\`\`
+	EOF
+fi
 if [ $draft = 1 ]; then
 	gh release create "$tag" --draft --verify-tag --title "btconsole $tag" --notes-file "$notes" "$out"/*
 	say "draft release $tag created: review and publish it on GitHub"

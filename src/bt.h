@@ -22,6 +22,8 @@
 
 #define SOL_BLUETOOTH		274
 #define BT_SECURITY		4
+#define BT_SNDMTU		12
+#define BT_RCVMTU		13
 #define BT_SECURITY_LOW		1
 #define BT_SECURITY_MEDIUM	2
 

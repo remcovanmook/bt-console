@@ -2,6 +2,9 @@
 # Static musl builds of btconsole for many architectures, cross-compiled with zig.
 # Binaries land in dist/. They need nothing at runtime but the kernel's Bluetooth support (and
 # bluetoothd, if the daemon is to work through it).
+# Each is a static PIE, so that the kernel loads it at an address of its choosing, built with the
+# stack protector. (zig hands -static-pie to its compile steps too, which have no use for it: hence
+# -Wno-unused-command-line-argument, with WERROR.)
 #
 #   tools/cross-build.sh [NAME ...]      default: all of them
 #   ZIG="python3 -m ziglang" tools/cross-build.sh aarch64
@@ -148,7 +151,8 @@ echo "$TARGETS" | while read -r name target meson flags; do
 	if build_basu "$name" "$meson" "$target $flags" &&
 	   make -s clean &&
 	   make -s BASU="$TOP/build/$name/prefix" VERSION="$VERSION" CC="$TOP/build/$name/cc" \
-		CFLAGS="-Os ${WERROR:+-Werror}" LDFLAGS="-static -s" >/dev/null; then
+		CFLAGS="-Os -fPIE -fstack-protector-strong -Wno-unused-command-line-argument ${WERROR:+-Werror}" \
+		LDFLAGS="-static-pie -s" >/dev/null; then
 		mv btconsole "$out"
 		printf '%-12s %8s bytes  %s\n' "$name" "$(wc -c < "$out")" "$target $flags"
 	else

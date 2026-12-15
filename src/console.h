@@ -45,6 +45,8 @@ extern struct link_info console_link;
 /* The key login (clientauth.h) the box's auth messages go to; NULL: none was started. */
 struct client_auth;
 extern struct client_auth *console_auth;
+/* The token of the forwards' login (forward_token()): this console presents it to the box, once. */
+void console_via(const struct console_io *io, const char *token);
 /* The box sent its link report: it's btconsole serve, not some other serial device. */
 extern int console_saw_box;
 void restore_tty(void);

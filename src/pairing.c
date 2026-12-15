@@ -349,7 +349,7 @@ void pairing_status(say_fn say, void *ud)
 
 /* ---- the CLI ---- */
 
-#define BITS_LONG (sizeof(long long) * 8)
+#define BITS_LONG (sizeof(long) * 8)
 #define TEST_BIT(bit, arr) ((arr[(bit) / BITS_LONG] >> ((bit) % BITS_LONG)) & 1)
 
 static int list_buttons(void)

@@ -13,7 +13,7 @@ nanopi login:
 - **Console, kernel log, ports.** A login session on a pty; [the kernel log](#connect) as a serial console with `console=ttyS0` shows it, before anyone logs in; and [forwards](#port-forwarding) to ports on the box's localhost, `ssh -L` style, for ssh, a web UI or WireGuard, and from it, `ssh -R` style, for a package manager to fetch through a proxy on the laptop.
 - **Logs in with your ssh keys.** A key in the user's `~/.ssh/authorized_keys` on the box, from your agent or `~/.ssh`, logs you in without a password, on the console and for the forwards; an [access list](#access-list) can make a user key-only. It's ssh's keys, not ssh: the Bluetooth link's encryption protects the session ([Keys](#keys)).
 - **Classic and Low Energy.** Over RFCOMM and [BLE](#bluetooth-low-energy); the client takes whichever answers first.
-- **Most shapes and sizes.** 480 to 700 KB, statically linked with musl, for x86_64, i386, aarch64, armv7, armv6, armv5, riscv64, mips, mipsel, mips64, mips64el, ppc64le, 32-bit PowerPC and LoongArch. It sets itself up for systemd, OpenWrt's procd, OpenRC, runit or sysvinit, and comes as `.deb`, `.rpm`, Alpine and OpenWrt packages too.
+- **Most shapes and sizes.** 650 KB to 1 MB, statically linked with musl, for x86_64, i386, aarch64, armv7, armv6, armv5, riscv64, mips, mipsel, mips64, mips64el, ppc64le, 32-bit PowerPC and LoongArch. It sets itself up for systemd, OpenWrt's procd, OpenRC, runit or sysvinit, and comes as `.deb`, `.rpm`, Alpine and OpenWrt packages too.
 - **Clients** for Linux (the same binary), macOS and Windows. The client is also a terminal for BLE serial adapters on a switch's or router's console port.
 
 Only devices you've paired get a prompt, and the link is encrypted. The client tells you how well, and warns you loudly when it isn't. [Security](#security) says what that covers and what it doesn't.
@@ -88,9 +88,9 @@ It installs `btconsole`, sets it up as one service for the box's init system (sy
   1. **Add the repository:** Settings > Add-ons > Add-on Store, the ⋮ menu > Repositories, and add `https://github.com/remcovanmook/bt-console`.
   2. **Install btconsole** from the store. The box builds the add-on itself: it fetches its own architecture's `btconsole-linux-ARCH.sh` from the release and checks it against `SHA256SUMS`.
   3. **Configuration tab:** put your public key in **Authorized keys** (`ssh-ed25519 ...` or `ecdsa-sha2-nistp256 ...`), or set a **Password**. You log in as root.
-  4. **Start it.** With **Pairing mode when it starts** on (the default), the box can be paired for 2 minutes: pair your computer with it now ([Pair](#pair)).
+  4. **Start it.** With **Pairing mode when it starts** on (the default) and no device paired yet, the box can be paired for 2 minutes: pair your computer with it now ([Pair](#pair)).
   5. **Connect:** `btconsole` on your computer finds the box and logs in with your key.
-  6. **Turn Pairing mode when it starts off** once your devices are paired.
+  6. **Another device later:** turn **Pairing mode every time it starts** on, restart the add-on, pair, and turn it off again.
 
   The pairings are the host's; btconsole's own settings and access list are in the add-on's data and survive updates. [Its documentation](packaging/homeassistant/btconsole/DOCS.md) has the rest: port forwarding to Home Assistant's web interface, and what it can't do.
 - **Uninstall:** run the installer again with `-- --uninstall`. Your settings are kept.

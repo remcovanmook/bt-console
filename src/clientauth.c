@@ -266,6 +266,17 @@ enum ca_result ca_answer(struct client_auth *ca, const char *msg, char *out, siz
 	return CA_IGNORE;
 }
 
+void ca_box(struct client_auth *ca, const char *addr)
+{
+	size_t i;
+
+	if (!addr || ca->box[0][0] || ca->box[1][0])
+		return;
+	for (i = 0; addr[i] && i < 17; i++)
+		ca->box[0][i] = (char)toupper((unsigned char)addr[i]);
+	ca->box[0][i] = 0;
+}
+
 void ca_wipe(struct client_auth *ca)
 {
 	int i;

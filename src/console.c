@@ -134,6 +134,29 @@ static int client_csi(void *ud, const struct csi *c)
 struct link_info console_link = LINK_UNKNOWN;
 struct client_auth *console_auth;
 int console_saw_box;
+/* The forwards' login counts for this console: the token the box gave them, presented once the
+ * box has had our own keys ("none" sent) and hasn't logged us in by one. */
+static const char *via_token;
+static int via_sent, logged_in_here;
+
+static void via_send(const struct console_io *io)
+{
+	char osc[80];
+	int n;
+
+	if (!via_token || via_sent || logged_in_here || !console_auth || !console_auth->done)
+		return;
+	via_sent = 1;
+	n = snprintf(osc, sizeof(osc), AUTH_OSC "via=%s\a", via_token);
+	if (n > 0 && (size_t)n < sizeof(osc))
+		io->send(io->ud, osc, (size_t)n);
+}
+
+void console_via(const struct console_io *io, const char *token)
+{
+	via_token = token;
+	via_send(io);
+}
 
 /*
  * What console_prefetch() read before console_loop(): kept as it came, for console_loop to take
@@ -169,8 +192,10 @@ static void auth_messages(const struct console_io *io, struct link_scan *ls)
 			n = snprintf(osc, sizeof(osc), AUTH_OSC "%s\a", reply);
 			if (n > 0 && (size_t)n < sizeof(osc))
 				io->send(io->ud, osc, (size_t)n);
+			via_send(io);	/* after "none": the forwards' token, if they are logged in already */
 			break;
 		case CA_OK:
+			logged_in_here = 1;
 			if (client_verbose)
 				fprintf(stderr, "\r\n[%s] logged in as %s with %s\r\n", prog, console_auth->user, reply);
 			break;

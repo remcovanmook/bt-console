@@ -7,11 +7,22 @@ args=(serve --backend bluetoothd)
 name=$(jq -r '.name // ""' "$options")
 [ -z "$name" ] || args+=(--name "$name")
 
-if [ "$(jq -r '.pairing_on_start' "$options")" = true ]; then
+# Pairing mode as it starts: while no device is paired (pairing_on_start), so that a restart, an
+# update or a reboot doesn't make the box pairable again for whoever is near; or every time
+# (pairing_every_start), to add a device.
+every=$(jq -r '.pairing_every_start // false' "$options")
+if [ "$(jq -r '.pairing_on_start' "$options")" = true ] || [ "$every" = true ]; then
 	# once the console is up
 	(
 		for _ in 1 2 3 4 5 6 7 8 9 10; do
 			sleep 3
+			if [ "$every" != true ]; then
+				paired=$(btconsole devices 2> /dev/null | grep -c -E '([0-9A-F]{2}:){5}[0-9A-F]{2}')
+				if [ "${paired:-0}" -gt 0 ]; then
+					echo "btconsole: pairing mode stays closed: $paired paired already (to add one: Pairing mode every time it starts)"
+					exit
+				fi
+			fi
 			btconsole pairing --now > /dev/null 2>&1 && { echo "btconsole: pairing mode is open"; exit; }
 		done
 		echo "btconsole: couldn't open pairing mode" >&2

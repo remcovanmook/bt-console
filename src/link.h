@@ -5,7 +5,10 @@
  * the client in the pong and once at the start of a session, as an escape sequence the clients take
  * out of the output (and terminals ignore):
  *
- *	ESC ] btconsole;link link=le encryption=sc keysize=16 mitm=no BEL
+ *	ESC ] btconsole;link link=le encryption=sc keysize=16 mitm=no addr=AA:BB:CC:DD:EE:FF BEL
+ *
+ * addr= is the box's own address: a client that the system tells no address (macOS over LE) keeps
+ * it with the box's entry, and signs no key login for another (clientauth.h).
  *
  * The clients add what they see themselves and warn, loudly, when a link isn't encrypted or only
  * weakly (README.md: "Encryption").
@@ -54,9 +57,10 @@ void link_keys(const char *storage, const bdaddr_t *local, const bdaddr_t *peer,
 /* A client: what it sees of its own connected L2CAP or RFCOMM socket FD (the kernel's view, the socket's). */
 void link_local(int fd, struct link_info *li);
 
-/* The server: all of the above, as a report ("link=le encryption=sc keysize=16 mitm=no"). */
+/* The server: all of the above, as a report ("link=le encryption=sc keysize=16 mitm=no addr=BOX"). */
 void link_describe(char *out, size_t len, const char *storage, int dev, const bdaddr_t *local,
 		   const bdaddr_t *peer, int le, int fd);
+void link_add_addr(char *out, size_t len, const bdaddr_t *local);
 
 #endif
 

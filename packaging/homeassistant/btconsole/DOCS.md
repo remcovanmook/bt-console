@@ -11,12 +11,14 @@ sensors and proxies keep working.
 
 1. **Who may log in:** put your public ssh key in **Authorized keys** (`ssh-ed25519 ...` or
    `ecdsa-sha2-nistp256 ...`; RSA keys don't work), or set a **Password**. You log in as root.
-2. **Start the add-on.** With **Pairing mode when it starts** on, the box can be paired for two
-   minutes.
+2. **Start the add-on.** With **Pairing mode when it starts** on, and no device paired yet, the
+   box can be paired for two minutes.
 3. **Pair your computer** with it in the computer's Bluetooth settings, and install btconsole
    there ([releases](https://github.com/remcovanmook/bt-console/releases)).
 4. **Connect:** `btconsole` finds the box and logs you in with your key.
-5. **Turn Pairing mode when it starts off** once your devices are paired.
+5. **Another device later:** turn **Pairing mode every time it starts** on, restart the add-on,
+   pair, and turn it off again. Left on, every restart, update and reboot makes the box pairable
+   for two minutes.
 
 ## In the console
 

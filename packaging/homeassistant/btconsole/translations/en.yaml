@@ -12,8 +12,13 @@ configuration:
   pairing_on_start:
     name: Pairing mode when it starts
     description: >-
-      Open pairing mode for two minutes each time the add-on starts. Turn it off once your
-      devices are paired.
+      Open pairing mode for two minutes when the add-on starts, as long as no device is paired
+      yet.
+  pairing_every_start:
+    name: Pairing mode every time it starts
+    description: >-
+      Open pairing mode for two minutes each time the add-on starts, also when a device is
+      paired already: to add another. Turn it off once that device is paired.
   name:
     name: Name
     description: >-

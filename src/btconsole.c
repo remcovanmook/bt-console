@@ -1136,8 +1136,10 @@ static int client(struct target *t, struct extra *x)
 		gatt_send(&c.g, "\r", 1);
 	/* the forwards log in before the console takes the terminal: a password is asked here */
 	io = gatt_console(&c.g);
-	if (fwd && forward_login_wait(FORWARD_LOGIN_WAIT_MS, &io) == 0)
+	if (fwd && forward_login_wait(FORWARD_LOGIN_WAIT_MS, &io) == 0) {
 		forward_announce(0);
+		console_via(&io, forward_token());	/* their login is this console's too */
+	}
 	r = console_loop(&io, c.how == RFCOMM ?
 			 "before any output: is this device paired with the server? Its log says why" : NULL);
 	close(c.g.fd);
