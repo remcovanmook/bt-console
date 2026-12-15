@@ -11,8 +11,9 @@
 # sysvinit (Devuan, Debian without systemd, ...): /etc/init.d/btconsole; options in
 # /etc/btconsole/btconsole.conf (btconsole serve --help).
 #   update-rc.d btconsole defaults; service btconsole start
-# Uses start-stop-daemon; output goes to syslog. Nothing restarts it if it dies, unlike
-# under systemd, procd, OpenRC or runit.
+# Uses start-stop-daemon; output goes to syslog. A loop starts it again 5 s after it fails, as
+# systemd's Restart=on-failure does: btconsole stops on purpose when bluetoothd comes or goes,
+# to start again on the other backend.
 
 NAME=btconsole
 DAEMON=/usr/local/bin/btconsole
@@ -22,7 +23,7 @@ PIDFILE=/run/$NAME.pid
 start() {
 	running && return 0
 	start-stop-daemon --start --quiet --background --make-pidfile --pidfile "$PIDFILE" \
-		--startas /bin/sh -- -c "$DAEMON serve 2>&1 | logger -t $NAME"
+		--startas /bin/sh -- -c "while :; do $DAEMON serve && break; sleep 5; done 2>&1 | logger -t $NAME"
 }
 
 # start-stop-daemon --background starts a new session: the pidfile holds the sh running the

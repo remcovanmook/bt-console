@@ -33,7 +33,10 @@
 #define MAX_RECS		16
 #define MAX_SDP_CLIENTS		8
 
-static struct { int fd; uint16_t mtu; } clients[MAX_SDP_CLIENTS];
+/* A client that asks nothing for this long is closed: SDP needs no pairing, and the places are few. */
+#define SDP_IDLE_MS		30000
+
+static struct { int fd; uint16_t mtu; unsigned idle; } clients[MAX_SDP_CLIENTS];
 
 struct l2cap_options { uint16_t omtu, imtu, flush_to; uint8_t mode, fcs, max_tx; uint16_t txwin_size; };
 
@@ -404,9 +407,21 @@ static int lfd = -1;
 
 static void client_close(int c)
 {
+	if (clients[c].idle)
+		ev_cancel(clients[c].idle);
+	clients[c].idle = 0;
 	ev_del(clients[c].fd);
 	close(clients[c].fd);
 	clients[c].fd = -1;
+}
+
+static void client_idle(void *ud)
+{
+	int c = (int)(intptr_t)ud;
+
+	clients[c].idle = 0;
+	if (clients[c].fd >= 0)
+		client_close(c);
 }
 
 static void on_client(int fd, short revents, void *ud)
@@ -420,6 +435,8 @@ static void on_client(int fd, short revents, void *ud)
 		client_close(c);
 		return;
 	}
+	ev_cancel(clients[c].idle);
+	clients[c].idle = ev_after(SDP_IDLE_MS, client_idle, ud);
 	memset(rsp, 0, 16);
 	len = sdp_request(clients[c].mtu, req, n, rsp);
 	rsp[1] = n >= 3 ? req[1] : 0;
@@ -450,6 +467,7 @@ static void on_accept(int fd, short revents, void *ud)
 		o.omtu = 1024;
 	clients[c].fd = s;
 	clients[c].mtu = o.omtu;
+	clients[c].idle = ev_after(SDP_IDLE_MS, client_idle, (void *)(intptr_t)c);
 	ev_add(s, POLLIN, on_client, (void *)(intptr_t)c);
 }
 

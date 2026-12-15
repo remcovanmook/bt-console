@@ -931,5 +931,6 @@ int serve_main(int argc, char **argv)
 		bluez_stop();
 	links_stop();
 	control_stop();
-	return backend_changed || failed ? 1 : 0;	/* a failure, for Restart=on-failure */
+	/* a failure, for Restart=on-failure; 75 (EX_TEMPFAIL): only to start again on the other backend */
+	return backend_changed ? 75 : failed ? 1 : 0;
 }

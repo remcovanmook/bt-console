@@ -97,7 +97,7 @@ func resolve(_ who: String, leOnly: Bool) -> Target {
     if let h = h {
         t.entry = h.name
         if let c = h["classic"], isAddress(c) { t.classic = linuxAddress(c) }
-        if let c = h["channel"].flatMap({ Int($0) }) { t.channel = c }
+        if let c = h["channel"].flatMap({ Int($0) }), (1...30).contains(c) { t.channel = c }
         t.le = h["le"].flatMap { UUID(uuidString: $0) }
         t.profile = h["profile"]
         t.last = h["last"].flatMap { Transport(rawValue: $0) }
