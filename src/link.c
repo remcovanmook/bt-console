@@ -204,4 +204,18 @@ void link_describe(char *out, size_t len, const char *storage, int dev, const bd
 	if (storage && local)
 		link_keys(storage, local, peer, &li);
 	link_format(&li, out, len);
+	link_add_addr(out, len, local);
+}
+
+/* The box's own address, after a report: what a client pins the box to, and what a key login signs. */
+void link_add_addr(char *out, size_t len, const bdaddr_t *local)
+{
+	static const bdaddr_t any;
+	char a[18];
+	size_t n = strlen(out);
+
+	if (!local || !memcmp(local, &any, sizeof(any)) || n + 24 > len)
+		return;
+	ba2str(local, a);
+	snprintf(out + n, len - n, "%saddr=%s", n ? " " : "", a);
 }

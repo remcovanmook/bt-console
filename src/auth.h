@@ -12,8 +12,15 @@
  *           auth key=BLOB				the next key
  *           auth none					no more keys
  *   box:    auth ok					logged in
- *   box:    auth ok via=forward			the console: the device's forwarding channel
- *						logged in as this user (no second password)
+ *   client: auth via=TOKEN				the console, after "none": the token its forwarding
+ *						channel was given when it logged in as this user
+ *   box:    auth ok via=forward			the console: that channel's login counts here
+ *						(no second password)
+ *
+ * On the forwarding control channel the same lines, and from a client that says rev=2 in its first:
+ *   box:    link REPORT				how the link is protected (link.h), with the box's
+ *						address, before any answer to a key or a password
+ *   box:    token TOKEN				before "auth ok": for this client's console
  */
 #ifndef BTCONSOLE_AUTH_H
 #define BTCONSOLE_AUTH_H

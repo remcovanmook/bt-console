@@ -380,10 +380,14 @@ static DWORD WINAPI ctl_reader(void *ud)
 			continue;
 		}
 		if (fl_state == FL_SENT) {	/* logging in: its answers to the main thread, nothing else counts */
-			if (!strncmp(line, "auth ", 5)) {
+			/* its "link" and "token" lines (a box from 0.8, to our rev=2) go the same way, in order,
+			 * marked: they aren't answers to a key or a password */
+			int auth = !strncmp(line, "auth ", 5);
+
+			if (auth || !strncmp(line, "link ", 5) || !strncmp(line, "token ", 6)) {
 				EnterCriticalSection(&ctl_lock);
 				if (fl_n < 4)
-					snprintf(fl_msgs[fl_n++], sizeof(fl_msgs[0]), "%s", line + 5);
+					snprintf(fl_msgs[fl_n++], sizeof(fl_msgs[0]), "%s%s", auth ? "" : "\001", auth ? line + 5 : line);
 				LeaveCriticalSection(&ctl_lock);
 				SetEvent(fl_ev);
 			}
@@ -1087,6 +1091,33 @@ static int read_password(const char *prompt, char *out, size_t len)
 	return 0;
 }
 
+static char fl_token[33];	/* what the box gave the login, for the console beside it; "": none */
+
+const char *fwd_token(void)
+{
+	return fl_state == FL_IN && fl_token[0] ? fl_token : NULL;
+}
+
+/*
+ * How the control channel's link is protected, before anything is signed or a password typed: the
+ * box's report (NULL: a box from before 0.8 sent none; Windows tells a program nothing of its own).
+ * Beside a console only a warning: the console says the rest for its own link.
+ */
+static void link_told(const char *report)
+{
+	static const struct link_info none = LINK_UNKNOWN;
+	static int told, shown = -1;
+	int quiet = client_verbose;
+
+	if (told)
+		return;
+	told = 1;
+	if (with_console)
+		client_verbose = 0;
+	link_news("btconsole", &none, report, &shown);
+	client_verbose = quiet;
+}
+
 void fwd_login(const char *user, int explicit, const char *identity, const char *classic)
 {
 	fl_wanted = 1;
@@ -1129,7 +1160,9 @@ static int login(void)
 	LeaveCriticalSection(&ctl_lock);
 	fl_state = FL_SENT;
 	ca_first(&fca, first, sizeof(first));
-	ctl_send("auth want=%s%s %s", nlisteners ? "L" : "", nrspecs ? "R" : "", first);
+	/* rev=2: the box says how the link is protected first, and gives the login a token for the
+	 * console of this same btconsole */
+	ctl_send("auth want=%s%s rev=2 %s", nlisteners ? "L" : "", nrspecs ? "R" : "", first);
 	for (;;) {
 		ULONGLONG now = GetTickCount64();
 		int have = 0, closed;
@@ -1155,6 +1188,15 @@ static int login(void)
 			continue;
 		}
 		heard = 1;
+		if (msg[0] == 1) {
+			if (!strncmp(msg + 1, "link ", 5))
+				link_told(msg + 6);
+			else if (strlen(msg + 7) == sizeof(fl_token) - 1)
+				memcpy(fl_token, msg + 7, sizeof(fl_token));
+			continue;
+		}
+		if (!strcmp(msg, "password") || !strncmp(msg, "challenge ", 10))
+			link_told(NULL);	/* no "link" line came first */
 		switch (ca_answer(&fca, msg, out, sizeof(out))) {
 		case CA_REPLY:
 			if (!strcmp(out, "none") && fca.hint[0])

@@ -962,6 +962,26 @@ static struct client_auth cauth;
 static int cauth_on;
 static struct target *cur_target;
 
+/*
+ * The forwards logged in before the console took the keyboard: their login is this console's too,
+ * by the token the box gave them (a box from 0.8), presented once, when the box has had our own
+ * keys (all refused, or there were none) and hasn't logged us in by one.
+ */
+static int cauth_in, via_sent;
+
+static void console_via(void)
+{
+	char osc[80];
+	int n;
+
+	if (!cauth_on || !cauth.done || cauth_in || via_sent || !fwd_token())
+		return;
+	via_sent = 1;
+	n = snprintf(osc, sizeof(osc), LINK_AUTH_OSC "via=%s\a", fwd_token());
+	if (n > 0 && (size_t)n < sizeof(osc))
+		link_send(osc, (size_t)n);
+}
+
 /* The console's: the box's messages, answered in AUTH_OSC as they came. */
 static void console_auth(const char *msg)
 {
@@ -977,8 +997,10 @@ static void console_auth(const char *msg)
 		n = snprintf(osc, sizeof(osc), LINK_AUTH_OSC "%s\a", reply);
 		if (n > 0 && (size_t)n < sizeof(osc))
 			link_send(osc, (size_t)n);
+		console_via();	/* after "none": the forwards' token */
 		break;
 	case CA_OK:
+		cauth_in = 1;
 		if (verbose)
 			fprintf(stderr, "\r\n[btconsole] logged in as %s with %s\r\n", cauth.user, reply);
 		ca_wipe(&cauth);
@@ -1377,8 +1399,10 @@ int main(int argc, char **argv)
 		link_send("\r", 1);
 	if (nfl || nrf) {	/* beside the console: over RFCOMM, whichever way the console went (Windows has no LE channels) */
 		/* they log in first: a password is asked before the console takes the keyboard */
-		if (!fwd_start(parse_address(t.classic), who, fchannel, 1))
+		if (!fwd_start(parse_address(t.classic), who, fchannel, 1)) {
 			fwd_announce(who, 0);
+			console_via();	/* with no key to offer, the box is waiting for this already */
+		}
 	}
 	wincon_setup("btconsole", link_send, link_hangup);
 	if (wincon_start_input() < 0) {

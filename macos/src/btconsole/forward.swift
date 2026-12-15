@@ -287,6 +287,8 @@ final class Forwarder: NSObject {
     var login: KeyLogin?
     // Logged in, or no login, or none to be had: beside a console, it may have the terminal now. Once.
     var onLogin: (() -> Void)?
+    private(set) var token: String?     // what the box gave this login, for the console beside it (a box from 0.8)
+    private var linkTold = false
     private enum LoginState { case none, sent, done, failed }
     private var loginState = LoginState.none, loginHeard = false, legacy = false
 
@@ -459,7 +461,9 @@ final class Forwarder: NSObject {
         }
         if verbose >= 1 { say("connected to \(name)") }
         if let l = login, !legacy {
-            send("auth want=\(listeners.isEmpty ? "" : "L")\(reverses.isEmpty ? "" : "R") \(l.first())")
+            // rev=2: the box says how the link is protected first, and gives the login a token for the console
+            // of this same btconsole
+            send("auth want=\(listeners.isEmpty ? "" : "L")\(reverses.isEmpty ? "" : "R") rev=2 \(l.first())")
             loginState = .sent
             loginHeard = false
             return      // the ports once logged in
@@ -485,10 +489,23 @@ final class Forwarder: NSObject {
         }
     }
 
+    // How the control channel's link is protected, before anything is signed or a password typed: the box's
+    // report (nil: a box from before 0.8 sent none), which over LE also says which box this is (boxAddress()).
+    // Beside a console only a warning: the console says the rest for its own link.
+    private func linkNews(_ report: String?) {
+        guard !linkTold else { return }
+        linkTold = true
+        if let r = report, let a = boxAddress(r, overLE: opener?.what == "LE") { login?.box(a) }
+        guard let r = report else { return }   // none: nothing of our own to go by on a control channel
+        let (v, what, why) = linkVerdict(parseLink(r))
+        if v != .good { linkWarn(v, why) } else if !withConsole { info("[btconsole] link \(what)\(eol)") }
+    }
+
     // The box's answer during the login
     private func loginAnswer(_ msg: String) {
         guard let l = login, loginState == .sent else { return }
         loginHeard = true
+        if msg == "password" || msg.hasPrefix("challenge ") { linkNews(nil) }
         var (r, out) = l.answer(msg)
         if r == CA_WRONG {
             say(out.isEmpty ? "wrong password" : out)
@@ -527,7 +544,11 @@ final class Forwarder: NSObject {
         heard = Date()
         if text == "ping" { send("pong"); return }
         if text.hasPrefix("auth ") { loginAnswer(String(text.dropFirst(5))); return }
-        if loginState == .sent { return }   // nothing else counts before the login is done
+        if loginState == .sent {            // nothing else counts before the login is done
+            if text.hasPrefix("link ") { loginHeard = true; linkNews(String(text.dropFirst(5))) }
+            if text.hasPrefix("token "), text.count == 6 + 32 { token = String(text.dropFirst(6)) }
+            return
+        }
         trace("from the box: \(text)")
         let f = text.split(separator: " ", maxSplits: 2).map(String.init)
         guard f.count >= 2 else { return }

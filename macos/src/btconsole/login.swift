@@ -39,6 +39,12 @@ final class KeyLogin {
         return (r, String(cString: buf))
     }
 
+    // Nothing more to offer: every key was refused ("none" sent), there was none, or it is logged in
+    var done: Bool { ca.pointee.done != 0 }
+
+    // The box's address, where it became known after the login was set up (boxAddress(), main.swift)
+    func box(_ addr: String) { ca_box(ca, addr) }
+
     func wipe() { ca_wipe(ca) }
 }
 

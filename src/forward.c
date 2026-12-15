@@ -61,6 +61,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <dirent.h>
 #include <sys/stat.h>
@@ -146,6 +147,8 @@ struct ctl {			/* a control channel */
 	/* the box: the login */
 	enum login login;
 	int want_l, want_r;	/* what the client said it wants: -L, -R */
+	int rev;		/* the client's rev=: 2 takes the "link" line and a token for its console */
+	char token[2 * 16 + 1];	/* the token of this login, for the same client's console; "": none */
 	int line_no;		/* the user's access list line */
 	int pw_tries, pw_fd;	/* pw_fd: the password check's answer, while it runs */
 	pid_t pw_pid;
@@ -1337,7 +1340,7 @@ static const char *box_addr(const struct ctl *k)
 }
 
 /*
- * The logins, for the console (forward_logged_in()): a file per control channel that has one
+ * The logins, for the console (forward_login_state(), forward_token_use()): a file per control channel that has one
  * under way or done, in a directory beside the control socket, root's alone. The console's
  * session is a process of its own, forked before this login ends.
  */
@@ -1375,7 +1378,8 @@ static void login_note(const struct ctl *k, const char *state)
 	f = fopen(tmp, "we");
 	if (!f)
 		return;
-	fprintf(f, "%s %s\n", state, k->a.user);
+	/* the token: the console of this client's process presents it (forward_token_use()) */
+	fprintf(f, "%s %s %s\n", state, k->a.user, !strcmp(state, "in") && k->token[0] ? k->token : "-");
 	if (fclose(f) == 0)
 		rename(tmp, path);
 	else
@@ -1409,48 +1413,76 @@ static void notes_clear(void)
 		closedir(d);
 }
 
-int forward_logged_in(const char *peer, const char *user, long long wait_ms, long long expect_ms)
+/*
+ * The notes of PEER's control channels for USER: the furthest along (FWD_*). With TOKEN: the one
+ * that holds it, whose token is then spent (the note written again without it); FWD_TOKEN if so.
+ */
+static int notes_scan(const char *peer, const char *user, const char *token)
 {
-	long long start = now_ms(), end = start + wait_ms;
-	char dir[200], path[520], line[100], state[10], who[40];
-	size_t plen = strlen(peer);
+	char dir[200], path[520], tmp[530], line[120], state[10], who[40], tok[40];
+	size_t plen = strlen(peer), i;
 	struct dirent *e;
 	struct stat st;
+	int best = FWD_NONE, n;
 	DIR *d;
 	FILE *f;
-	int pending;
 
 	notes_dir(dir, sizeof(dir));
 	if (stat(dir, &st) < 0 || st.st_uid != 0 || (st.st_mode & 077))
-		return 0;	/* not the daemon's own */
-	if (!opt.forward_channel && !opt.forward_psm && !(opt.forward_le_psm && opt.ble))
-		expect_ms = 0;	/* it forwards nothing: no login is coming */
-	for (;;) {
-		pending = 0;
-		d = opendir(dir);
-		while (d && (e = readdir(d))) {
-			if (strncmp(e->d_name, peer, plen) || e->d_name[plen] != '.' || strstr(e->d_name, ".new"))
-				continue;
-			snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
-			f = fopen(path, "re");
-			if (!f)
-				continue;
-			if (fgets(line, sizeof(line), f) && sscanf(line, "%9s %39s", state, who) == 2 && !strcmp(who, user)) {
-				if (!strcmp(state, "in")) {
-					fclose(f);
-					closedir(d);
-					return 1;
-				}
-				pending = 1;
-			}
-			fclose(f);
+		return FWD_NONE;	/* not the daemon's own */
+	d = opendir(dir);
+	while (d && (e = readdir(d))) {
+		if (strncmp(e->d_name, peer, plen) || e->d_name[plen] != '.' || strstr(e->d_name, ".new"))
+			continue;
+		snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
+		f = fopen(path, "re");
+		if (!f)
+			continue;
+		tok[0] = 0;
+		n = fgets(line, sizeof(line), f) ? sscanf(line, "%9s %39s %39s", state, who, tok) : 0;
+		fclose(f);
+		if (n < 2 || strcmp(who, user))
+			continue;
+		if (strcmp(state, "in")) {
+			if (best < FWD_PENDING)
+				best = FWD_PENDING;
+			continue;
 		}
-		if (d)
-			closedir(d);
-		if ((!pending && now_ms() - start >= expect_ms) || now_ms() >= end)
-			return 0;
-		usleep(300 * 1000);
+		if (!token) {
+			n = tok[0] && strcmp(tok, "-") ? FWD_TOKEN : FWD_IN;
+			if (n == FWD_TOKEN || best < FWD_TOKEN)
+				best = n;
+			continue;
+		}
+		/* every byte looked at, whatever the first that differs */
+		for (n = strlen(tok) != strlen(token), i = 0; tok[i] && token[i]; i++)
+			n |= tok[i] ^ token[i];
+		if (n || strlen(tok) != 32)
+			continue;
+		snprintf(tmp, sizeof(tmp), "%s.new", path);
+		f = fopen(tmp, "we");
+		if (f) {
+			fprintf(f, "in %s -\n", who);
+			if (fclose(f) == 0 && rename(tmp, path) == 0) {
+				closedir(d);
+				return FWD_TOKEN;
+			}
+			unlink(tmp);
+		}
 	}
+	if (d)
+		closedir(d);
+	return token ? FWD_NONE : best;
+}
+
+int forward_login_state(const char *peer, const char *user)
+{
+	return notes_scan(peer, user, NULL);
+}
+
+int forward_token_use(const char *peer, const char *user, const char *token)
+{
+	return token && strlen(token) == 32 && notes_scan(peer, user, token) == FWD_TOKEN;
 }
 
 /* Refused: tell the client (MSG) and the log (WHY); the client hangs up, or ping_tick() closes it. */
@@ -1496,7 +1528,22 @@ static void login_password(struct ctl *k)
 
 static void logged_in(struct ctl *k, const char *how)
 {
+	uint8_t r[16];
+	size_t i;
+
 	k->login = LG_IN;
+	k->token[0] = 0;
+	/*
+	 * A console beside this channel is logged in by this login, as ssh's shared connections are.
+	 * It says which console is this client's by a token only this channel was told: the device
+	 * alone doesn't, on a computer with several users. Before "auth ok", so the client has it
+	 * when it goes on.
+	 */
+	if (k->rev >= 2 && getrandom(r, sizeof(r), 0) == (ssize_t)sizeof(r)) {
+		for (i = 0; i < sizeof(r); i++)
+			snprintf(k->token + 2 * i, 3, "%02x", r[i]);
+		ctl_send(k, "token %s", k->token);
+	}
 	login_note(k, "in");
 	logmsg("%s: forward: logged in as %s %s (access list line %d)", k->peer, k->a.user, how, k->line_no);
 	ctl_send(k, "auth ok");
@@ -1597,6 +1644,18 @@ static void ctl_login(struct ctl *k, const char *line)
 		if (!access_forward_wanted(ACCESS_FILE, k->peer, k->want_l && !k->want_r, why, sizeof(why))) {
 			login_refuse(k, why, "nothing to forward for this device");
 			return;
+		}
+		k->rev = auth_field(msg, "rev", why, sizeof(why)) ? atoi(why) : 1;
+		if (k->rev >= 2) {
+			/* how the link is protected, before a key is offered an answer or a password asked:
+			 * the client says it, or warns, first (as a console's report does before its login) */
+			struct link_info li;
+			char report[160];
+
+			ctl_link(k, &li);
+			link_format(&li, report, sizeof(report));
+			link_add_addr(report, sizeof(report), &k->la);
+			ctl_send(k, "link %s", report);
 		}
 		k->login = LG_KEYS;
 		if (auth_field(msg, "user", why, sizeof(why)) && access_valid_user(why)) {
@@ -2086,8 +2145,11 @@ enum { FL_NONE, FL_SENT, FL_IN, FL_FAILED };
 static struct client_auth fca;
 static int fl_state = FL_NONE;	/* FL_NONE: no login (none asked for, or a box from before 0.7) */
 static int fl_wanted, fl_heard, fl_legacy;
+static char fl_token[33];	/* what the box gave this login, for the console beside it; "": none */
+static int fl_link_shown = -1, fl_link_seen;	/* the box's "link" line, or the lack of one, has been told */
 static void login_answer(const char *msg);
 static void login_failed(const char *why);
+static void link_told(const char *report);
 
 static void say_client(const char *fmt, ...)
 {
@@ -2346,6 +2408,18 @@ static void ctl_answer(struct ctl *k, const char *line)
 			login_answer(line + 5);
 		return;
 	}
+	if (!strncmp(line, "link ", 5)) {
+		if (fl_state == FL_SENT) {
+			fl_heard = 1;
+			link_told(line + 5);
+		}
+		return;
+	}
+	if (!strncmp(line, "token ", 6)) {
+		if (fl_state == FL_SENT && strlen(line + 6) == sizeof(fl_token) - 1)
+			memcpy(fl_token, line + 6, sizeof(fl_token));
+		return;
+	}
 	if (sscanf(line, "end %i %llu", &num, &n) == 2) {
 		if ((c = chan_by_num(num)))
 			peer_end(c, n);
@@ -2493,7 +2567,9 @@ static void on_cc(int fd, short revents, void *ud)
 			char msg[1100];
 
 			ca_first(&fca, msg, sizeof(msg));
-			ctl_send(&cc, "auth want=%s%s %s", nls ? "L" : "", nrv ? "R" : "", msg);
+			/* rev=2: the box says how the link is protected first, and gives the login a token
+			 * for the console of this same btconsole */
+			ctl_send(&cc, "auth want=%s%s rev=2 %s", nls ? "L" : "", nrv ? "R" : "", msg);
 			fl_state = FL_SENT;
 			fl_heard = 0;
 			return;		/* the ports once logged in */
@@ -2636,11 +2712,36 @@ static void login_failed(const char *why)
 }
 
 /* The box's answer during the login. */
+/*
+ * How the control channel's link is protected, before anything is signed or a password typed:
+ * the box's report (NULL: a box from before 0.8 sent none) with what this end sees itself. Beside
+ * a console only a warning: the console says the rest for its own link.
+ */
+static void link_told(const char *report)
+{
+	struct link_info li = LINK_UNKNOWN;
+	int quiet = client_verbose;
+
+	if (fl_link_seen)
+		return;
+	fl_link_seen = 1;
+	link_local(cc.fd, &li);
+	if (li.le < 0)
+		li.le = client_le;
+	if (with_console)
+		client_verbose = 0;
+	link_news("btconsole", &li, report, &fl_link_shown);
+	client_verbose = quiet;
+}
+
 static void login_answer(const char *msg)
 {
 	char out[1100], prompt[200];
-	enum ca_result r = ca_answer(&fca, msg, out, sizeof(out));
+	enum ca_result r;
 
+	if (!strcmp(msg, "password") || !strncmp(msg, "challenge ", 10))
+		link_told(NULL);	/* no "link" line came first: what we see ourselves, then */
+	r = ca_answer(&fca, msg, out, sizeof(out));
 	fl_heard = 1;
 	switch (r) {
 	case CA_REPLY:
@@ -2671,6 +2772,11 @@ static void login_answer(const char *msg)
 	default:
 		break;
 	}
+}
+
+const char *forward_token(void)
+{
+	return fl_state == FL_IN && fl_token[0] ? fl_token : NULL;
 }
 
 void forward_login(const char *user, int explicit, const char *identity, const char *classic, const char *le)

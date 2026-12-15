@@ -186,7 +186,7 @@ tests/fuzz-telnet: tests/fuzz.c src/telnet.c src/telnet.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(FUZZ_FLAGS) -DFUZZ_TELNET $(LDFLAGS) -o $@ tests/fuzz.c
 
 # the control channel's lines reach the login's own code: the real access list, key and signature checks
-FUZZ_CTL := src/access.c src/auth.c src/pubkey.c src/crypt.c src/sha512crypt.c src/ev.c $(CRYPTO) $(CLIENTKEYS)
+FUZZ_CTL := src/access.c src/auth.c src/pubkey.c src/crypt.c src/sha512crypt.c src/ev.c src/linkreport.c $(CRYPTO) $(CLIENTKEYS)
 tests/fuzz-ctl: tests/fuzz.c src/forward.c src/util.c $(FUZZ_CTL) $(HDRS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(FUZZ_FLAGS) -DFUZZ_CTL $(LDFLAGS) -o $@ tests/fuzz.c $(FUZZ_CTL)
 

@@ -21,13 +21,23 @@ int forward_psm_valid(long long psm);
 
 int forward_start(void);
 /*
- * The box, in a console's session: is a control channel from PEER logged in as USER? While one is
- * logging in as USER, waits for it, at most WAIT_MS; while none has started, for EXPECT_MS (the
- * client said its forwards are coming). Its password counts for the console too.
+ * The box, in a console's session: where a control channel from PEER stands that logs in as USER.
+ * Its login counts for the console of the same client too. FWD_NONE; FWD_PENDING (one is logging in); FWD_TOKEN (one
+ * is logged in, and has a token for its console that nobody used yet); FWD_IN (logged in, with no
+ * token to wait for: a client from before 0.8, or the token is spent).
  */
-int forward_logged_in(const char *peer, const char *user, long long wait_ms, long long expect_ms);
-#define FORWARD_EXPECT_MS	30000	/* forward=1: the control channel's first line within this */
-#define FORWARD_LOGIN_WAIT_MS	130000	/* the box gives a login LOGIN_MS (120 s), and a little */
+enum { FWD_NONE, FWD_PENDING, FWD_TOKEN, FWD_IN };
+int forward_login_state(const char *peer, const char *user);
+/*
+ * The console of the client whose control channel logged in as USER: TOKEN is what the box gave
+ * that channel ("token ..."), which only that client's process has. 1 once; the token is spent.
+ */
+int forward_token_use(const char *peer, const char *user, const char *token);
+#define FORWARD_TOKEN_MS	5000	/* how long a console waits for its client to present the token */
+/* How long the console waits: for the control channel's first line, when the client said its
+ * forwards are coming (forward=1); and for its login, which the box gives LOGIN_MS (120 s). */
+#define FORWARD_EXPECT_MS	30000
+#define FORWARD_LOGIN_WAIT_MS	130000
 void forward_stop(void);
 void forward_reload(const struct options *old, say_fn say, void *ud);
 void forward_status(say_fn say, void *ud);
@@ -73,6 +83,8 @@ void forward_login(const char *user, int explicit, const char *identity, const c
  */
 struct console_io;
 int forward_login_wait(long long ms, const struct console_io *io);
+/* The token the box gave the login (a box from 0.8), for this client's console to present; or NULL. */
+const char *forward_token(void);
 /* btconsole -N, before forward_connect: where to try once if the control channel never comes up there (the
  * other transport). Arguments as forward_connect's. */
 void forward_fallback(const char *address, int le, const char *src, unsigned psm);

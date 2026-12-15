@@ -344,7 +344,6 @@ static void one(const uint8_t *in, size_t n)
 struct options opt;
 enum backend backend;
 bdaddr_t own_addr;
-int client_verbose;
 
 int bonded_key(const bdaddr_t *local, const char *peer, int le)
 {
@@ -391,6 +390,19 @@ void link_keys(const char *storage, const bdaddr_t *local, const bdaddr_t *peer,
 	(void)storage; (void)local; (void)peer; (void)li;
 }
 
+void link_local(int fd, struct link_info *li)
+{
+	(void)fd; (void)li;
+}
+
+void link_add_addr(char *out, size_t len, const bdaddr_t *local)
+{
+	size_t n = strlen(out);
+
+	(void)local;
+	snprintf(out + n, len - n, " addr=AA:BB:CC:DD:EE:00");
+}
+
 int pubkey_enabled;
 
 int index_address(uint16_t index, bdaddr_t *ba)
@@ -433,6 +445,9 @@ static const struct seed seeds[] = {
 	S("auth want=LR user=nobody explicit=1 key=AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEPoTq8RZ1IhK22VpApX3OK9OpXcy"
 	  "/r+cdOtvxyp8USMX2Os8hkuidQNY7g+A2feiK3fWRIXdYHuTABoxfJ83ew="),
 	S("auth want=R user=someone"),
+	S("auth want=LR rev=2 user=root key=AAAAC3NzaC1lZDI1NTE5AAAAIK0wmN/Cr3JXqmLW7u+g9pTh+wyqDHpSQEIQczXkVx9q"),
+	S("auth want=L rev=2 user=nobody"),
+	S("auth via=00112233445566778899aabbccddeeff"),
 	S("auth none"),
 	S("auth key=AAAAC3NzaC1lZDI1NTE5AAAAIK0wmN/Cr3JXqmLW7u+g9pTh+wyqDHpSQEIQczXkVx9q"),
 	S("auth sig=AAAAC3NzaC1lZDI1NTE5AAAAQGq8Gq0bqLq3Zb5Yt0m0bLq3Zb5Yt0m0bLq3Zb5Yt0m0bLq3Zb5Yt0m0bLq3Zb5Yt0m0bLq3Zb5Yt0m0bLq3Zb4="),

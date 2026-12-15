@@ -285,12 +285,42 @@ func newRace(only: Transport? = nil, announce: Bool) -> Race {
     return Race(rf: rf, le: lel, serviceOK: only.map { $0 == .gatt } ?? true)
 }
 
+// Over Bluetooth LE, macOS tells a program no address: which device answered is known by its name or by
+// an ID that means something on this Mac only. The box says its own address in its report (addr=, from
+// 0.8), and that is compared with what this Mac has paired: the address the hosts file or the paired
+// devices give for this box, if there is one. Another address is another device: a second box of the same
+// name, or one that pretends, and btconsole stops before anything is signed or a password typed. Returns
+// the address to hold a key login to (the box's challenge names it), or nil where there is none to go by.
+// A device that lies about its address isn't caught here: only the pairing's key, which macOS checks for a
+// device it has paired, tells that.
+func boxAddress(_ report: String, overLE: Bool) -> String? {
+    guard overLE, let said = reportAddress(report) else { return target.classic }
+    if let known = target.classic {
+        if known != said {
+            fail("btconsole: \(target.name) answered over Bluetooth LE and says its address is \(said), but the box this Mac "
+                 + "paired by that name is \(known): another device. Closed, before any login.", 1)
+        }
+        return known
+    }
+    if pairedDevices().contains(where: { linuxAddress($0.addressString ?? "") == said }) {
+        target.classic = said    // the same box over both: RFCOMM can reach it too, from now on
+        if let e = target.entry { saveHost(e) { $0["classic"] = said } }
+        return said
+    }
+    err("[btconsole] \(target.name) says its address is \(said), which no device paired with this Mac has: "
+        + "if it has no classic Bluetooth, that is as it should be; if it has, this isn't the box you paired\r\n")
+    return nil
+}
+
 // ---- the session ----
 
 final class Session {
     let link: Link
     var gotData = false, mode2048 = false, flushGeneration = 0
     var login: KeyLogin?                // the console's key login, if it was started (consoleLogin())
+    // The forwards' login counts here too: the token the box gave them, presented once the box has had our
+    // own keys (all refused, or there were none) and hasn't logged us in by one (via(), authMessages())
+    private var viaToken: String?, viaSent = false, loggedIn = false
     private var holding = false         // the forwards are logging in: the terminal is theirs, output waits
     private var heldOut: [UInt8] = []
     let linkScanner = LinkScanner(), watch = LinkWatch()
@@ -314,6 +344,9 @@ final class Session {
     func start(hold: Bool = false) {
         info("[btconsole] connected to \(target.name) over \(link.what); ~. to quit\r\n")
         watch.local = link.local
+        watch.onReport = { [unowned self] r in
+            if let a = boxAddress(r, overLE: link.transport != .rfcomm) { login?.box(a) }
+        }
         link.onData = { [unowned self] in incoming($0) }
         link.onClosed = { [unowned self] in closed() }
         // first the login, then the kernel log's marker, then the wake-up CR: the box takes them in that order
@@ -382,11 +415,21 @@ final class Session {
             if r == CA_REPLY {
                 if out == "none" && !l.hint.isEmpty { err("\r\n[btconsole] \(l.hint)\r\n") }
                 link.send(Array((authOSC + out + "\u{07}").utf8))
+                if out == "none" { via(viaToken) }
             } else if r == CA_OK {
+                loggedIn = true
                 info("\r\n[btconsole] logged in as \(l.user) with \(out)\r\n")
                 l.wipe()
             }
         }
+    }
+
+    // The token of the forwards' login (nil: none, a box before 0.8): theirs is this console's login too
+    func via(_ token: String?) {
+        viaToken = token
+        guard let t = token, let l = login, l.done, !loggedIn, !viaSent else { return }
+        viaSent = true
+        link.send(Array((authOSC + "via=" + t + "\u{07}").utf8))
     }
 
     // The box's END_MARKER (src/session.h): the session is over, whatever macOS says of the channel
@@ -523,6 +566,7 @@ func pingOnce(_ way: Transport?) {
               let s = (0...(received.count - tag.count)).first(where: { Array(received[$0..<($0 + tag.count)]) == tag }),
               let nl = received[s...].firstIndex(of: 10) else { return }
         let line = String(decoding: received[s..<nl], as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        _ = boxAddress(line, overLE: l.transport != .rfcomm)   // the pong's report says which box answered
         finish(true, "  pong in \(Int(Date().timeIntervalSince(t2) * 1000)) ms: \(describePong(line))" + linkPingLines(line, l.local))
     }
     race = newRace(only: way, announce: false)
@@ -942,7 +986,7 @@ DispatchQueue.main.async {
         // the forwards log in before the console takes the terminal: a password is asked there
         session!.start(hold: forwarder != nil)
         if let f = forwarder {
-            f.onLogin = { f.announce(); session?.takeTerminal() }
+            f.onLogin = { f.announce(); session?.via(f.token); session?.takeTerminal() }
             // whatever became of it: a password still being asked gives the terminal back first
             DispatchQueue.main.asyncAfter(deadline: .now() + 130) { cancelPassword(); session?.takeTerminal() }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { startForwards(over: link) }

@@ -532,7 +532,7 @@ static void key_login(int sk, const char *peer, const char *box, const char *fir
 {
 	struct access_rule ur;
 	struct auth a;
-	char msg[AUTH_MSG_MAX], why[400], reply[200], desc[120];
+	char msg[AUTH_MSG_MAX], why[400], reply[200], desc[120], via[40] = "";
 	int r, ok, got, fwd;
 
 	memset(&a, 0, sizeof(a));
@@ -577,6 +577,8 @@ static void key_login(int sk, const char *peer, const char *box, const char *fir
 				logmsg("%s: key login: no answer from the client%s", peer, a.challenged ? " to the challenge" : "");
 				goto fallback;
 			}
+			if (auth_field(msg, "via", via, sizeof(via)))
+				continue;	/* its forwards' token, early: it counts once the keys are through */
 			if (strncmp(msg, "sig=", 4))
 				break;	/* the next key, or none */
 			if (auth_check(&a, "console", box, msg + 4, why, sizeof(why))) {
@@ -599,17 +601,50 @@ static void key_login(int sk, const char *peer, const char *box, const char *fir
 	}
 fallback:
 	/*
-	 * The device's forwarding channel logged in as this user (or is logging in, its password
+	 * The client's forwarding channel logged in as this user (or is logging in, its password
 	 * being asked now, beside this console): that login counts here too, as ssh's shared
-	 * connections do, so the password isn't asked twice.
+	 * connections do, so the password isn't asked twice. Which console is that client's, the
+	 * token says that its channel was given ("auth via=TOKEN"): the device's address would let
+	 * in anyone on a computer with several users. A client from before 0.8 has no token, and
+	 * logs in here as if it forwarded nothing.
 	 */
 	if (a.user[0] && access_lookup(ACCESS_FILE, peer, a.user, &ur) && access_link_ok(&ur, li, why, sizeof(why)) &&
-	    !ur.command[0] && forward_logged_in(peer, a.user, FORWARD_LOGIN_WAIT_MS, fwd ? FORWARD_EXPECT_MS : 0)) {
-		logmsg("%s: logged in as %s: its forwarding channel did (access list line %d)", peer, a.user, ur.line);
-		auth_send(sk, "ok via=forward");
-		lp->how = LOGIN_NO_PASSWORD;
-		snprintf(lp->user, sizeof(lp->user), "%s", a.user);
-		return;
+	    !ur.command[0]) {
+		long long start = now_ms(), token_since = 0;
+
+		for (;;) {
+			int st = forward_login_state(peer, a.user);
+			long long now = now_ms();
+
+			if (st == FWD_IN || (st == FWD_NONE && now - start >= (fwd ? FORWARD_EXPECT_MS : 0)))
+				break;		/* none, or one that has no token for us */
+			if (st == FWD_TOKEN && !token_since)
+				token_since = now;
+			if ((token_since && now - token_since >= FORWARD_TOKEN_MS) || now - start >= FORWARD_LOGIN_WAIT_MS)
+				break;		/* logged in, and this console isn't its client's */
+			if (!via[0]) {
+				got = auth_read(sk, msg, sizeof(msg), now + 300);
+				if (got < 0) {
+					shutdown(sk, SHUT_RDWR);
+					_exit(0);
+				}
+				if (got == 0 || !auth_field(msg, "via", via, sizeof(via)))
+					continue;
+			}
+			if (st != FWD_TOKEN) {	/* early: its channel is still logging in */
+				usleep(200 * 1000);
+				continue;
+			}
+			if (forward_token_use(peer, a.user, via)) {
+				logmsg("%s: logged in as %s: its forwarding channel did (access list line %d)", peer, a.user, ur.line);
+				auth_send(sk, "ok via=forward");
+				lp->how = LOGIN_NO_PASSWORD;
+				snprintf(lp->user, sizeof(lp->user), "%s", a.user);
+				return;
+			}
+			logmsg("%s: a token for %s's console that no forwarding channel of the device gave", peer, a.user);
+			break;
+		}
 	}
 	if (!a.explicit)
 		return;		/* no user named: the name prompt, as before */

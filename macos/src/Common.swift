@@ -188,8 +188,9 @@ final class LinkScanner {
 // client saw itself, completed by the report (linkMerge). At most one warning of a kind.
 final class LinkWatch {
     var local = LinkInfo(), shown = -1, done = false, sawReport = false
+    var onReport: ((String) -> Void)?   // the box's report, as it came, before it is judged
     func news(_ report: String?) {
-        if report != nil { sawReport = true }
+        if let r = report { sawReport = true; onReport?(r) }
         let (v, what, why) = linkVerdict(report.map { linkMerge(withReport(local), parseLink($0)) } ?? local)
         if v == .good {
             if report != nil { info("[btconsole] link \(what)\r\n") }
@@ -205,6 +206,15 @@ final class LinkWatch {
         if let r = report { news(r) } else if !done && !scanner.holding && !scanner.inReport { news(nil) }
         return out
     }
+}
+
+// The box's own address in its report (addr=, a box from 0.8), as Linux writes one; nil: none
+func reportAddress(_ report: String) -> String? {
+    for f in report.split(separator: " ") where f.hasPrefix("addr=") {
+        let a = String(f.dropFirst(5))
+        return isAddress(a) ? linuxAddress(a) : nil
+    }
+    return nil
 }
 
 // What we saw ourselves, as far as it holds up next to a report. IOBluetooth's getEncryptionMode() can say
