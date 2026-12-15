@@ -1,30 +1,12 @@
-# The macOS client: Swift and the shared C, for this runner's architecture. Not on pull requests:
-# macOS runners queue for hours, and the client is built and tested on a Mac before it merges.
-# This is the backstop: after a merge that touches what the client builds from, weekly, and by hand.
+# The macOS client on a GitHub runner, by hand only. The client is built and tested on a Mac;
+# macOS runners queue for hours, so nothing here runs on its own.
 name: macOS
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'macos/**'
-      - 'src/clientauth.*'
-      - 'src/sshagent.*'
-      - 'src/sshkey.*'
-      - 'src/sha256.*'
-      - 'src/uecc.*'
-      - 'src/vendor/**'
-      - '.github/workflows/macos.yml'
-  schedule:
-    - cron: '17 4 * * 1'
   workflow_dispatch:
 
 permissions:
   contents: read
-
-concurrency:
-  group: macos-${{ github.ref }}
-  cancel-in-progress: true
 
 jobs:
   macos:

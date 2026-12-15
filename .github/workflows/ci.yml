@@ -1,6 +1,6 @@
 # The fast gate: builds and unit tests on every push to main and every pull request, Linux runners
 # only, a few minutes end to end. Nothing here needs Bluetooth. The macOS client is in macos.yml,
-# off the pull request path: macOS runners queue for hours, and the Mac is tested locally anyway.
+# run by hand only: macOS runners queue for hours, and the Mac is tested locally.
 name: CI
 
 on:
