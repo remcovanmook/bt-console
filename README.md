@@ -9,7 +9,7 @@ laptop$ btconsole nanopi
 nanopi login:
 ```
 
-- **It brings the Bluetooth stack it needs.** With BlueZ running, it works through `bluetoothd`. Without it, with no bluetoothd and no D-Bus, it [owns the controller itself](#without-bluez) through the kernel: pairing, SDP and a GATT server of its own. The kernel's Bluetooth support is all the box needs.
+- **It brings the Bluetooth stack it needs.** With BlueZ running, it works through `bluetoothd`. Without it, with no bluetoothd and no D-Bus, it [uses the adapter itself](#without-bluez) through the kernel: pairing, SDP and GATT, shared with any other program that follows the same rules. The kernel's Bluetooth support is all the box needs.
 - **Console, kernel log, ports.** A login session on a pty; [the kernel log](#connect) as a serial console with `console=ttyS0` shows it, before anyone logs in; and [forwards](#port-forwarding) to ports on the box's localhost, `ssh -L` style, for ssh, a web UI or WireGuard, and from it, `ssh -R` style, for a package manager to fetch through a proxy on the laptop.
 - **Logs in with your ssh keys.** A key in the user's `~/.ssh/authorized_keys` on the box, from your agent or `~/.ssh`, logs you in without a password, on the console and for the forwards; an [access list](#access-list) can make a user key-only. It's ssh's keys, not ssh: the Bluetooth link's encryption protects the session ([Keys](#keys)).
 - **Classic and Low Energy.** Over RFCOMM and [BLE](#bluetooth-low-energy); the client takes whichever answers first.
@@ -403,18 +403,33 @@ AB:CD:EF:01:23:45   kim,ops
 
 ## Without BlueZ
 
-On a box that is only a console, BlueZ's `bluetoothd` and the D-Bus it needs are most of the Bluetooth stack's size. `btconsole serve` doesn't need them: where nothing owns `org.bluez` on the system bus (no bluetoothd, or no D-Bus at all), it owns the controller itself, through the kernel's management socket. That is its **own backend**; `btconsole status` says which one runs.
+On a box that is only a console, BlueZ's `bluetoothd` and the D-Bus it needs are most of the Bluetooth stack's size. `btconsole serve` doesn't need them: where nothing owns `org.bluez` on the system bus (no bluetoothd, or no D-Bus at all), it uses the adapter through the kernel, together with any other program that follows the same rules. That is its **share backend**, built on [btshare](https://github.com/remcovanmook/btshare); `btconsole status` says which backend runs.
 
-- **Pairing:** the kernel pairs, while pairing mode is open. The keys are kept where bluetoothd keeps them (`/var/lib/bluetooth`), in the same format.
-- **SDP:** its own SDP server, with the console's Serial Port record.
-- **GATT:** a GATT server laid out as bluetoothd lays it out for btconsole, handle for handle, so a device that caches handles finds the console at the same ones on either backend.
-- **The same commands:** `btconsole pairing`, `btconsole devices` and the passkey work on both backends.
+- **Pairing:** the kernel pairs, while pairing mode is open. New keys are kept in `/var/lib/btshare`, in bluetoothd's format; the keys in `/var/lib/bluetooth` are still used.
+- **SDP and GATT:** the console's Serial Port record and its GATT service are served together with those of other programs on the adapter.
+- **Only its own pairings count.** Another program on the adapter can pair a device too. The console lets in only the devices that its own pairing mode let in.
+- **The same commands:** `btconsole pairing`, `btconsole devices` and the passkey work on every backend.
 
-Either can take over from the other without re-pairing, so installing or removing BlueZ later loses no bonds. When bluetoothd starts or stops while btconsole runs, btconsole stops, and the init system starts it again on the other backend. The two never share a controller.
+It uses one adapter: `hci0`, unless `adapter` says otherwise. It offers no audio, keyboards or networking: a box that needs those needs bluetoothd. The packages suggest `bluez` but don't depend on it.
 
-The own backend runs on one adapter: `hci0`, unless `adapter` says otherwise. It offers no audio, keyboards or networking: a box that needs those needs bluetoothd. The packages suggest `bluez` but don't depend on it.
+When bluetoothd starts or stops while btconsole runs, btconsole stops, and the init system starts it again on the other backend. A box that changes over keeps the pairings that were made under bluetoothd. Two things do not carry over:
 
-**Removing BlueZ** from a Debian or Ubuntu box: `apt remove bluez` deletes `/var/lib/bluetooth`, and with it every pairing. Copy it first (`tar czf ~/bluetooth.tgz /var/lib/bluetooth`) and put it back before btconsole starts again.
+- A device that was paired without bluetoothd is not known to bluetoothd: pair it again there.
+- A Mac that knew the box while bluetoothd ran it has to pair again, as described below.
+
+### Upgrading a box that ran without bluetoothd
+
+Up to version 0.7 a box without bluetoothd ran the own backend. After the upgrade it runs the share backend, and its stored pairings are still there. A Linux client connects as before.
+
+**A Mac has to pair again.** macOS remembers where it found the console's service on the box, and the share backend has it in another place. The Mac then fails over Bluetooth LE with "The handle is invalid", and does not connect over RFCOMM either. The same goes for a Mac that knew the box while bluetoothd ran it. To [start over](docs/PAIRING.md#starting-over):
+
+1. On the box: `sudo btconsole devices remove NAME`.
+2. On the Mac: System Settings → Bluetooth → ⓘ → Forget This Device.
+3. On the box: `sudo btconsole pairing --now`, and on the Mac: `btconsole NAME`.
+
+A box that should not change yet can stay on the own backend with `backend own` in `/etc/btconsole/btconsole.conf`.
+
+`--backend own` is the daemon's earlier way without bluetoothd: it owns the controller alone, lays out its GATT server as bluetoothd does, and can take over from bluetoothd and back without any re-pairing. It is still there for a box that needs that.
 
 ## More
 

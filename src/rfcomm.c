@@ -20,6 +20,7 @@
 #include "daemon.h"
 #include "ev.h"
 #include "link.h"
+#include "share.h"
 #include "util.h"
 
 
@@ -444,6 +445,10 @@ static uint32_t sdp_handle;	/* the record in our own SDP server (the own backend
 static void sdp_try(void *ud)
 {
 	sdp_timer = 0;
+	if (backend == BACKEND_SHARE) {	/* the record goes into the SDP server that btshare's programs share */
+		share_record(opt.channel);
+		return;
+	}
 	if (backend == BACKEND_OWN) {
 		uint8_t rec[sizeof(sdp_record)];
 
@@ -464,6 +469,8 @@ static void sdp_off(void)
 	ev_cancel(sdp_timer);
 	sdp_timer = 0;
 	sdp_quiet = 0;
+	if (backend == BACKEND_SHARE)
+		share_record(0);
 	if (sdp_handle)
 		sdp_remove(sdp_handle);
 	sdp_handle = 0;
@@ -495,7 +502,8 @@ static void on_accept(int fd, short revents, void *ud)
 	}
 	if (getsockname(nsk, (struct sockaddr *)&laddr, &llen) < 0)
 		laddr.rc_bdaddr = bt_addr_any;
-	link_describe(link, sizeof(link), opt.storage, -1, &laddr.rc_bdaddr, &raddr.rc_bdaddr, 0, -1);
+	link_describe(link, sizeof(link), backend == BACKEND_SHARE ? share_storage(peer) : opt.storage, -1, &laddr.rc_bdaddr,
+		      &raddr.rc_bdaddr, 0, -1);
 	session_start(nsk, peer, &laddr.rc_bdaddr, link, T_RFCOMM);
 	close(nsk);
 }
@@ -610,5 +618,5 @@ void rfcomm_status(say_fn say, void *ud)
 		return;
 	}
 	say(ud, "rfcomm channel=%d listening=%s sdp=%s connectable=%s", listening_channel, sk >= 0 ? "yes" : "no",
-	    !opt.sdp ? "off" : sdp_fd >= 0 || sdp_handle ? "published" : "waiting", mfd >= 0 ? "managed" : "off");
+	    !opt.sdp ? "off" : sdp_fd >= 0 || sdp_handle || (backend == BACKEND_SHARE && share_record_is_on()) ? "published" : "waiting", mfd >= 0 ? "managed" : "off");
 }

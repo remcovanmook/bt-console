@@ -18,6 +18,7 @@
 #include "ev.h"
 #include "link.h"
 #include "own.h"
+#include "share.h"
 #include "util.h"
 
 static int chan = -1;		/* the L2CAP channel's listener */
@@ -71,6 +72,8 @@ int bonded_key(const bdaddr_t *local, const char *peer, int le)
 
 	if (bond_blocked(peer))
 		return 0;
+	if (backend == BACKEND_SHARE)	/* the keys are btshare's to say */
+		return share_bonded(peer, le);
 	ba2str(local, la);
 	snprintf(path, sizeof(path), "%s/%s", opt.storage, la);
 	if (stat(path, &st) < 0)
@@ -101,7 +104,8 @@ static void on_chan(int fd, short revents, void *ud)
 		close(s);
 		return;
 	}
-	link_describe(link, sizeof(link), opt.storage, backend == BACKEND_OWN ? (int)own_index : -1, &local.l2_bdaddr,
+	link_describe(link, sizeof(link), backend == BACKEND_SHARE ? share_storage(who) : opt.storage,
+		      backend != BACKEND_BLUETOOTHD ? (int)own_index : -1, &local.l2_bdaddr,
 		      &peer.l2_bdaddr, 1, s);
 	if (session_start(s, who, &local.l2_bdaddr, link, T_CHANNEL) > 0)
 		logmsg("%s: connected on the L2CAP channel", who);
@@ -159,6 +163,9 @@ int ble_start(void)
 	if (backend == BACKEND_OWN) {
 		gatt_service_on(chan >= 0 ? chan_psm : 0);
 		own_advertise();
+	} else if (backend == BACKEND_SHARE) {
+		share_service_on(chan >= 0 ? chan_psm : 0);
+		share_advertise();
 	} else {
 		bluez_ble(1, chan >= 0 ? chan_psm : 0);
 	}
@@ -174,6 +181,10 @@ void ble_stop(const char *why)
 		gatt_service_off(why);
 		chan_close();
 		own_advertise();	/* nothing to advertise: it stops */
+	} else if (backend == BACKEND_SHARE) {
+		share_service_off(why);
+		chan_close();
+		share_advertise();
 	} else {
 		bluez_ble(0, 0);
 		chan_close();
@@ -199,8 +210,11 @@ void ble_reload(const struct options *old, say_fn say, void *ud)
 		ble_start();
 		say(ud, "BLE: %s, L2CAP channel %s", was ? "reopened" : "on",
 		    chan >= 0 ? "on" : "off");
-	} else if (backend == BACKEND_OWN) {
-		own_advertise();
+	} else if (backend != BACKEND_BLUETOOTHD) {
+		if (backend == BACKEND_OWN)
+			own_advertise();
+		else
+			share_advertise();
 		say(ud, "BLE: advertising as %s", opt.name ? opt.name : own_name);
 	} else {
 		bluez_readvertise();
@@ -216,7 +230,7 @@ void ble_status(say_fn say, void *ud)
 		say(ud, "ble off");
 		return;
 	}
-	service = backend == BACKEND_OWN ? gatt_service_is_on() : bluez_service_on();
+	service = backend == BACKEND_OWN ? gatt_service_is_on() : backend == BACKEND_SHARE ? share_service_is_on() : bluez_service_on();
 	if (chan >= 0)
 		say(ud, "ble channel psm=0x%02x listening=yes service=%s", chan_psm, service ? "on" : "off");
 	else

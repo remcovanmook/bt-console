@@ -36,6 +36,15 @@ SRCS      := src/btconsole.c src/serve.c src/rfcomm.c src/control.c src/ev.c src
 override CFLAGS += -I$(BASU)/include -pthread
 override LDLIBS += $(LIBBASU) -pthread -lrt -lm
 
+# The share backend (src/share.c) uses btshare, the library for programs that share a Bluetooth
+# adapter. Its sources are compiled in, from BTSHARE: a checkout of your own, or the one that
+# btclient/btshare.sh fetches at a fixed commit. The parts the daemon has no use for are left out.
+BTSHARE   ?= btclient/btshare-src
+BTS       := claim mgmt addr keys join item advert channel pairing sdp gatt helper
+BTS_SRCS  := $(patsubst %,$(BTSHARE)/src/%.c,$(BTS))
+SRCS      += src/share.c
+override CFLAGS += -I$(BTSHARE)/include -DBTS_NO_SCAN -DBTS_NO_GATT_CLIENT
+
 all: btconsole
 
 HDRS      := $(wildcard src/*.h)
@@ -43,8 +52,12 @@ HDRS      := $(wildcard src/*.h)
 $(LIBBASU):
 	CC="$(CC)" tools/basu.sh $(BASU)
 
-btconsole: $(SRCS) $(HDRS) src/ble-profiles.inc $(LIBBASU)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $(SRCS) $(LDLIBS)
+$(BTSHARE)/include/btshare.h:
+	btclient/btshare.sh $(BTSHARE)
+$(BTS_SRCS): $(BTSHARE)/include/btshare.h ;
+
+btconsole: $(SRCS) $(BTS_SRCS) $(HDRS) src/ble-profiles.inc $(LIBBASU)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $(SRCS) $(BTS_SRCS) $(LDLIBS)
 
 # The init system's service files: systemd, procd (OpenWrt), openrc (Alpine, Gentoo, ...),
 # runit (Void, Artix) or sysvinit (Devuan, ...); found by looking at the running system.

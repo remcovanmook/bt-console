@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "util.h"
@@ -151,4 +152,72 @@ int etc_group(const char *name, gid_t gid, gid_t *gid_out, const char *user, int
 	free(line);
 	fclose(f);
 	return r;
+}
+
+/* ---- the pairings that the daemon let in, on a shared adapter (util.h) ---- */
+
+#define SHARE_KEYS	"/var/lib/btshare"
+#define OURS_DIR	"/var/lib/btconsole/paired"
+
+/* A sum of a file's content (FNV-1a, 64 bits), as 16 hex digits; -1 if it can't be read. */
+static int file_sum(const char *path, char out[17])
+{
+	unsigned long long h = 1469598103934665603ULL;
+	FILE *f = fopen(path, "re");
+	int c;
+
+	if (!f)
+		return -1;
+	while ((c = fgetc(f)) != EOF)
+		h = (h ^ (unsigned char)c) * 1099511628211ULL;
+	fclose(f);
+	snprintf(out, 17, "%016llx", h);
+	return 0;
+}
+
+int pairing_ours(const char *adapter, const char *peer)
+{
+	char path[256], now[17], was[32] = "";
+	FILE *f;
+
+	snprintf(path, sizeof(path), SHARE_KEYS "/%s/%s/info", adapter, peer);
+	if (file_sum(path, now) < 0)
+		return 1;	/* no key in btshare's directory: the one in bluetoothd's, which btshare's programs don't write */
+	snprintf(path, sizeof(path), OURS_DIR "/%s/%s", adapter, peer);
+	f = fopen(path, "re");
+	if (!f)
+		return 0;
+	if (!fgets(was, sizeof(was), f))
+		was[0] = 0;
+	fclose(f);
+	was[strcspn(was, "\r\n")] = 0;
+	return !strcmp(was, now);
+}
+
+void pairing_mark(const char *adapter, const char *peer)
+{
+	char path[256], now[17];
+	FILE *f;
+
+	snprintf(path, sizeof(path), SHARE_KEYS "/%s/%s/info", adapter, peer);
+	if (file_sum(path, now) < 0)
+		return;
+	mkdir("/var/lib/btconsole", 0755);
+	mkdir(OURS_DIR, 0700);
+	snprintf(path, sizeof(path), OURS_DIR "/%s", adapter);
+	mkdir(path, 0700);
+	snprintf(path, sizeof(path), OURS_DIR "/%s/%s", adapter, peer);
+	f = fopen(path, "we");
+	if (!f)
+		return;
+	fprintf(f, "%s\n", now);
+	fclose(f);
+}
+
+void pairing_unmark(const char *adapter, const char *peer)
+{
+	char path[256];
+
+	snprintf(path, sizeof(path), OURS_DIR "/%s/%s", adapter, peer);
+	unlink(path);
 }

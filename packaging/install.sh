@@ -15,7 +15,7 @@
 #   --uninstall      stop the console and remove what this installed (not its settings)
 #
 # One service, btconsole serve, with its options in /etc/btconsole/btconsole.conf. Where bluetoothd
-# (BlueZ) runs, it works through it; where it doesn't, it owns the controller itself: no BlueZ or
+# (BlueZ) runs, it works through it; where it doesn't, it uses the adapter itself: no BlueZ or
 # D-Bus needed.
 #   --extract DIR    only unpack the files into DIR
 #   --force          install even if the binary is for another architecture than /bin/sh's

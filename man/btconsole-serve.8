@@ -49,23 +49,45 @@ Where
 .Ql org.bluez
 has an owner on the system bus, it works through bluetoothd (the
 .Em bluetoothd backend ) .
-Where it has none (no bluetoothd, or no D-Bus at all), it owns the controller
-itself through the kernel's management socket (the
+Where it has none (no bluetoothd, or no D-Bus at all), it uses the adapter
+through the kernel, as one of the programs that share it through the btshare
+library (the
+.Em share backend ) .
+With
+.Fl -backend Cm own
+it owns the controller alone instead (the
 .Em own backend ) :
 it pairs, keeps the keys where bluetoothd keeps them
 .Pq Pa /var/lib/bluetooth ,
 in the same format, and runs its own SDP and GATT servers, laid out as
 bluetoothd lays them out.
-The own backend uses one adapter:
+Both use one adapter:
 .Ql hci0 ,
 unless
 .Fl -adapter
 says otherwise.
 .Pp
+Under the share backend the daemon owns nothing of the adapter.
+New keys go to btshare's directory
+.Pq Pa /var/lib/btshare ;
+those in
+.Pa /var/lib/bluetooth
+are still used.
+Only the devices that the daemon's own pairing mode let in get a console: a
+device that another program on the adapter paired is refused.
+A link is ended only when no other program uses the device, and the GATT
+connection of a device is not closed when its session ends, because other
+programs' services use it too.
+.Pp
 The backend can't change while it runs: when bluetoothd appears on the bus
-under the own backend, or leaves it under the bluetoothd backend,
+where the daemon runs without it, or leaves it under the bluetoothd backend,
 .Nm btconsole serve
 stops, and the init system starts it again on the other.
+With
+.Fl -backend Cm share
+or
+.Fl -backend Cm own
+it stays on that one.
 .Nm btconsole status
 says which one runs.
 .Sh OPTIONS
@@ -91,15 +113,22 @@ Where it has nothing for an adapter, as in a container beside the host's
 bluetoothd, bluetoothd's own word on each device counts: its
 .Sy Bonded
 property.
-.It Fl -backend Cm auto | bluetoothd | own
+.It Fl -backend Cm auto | bluetoothd | own | share
 .Cm auto ,
-the default: through bluetoothd when it is on the system bus, else owning the
-controller itself.
+the default: through bluetoothd when it is on the system bus, else the share
+backend.
 .Cm bluetoothd :
 only through bluetoothd, waiting for it when it isn't there yet; for a container
 beside the host's bluetoothd, which must keep the controller.
+.Cm share :
+as one of the programs on an adapter that is shared through btshare, never
+looking for bluetoothd.
+Other programs that use btshare can advertise, scan, pair and offer services on
+the same adapter.
 .Cm own :
-always owning the controller, never looking for bluetoothd.
+always owning the controller alone, never looking for bluetoothd.
+It is never chosen by
+.Cm auto .
 .It Fl -idle-timeout Ar time
 Log a session out after
 .Ar time

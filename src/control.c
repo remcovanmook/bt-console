@@ -38,6 +38,7 @@
 #include "enrol.h"
 #include "ev.h"
 #include "peers.h"
+#include "share.h"
 #include "util.h"
 
 #define MAX_CLIENTS	8
@@ -127,6 +128,8 @@ static void request(struct client *c, char *line)
 		say(c, "btconsole " VERSION " pid=%d", (int)getpid());
 		if (backend == BACKEND_OWN)
 			own_status(say, c);
+		else if (backend == BACKEND_SHARE)
+			share_status(say, c);
 		else
 			bluez_status(say, c);
 		pairing_status(say, c);
@@ -174,7 +177,7 @@ static void request(struct client *c, char *line)
 			c->pair = 1;	/* it hears how it ends */
 		}
 	} else if (!strcmp(line, "remove") && arg && str2ba(arg, &ba) == 0) {
-		say(c, "%s %s", (own ? own_remove(arg) : bluez_remove(arg)) ? "removed" : "unknown", arg);
+		say(c, "%s %s", (own ? own_remove(arg) : backend == BACKEND_SHARE ? share_remove(arg) : bluez_remove(arg)) ? "removed" : "unknown", arg);
 	} else if (!strcmp(line, "remove")) {
 		say(c, "error remove: give a device's address");
 	} else {
