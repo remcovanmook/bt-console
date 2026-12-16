@@ -21,6 +21,8 @@ int write_full(int fd, const void *buf, size_t len);
 void say(const char *s, ...);
 /* V in decimal at P; the length. */
 size_t put_num(char *p, unsigned v);
+/* AA:BB:CC:DD:EE:FF at P, from the six bytes as they are on the air; where it ends. No NUL. */
+char *put_addr(char *p, const uint8_t a[6]);
 /* A hex digit's value, or -1. */
 int hex(char c);
 /* AA:BB:CC:DD:EE:FF (or with dashes); 0 or -1. */
@@ -43,5 +45,11 @@ enum {
 int own_setup(int index, const char *store);
 /* After own_setup() said OWN_OURS: pair with PEER (TYPE: BDADDR_*) and keep the keys. 0, or -1 (said why). */
 int own_pair(const bdaddr_t *peer, int type);
+/*
+ * After own_setup() said OWN_OURS: scan for btconsole boxes for a few seconds. With NAME NULL,
+ * list them on stdout (0). Else find the box with that name, or with a part of it that only one
+ * box has: 0 and its address and address type, or -1 (said why).
+ */
+int own_scan(const char *name, bdaddr_t *addr, int *type);
 
 #endif

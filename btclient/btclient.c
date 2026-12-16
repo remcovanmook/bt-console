@@ -2,7 +2,9 @@
 /*
  * btclient: the console client and nothing else, for machines where every kilobyte counts.
  *
- *   btclient [-P] [-c | -l] [-r] [-k] [-p PSM] [-i hciN] ADDRESS [CHANNEL]    ("~." at the start of a line quits)
+ *   btclient [options] ADDRESS [CHANNEL]     open the console ("~." at the start of a line quits)
+ *   btclient -P [options] ADDRESS|NAME       pair with the box first
+ *   btclient -S                              list the boxes in range
  *
  * It reaches a btconsole serve box by address, over the box's L2CAP channel (Bluetooth LE) or
  * RFCOMM, whichever opens first, and relays this terminal. What it leaves to btconsole: names, the
@@ -141,6 +143,19 @@ static const char *why(int e)
 
 /* ---- the arguments ---- */
 
+char *put_addr(char *p, const uint8_t a[6])
+{
+	int i;
+
+	for (i = 5; i >= 0; i--) {
+		*p++ = "0123456789ABCDEF"[a[i] >> 4];
+		*p++ = "0123456789ABCDEF"[a[i] & 15];
+		if (i)
+			*p++ = ':';
+	}
+	return p;
+}
+
 int hex(char c)
 {
 	return bt_hex(c);
@@ -175,34 +190,32 @@ static long parse_num(const char *s, long max)
 }
 
 static const char usage[] =
-	"btclient " VERSION ": a console on a btconsole serve box, the small client\n"
+	"btclient " VERSION ": a small console client for btconsole serve\n"
 	"\n"
-	"usage: btclient [-P] [-c | -l] [-r] [-k] [-p PSM] [-i hciN] "
+	"usage: btclient [options] ADDRESS [CHANNEL]   open the console\n"
+	"       btclient -P [options] ADDRESS|NAME     pair with the box, then open the console\n"
+	"       btclient -S [-i hciN]                  list the btconsole boxes in range\n"
+	"\n"
+	"  ADDRESS   the box's Bluetooth address (AA:BB:CC:DD:EE:FF)\n"
+	"  NAME      with -P: the box's name, or a part of it that only one box has\n"
+	"  CHANNEL   the box's RFCOMM channel (default 22)\n"
+	"  -P        pair with the box first. The box must be in pairing mode\n"
+	"  -S        scan for a few seconds and list the boxes found\n"
+	"  -c        use RFCOMM only\n"
+	"  -l        use Bluetooth LE only\n"
+	"  -r        ADDRESS is an LE random address (implies -l)\n"
+	"  -p PSM    the PSM of the box's L2CAP channel, if it is not 0xc3\n"
+	"  -i hciN   use this adapter (default: the first)\n"
 #ifdef BTCLIENT_KEYS
-	"[-u USER] [-I FILE] "
+	"  -u USER   log in as USER with an ssh key\n"
+	"  -I FILE   offer this key file first\n"
 #endif
-	"ADDRESS [CHANNEL]\n"
+	"  -k        print the kernel log that the box has buffered (a box run with --kmsg)\n"
+	"  -s DIR    the directory that holds the pairing keys (default " DEFAULT_STORE ")\n"
+	"  -V        print the version\n"
 	"\n"
-	"  ADDRESS   the box's Bluetooth address (AA:BB:CC:DD:EE:FF), paired with this machine\n"
-	"  CHANNEL   its RFCOMM channel (default 22)\n"
-	"  -c        classic only: RFCOMM\n"
-	"  -l        Bluetooth LE only: the box's L2CAP channel\n"
-	"  -r        ADDRESS is a random address (LE only)\n"
-	"  -p PSM    the L2CAP channel's PSM, if it isn't 0xc3\n"
-	"  -k        start with the kernel log the box has buffered (a box run with --kmsg)\n"
-	"  -i hciN   connect from this adapter (default: the first)\n"
-	"  -P        pair with the box first, which must be in pairing mode (root; where no\n"
-	"            bluetoothd and no btconsole serve has the adapter)\n"
-	"  -s DIR    where the keys are kept (default " DEFAULT_STORE ", as bluetoothd)\n"
-#ifdef BTCLIENT_KEYS
-	"  -u USER   log in as USER with an ssh key (default: your own name, and the box's\n"
-	"            login prompt if no key works)\n"
-	"  -I FILE   offer this key first, then ssh-agent's, ~/.ssh/id_ed25519 and id_ecdsa\n"
-#endif
-	"  -V        the version\n"
-	"\n"
-	"\"~.\" at the start of a line quits. btconsole has the rest: names, scans, BLE serial\n"
-	"adapters, logins with a key, port forwarding.\n";
+	"-P and -S need root, and work where no bluetoothd and no btconsole serve manages\n"
+	"the adapter. Type \"~.\" at the start of a line to quit.\n";
 
 /* ---- connecting ---- */
 
@@ -746,7 +759,7 @@ int main(int argc, char **argv)
 	struct target t = { .channel = DEFAULT_CHANNEL, .psm = DEFAULT_PSM };
 	int modes = 1 << LE | 1 << RF, dmesg = 0, how = LE, err[2], fd, i;
 	const char *who = NULL, *channel = NULL, *store = DEFAULT_STORE;
-	int adapter = -1, pairing = 0, own;
+	int adapter = -1, pairing = 0, scanning = 0, named = 0, own;
 	long v;
 #ifdef BTCLIENT_KEYS
 	const char *user = NULL, *identity = NULL;
@@ -772,6 +785,7 @@ int main(int argc, char **argv)
 			case 'r': t.random = 1; modes = 1 << LE; break;
 			case 'k': dmesg = 1; break;
 			case 'P': pairing = 1; break;
+			case 'S': scanning = 1; break;
 			case 'i':
 			case 's':
 				if (i + 1 >= argc || a[1])
@@ -820,10 +834,13 @@ int main(int argc, char **argv)
 			}
 		}
 	}
-	if (!who || parse_addr(who, &t.addr) < 0) {
-		if (who)
-			say("btclient: ", who, ": not an address (AA:BB:CC:DD:EE:FF); btconsole knows names\n", NULL);
+	if (!who && !scanning)
 		goto bad;
+	named = who && parse_addr(who, &t.addr) < 0;
+	if (named && !pairing && !scanning) {
+		say("btclient: ", who, ": not an address (AA:BB:CC:DD:EE:FF). A name works with -P, to pair; "
+		    "btclient -S lists the boxes in range with their addresses\n", NULL);
+		return 2;
 	}
 	if (channel) {
 		v = parse_num(channel, 30);
@@ -854,13 +871,37 @@ int main(int argc, char **argv)
 	if (own == OWN_FAILED)
 		return 1;
 #endif
-	if (pairing) {
-		if (own != OWN_OURS) {
-			say("btclient: -P: ", own == OWN_THEIRS ?
-			    "bluetoothd or btconsole serve looks after this adapter: pair with it (bluetoothctl: pair " :
-			    "pairing needs root (", own == OWN_THEIRS ? who : "sudo btclient -P ...", ")\n", NULL);
+	if (scanning && own != OWN_OURS) {
+		say("btclient: -S: ", own == OWN_THEIRS ?
+		    "bluetoothd or btconsole serve looks after this adapter: scan with it (bluetoothctl: scan le)\n" :
+		    "scanning needs root (sudo btclient -S)\n", NULL);
+		return 1;
+	}
+	if (pairing && own != OWN_OURS) {
+		say("btclient: -P: ", own == OWN_THEIRS ?
+		    "bluetoothd or btconsole serve looks after this adapter: pair with it (bluetoothctl: scan le, pair ADDRESS)\n" :
+		    "pairing needs root (sudo btclient -P ...)\n", NULL);
+		return 1;
+	}
+#ifndef BTCLIENT_NO_OWN
+	if (scanning)
+		return own_scan(NULL, NULL, NULL) < 0;
+	if (named) {	/* -P NAME: find the box's address first */
+		char address[18];
+		int type;
+
+		say("btclient: looking for \"", who, "\"...\n", NULL);
+		if (own_scan(who, &t.addr, &type) < 0)
 			return 1;
+		if (type == BDADDR_LE_RANDOM) {
+			t.random = 1;
+			modes = 1 << LE;
 		}
+		*put_addr(address, t.addr.b) = 0;	/* not ba2str: that is printf */
+		say("btclient: ", who, " is ", address, t.random ? " (a random address: connect with -r)" : "", "\n", NULL);
+	}
+#endif
+	if (pairing) {
 #ifndef BTCLIENT_NO_OWN
 		say("btclient: pairing with ", who, " (the box must be in pairing mode: btconsole pairing --now)...\n", NULL);
 		if (own_pair(&t.addr, modes == 1 << RF ? BDADDR_BREDR : t.random ? BDADDR_LE_RANDOM : BDADDR_LE_PUBLIC) < 0)

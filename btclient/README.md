@@ -1,6 +1,6 @@
 # btclient
 
-btclient is a small console client for `btconsole serve`. It is meant for machines where the 600 KB `btconsole` binary is too large, such as a 32-bit RISC-V board with a few megabytes of free RAM, an initramfs or a rescue image. The static binary is about 85 KB.
+btclient is a small console client for `btconsole serve`. It is meant for machines where the 600 KB `btconsole` binary is too large, such as a 32-bit RISC-V board with a few megabytes of free RAM, an initramfs or a rescue image. The static binary is about 90 KB.
 
 btclient has its own releases, separate from btconsole's. It is not in the btconsole releases or packages.
 
@@ -20,7 +20,8 @@ The `releases/latest` link always points to btconsole, so a btclient download UR
 ## Usage
 
 ```bash
-sudo btclient -P AA:BB:CC:DD:EE:FF   # pair with the box, then open the console
+sudo btclient -S                     # list the btconsole boxes in range
+sudo btclient -P nanopi              # pair with the box of that name, then open the console
 btclient AA:BB:CC:DD:EE:FF           # open the console
 btclient -u root AA:BB:CC:DD:EE:FF   # log in as root with an ssh key
 ```
@@ -31,7 +32,9 @@ Type `~.` at the start of a line to quit, and `~~` to send a tilde.
 |---|---|
 | `ADDRESS` | The box's Bluetooth address. |
 | `CHANNEL` | The box's RFCOMM channel, after the address. The default is 22. |
+| `NAME` | With `-P` only: the box's name, or a part of it of at least three characters that only one box in range has. |
 | `-P` | Pair with the box before connecting. The box must be in pairing mode. Needs root. |
+| `-S` | Scan for five seconds and list the btconsole boxes found, with address, signal strength and name. Needs root. |
 | `-c` | Use RFCOMM only. |
 | `-l` | Use Bluetooth LE only. |
 | `-r` | The address is an LE random address. Implies `-l`. |
@@ -55,7 +58,7 @@ btclient supports the same console features as `btconsole ADDRESS`:
 
 These `btconsole` features are not in btclient:
 
-- connecting by name (the hosts file, paired device names, scanning)
+- connecting by name. btclient has no hosts file: `-P NAME` prints the box's address, and later connections use that address.
 - BLE serial adapters
 - port forwarding
 - `ping`
@@ -66,7 +69,7 @@ The kernel needs the key from a pairing before it can encrypt the link. How it g
 
 ### bluetoothd or `btconsole serve` is running
 
-btclient connects and changes nothing on the controller. Pair with the tools of the program that manages the controller, for example `bluetoothctl`. `btclient -P` prints an error in this case.
+btclient connects and changes nothing on the controller. Scan and pair with the tools of the program that manages the controller, for example `bluetoothctl`. `btclient -S` and `btclient -P` print an error in this case.
 
 ### Nothing else manages the controller
 
@@ -75,9 +78,13 @@ When btclient runs as root, it does the following before it connects:
 1. It loads the keys from earlier pairings into the kernel.
 2. It switches the controller on.
 
-`btclient -P ADDRESS` also pairs with the box and stores the new keys. Put the box in pairing mode first, with `btconsole pairing --now` or its pairing button. Pairing uses "just works" and runs over LE, or over classic Bluetooth with `-c`. If both controllers support Secure Connections, an LE pairing also produces the key for RFCOMM.
+`btclient -S` scans for boxes. It lists the devices that advertise the service of `btconsole serve`, so other Bluetooth devices are not shown.
 
-When btclient does not run as root, it cannot load keys or switch the controller on. It can still connect if an earlier run as root has done so, because the controller stays on and keeps its keys until it is powered off or unplugged. Running btclient as root once after boot is therefore enough.
+`btclient -P ADDRESS` also pairs with the box and stores the new keys. `btclient -P NAME` scans first to find the address of the box with that name, and prints it. Put the box in pairing mode first, with `btconsole pairing --now` or its pairing button. Pairing uses "just works" and runs over LE, or over classic Bluetooth with `-c`. If both controllers support Secure Connections, an LE pairing also produces the key for RFCOMM.
+
+A pairing normally takes one or two seconds. If it has not finished after five seconds, btclient cancels it and tries again, up to three times. This works around boxes that drop the first packet of a pairing. Without the retry the kernel would wait 30 seconds before reporting the failure.
+
+When btclient does not run as root, it cannot scan, pair, load keys or switch the controller on. It can still connect if an earlier run as root has done so, because the controller stays on and keeps its keys until it is powered off or unplugged. Running btclient as root once after boot is therefore enough.
 
 ### How btclient decides
 
@@ -105,7 +112,7 @@ make OWN=            # leave out controller management (own.c)
 ZIG="python3 -m ziglang" ./cross-build.sh riscv32 aarch64
 ```
 
-A build against musl is about 85 KB. A build against glibc is about 1 MB.
+A build against musl is about 90 KB. A build against glibc is about 1 MB.
 
 `cross-build.sh` uses zig to build static musl binaries into `dist/`. Without arguments it builds every architecture that `tools/cross-build.sh` builds `btconsole` for, and also riscv32. The riscv32 build targets RV32IMAC with the soft-float ABI. This matches the Buildroot musl userland of the ESP32-S31 Linux port.
 
@@ -113,7 +120,7 @@ A build against musl is about 85 KB. A build against glibc is about 1 MB.
 
 The GATT client and the key login come from the btconsole sources (`src/gatt.c`, `src/clientauth.c` and the files they depend on). These sources use `printf`. The C library's `printf` supports long doubles, and on a 32-bit machine without an FPU this links in 128-bit soft-float arithmetic. `sscanf` links in the matching parser.
 
-To avoid this, btclient links its own `printf.c`, which supports strings and integers only. The three `sscanf` calls in the shared sources were replaced with hex parsers. Together this reduced the riscv32 binary from 125 KB to 85 KB, and the x86_64 binary from 110 KB to 88 KB.
+To avoid this, btclient links its own `printf.c`, which supports strings and integers only. The three `sscanf` calls in the shared sources were replaced with hex parsers. Together this reduced the riscv32 binary by 40 KB and the x86_64 binary by 22 KB.
 
 ## Making a release
 
@@ -132,14 +139,14 @@ These are stripped static musl builds, made with zig 0.17.1 at `-Os`.
 
 | Build | x86_64 | riscv32 |
 |---|---|---|
-| Default | 88 KB | 85 KB |
-| `KEYS=` | 42 KB | 38 KB |
-| `GATT=` | 71 KB | 71 KB |
-| `GATT= KEYS=` | 21 KB | 20 KB |
+| Default | 91 KB | 88 KB |
+| `KEYS=` | 46 KB | 42 KB |
+| `GATT=` | 76 KB | 74 KB |
+| `GATT= KEYS=` | 27 KB | 24 KB |
 | `GATT= KEYS= OWN=` | 14 KB | 13 KB |
 | btconsole | 645 KB | 609 KB (riscv64) |
 
-On riscv32, the key login accounts for 47 KB, the GATT client for 14 KB and controller management for 7 KB. The remaining 13 KB is the console and the C library's startup code. The key login is the only part that uses the C library's file I/O and `malloc`, so its figure includes those.
+On riscv32, the key login accounts for 46 KB, the GATT client for 14 KB and controller management (keys, pairing and scanning) for 10 KB. The remaining 13 KB is the console and the C library's startup code. The key login is the only part that uses the C library's file I/O and `malloc`, so its figure includes those.
 
 The default build also uses 34 KB of zero-initialised memory at run time. The allocator takes 16 KB, the GATT client's packet queue 8 KB and the key login's state 7 KB.
 
@@ -147,7 +154,8 @@ The default build also uses 34 KB of zero-initialised memory at run time. The al
 
 Tested on aarch64 with kernel 6.1, without bluetoothd, on a USB adapter that no other program used:
 
-- pairing with `-P` against a `btconsole serve` in pairing mode
+- pairing with `-P` against a `btconsole serve` in pairing mode, by address and by name
+- scanning with `-S`, which listed the four `btconsole serve` boxes in range
 - sessions over the L2CAP channel, over RFCOMM and over the GATT service, as root and as a normal user
 - finding the L2CAP channel through the GATT service when the box uses a non-default PSM
 - `-u USER` without an accepted key, which leads to the password prompt for that user
