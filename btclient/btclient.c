@@ -846,6 +846,10 @@ int main(int argc, char **argv)
 	if (adapter < 0)
 		for (adapter = 0; adapter < 15 && own_adapter(adapter, &(bdaddr_t){ { 0 } }) < 0; adapter++)
 			;
+	if (adapter == 15) {
+		say("btclient: no Bluetooth adapter on this machine (no hci device: is its driver loaded, and its firmware?)\n", NULL);
+		return 1;
+	}
 	own = own_setup(adapter, store);
 	if (own == OWN_FAILED)
 		return 1;

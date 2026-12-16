@@ -410,7 +410,10 @@ int own_setup(int index, const char *store)
 	/* Read Info: address (6), version, manufacturer (2), supported and current settings (4 each) */
 	st = cmd(0x0004, NULL, 0, 3000, info);
 	if (st) {
-		say("btclient: no Bluetooth adapter hci", (char[]){ (char)('0' + index % 10), 0 }, "\n", NULL);
+		char n[12];
+
+		n[put_num(n, (unsigned)index)] = 0;
+		say("btclient: the kernel doesn't answer for adapter hci", n, "\n", NULL);
 		close(mgmt);
 		return OWN_FAILED;
 	}
