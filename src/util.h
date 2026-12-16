@@ -20,6 +20,20 @@ int write_all(int fd, const void *buf, size_t len);
 long long now_ms(void);
 /* Text from the other end, before it is printed or logged: control characters become '?'. */
 void text_clean(char *s);
+
+/*
+ * On a shared adapter (the share backend) any program that may use Bluetooth can pair a device,
+ * and its key is then among the keys. The daemon lets in only the devices it paired itself: for
+ * each it keeps a mark, the sum of the device's key file as it was when its pairing mode let the
+ * device in. A key file that is another one now is another program's pairing.
+ *
+ * pairing_ours(): 1 if PEER's key on the adapter at ADAPTER is one the daemon let in, or one from
+ * bluetoothd's directory (made under bluetoothd, or by the own backend); 0 if it is in btshare's
+ * directory without a mark that fits.
+ */
+int pairing_ours(const char *adapter, const char *peer);
+void pairing_mark(const char *adapter, const char *peer);
+void pairing_unmark(const char *adapter, const char *peer);
 long long parse_duration_ms(const char *s);
 
 /*

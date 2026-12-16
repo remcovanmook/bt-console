@@ -61,6 +61,27 @@ int share_has_keys(const char *peer, int le)
 	return le ? k.le.present : k.classic.present;
 }
 
+/*
+ * May PEER in as a paired device? It has a key, and the key is one this daemon's pairing mode let
+ * in (or an older one, from bluetoothd's directory). On a shared adapter another program can pair
+ * a device too: that device has a key, and no business on the console.
+ */
+int share_bonded(const char *peer, int le)
+{
+	static char said[18];
+
+	if (!share_has_keys(peer, le))
+		return 0;
+	if (pairing_ours(own_addr_str, peer))
+		return 1;
+	if (strcasecmp(said, peer)) {	/* once for a device that keeps trying */
+		snprintf(said, sizeof(said), "%s", peer);
+		logmsg("%s: has a key that was not made in btconsole's pairing mode (another program on the adapter paired it): "
+		       "not let in. Remove it there, and pair it with \"btconsole pairing --now\"", peer);
+	}
+	return 0;
+}
+
 /* Where a device's key file is, for the link report: btshare's directory, or bluetoothd's for an older bond. */
 const char *share_storage(const char *peer)
 {
@@ -119,6 +140,8 @@ static void pairing_close(const char *why, const char *who)
 	ev_cancel(grace_timer);
 	pair_timer = grace_timer = 0;
 	pair_until = 0;
+	if (pair_who[0])
+		pairing_mark(own_addr_str, pair_who);	/* as its key file is now, with every key of its pairing */
 	bts_remove(window);
 	window = NULL;
 	share_advertise();
@@ -133,6 +156,7 @@ static void pairing_close(const char *why, const char *who)
 static void pair_grace(void *ud)
 {
 	grace_timer = 0;
+	pairing_mark(own_addr_str, pair_who);	/* with the keys that came after the first */
 	pairing_close("paired with", pair_who);
 }
 
@@ -191,6 +215,7 @@ static void on_paired(struct bts_item *item, const struct bts_peer *peer, int ok
 		return;
 	/* the device that was let in: the window is its alone from here, and closes when its keys are in */
 	snprintf(pair_who, sizeof(pair_who), "%s", peer->address);
+	pairing_mark(own_addr_str, pair_who);
 	grace_timer = ev_after(PAIR_GRACE_MS, pair_grace, NULL);
 }
 
@@ -244,6 +269,7 @@ int share_remove(const char *peer)
 
 		snprintf(path, sizeof(path), NAMES_DIR "/%s", peer);
 		unlink(path);
+		pairing_unmark(own_addr_str, peer);
 	}
 	logmsg("%s: removed", peer);
 	return 1;
@@ -394,7 +420,7 @@ static void on_subscribed(struct bts_item *item, unsigned chrc, const struct bts
 	}
 	if (s)
 		return;
-	if (!opt.insecure && (!share_has_keys(peer->address, 1) || bond_blocked(peer->address))) {
+	if (!opt.insecure && (!share_bonded(peer->address, 1) || bond_blocked(peer->address))) {
 		refuse(peer, "not paired with this adapter");
 		return;
 	}

@@ -16,6 +16,8 @@ long long share_pair_left(void);
 int share_remove(const char *peer);
 /* Has PEER a key here: a long-term key (le), or a link key? And where its key file is. */
 int share_has_keys(const char *peer, int le);
+/* May it in as a paired device: it has a key, and one that this daemon's pairing mode let in. */
+int share_bonded(const char *peer, int le);
 const char *share_storage(const char *peer);
 /* The console's advertisement, GATT service and Serial Port record. */
 void share_advertise(void);

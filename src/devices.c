@@ -190,6 +190,9 @@ static int list_store(const char *root, const char *adapter, struct bt_device *d
 				    info_value(path, "SlaveLongTermKey", "Key", v, sizeof(v)) == 0;
 			if (!dv.bonded)
 				continue;
+			/* in btshare's directory, a key that another program's pairing made: no console */
+			if (!strcmp(root, SHARE_STORAGE) && !pairing_ours(a->d_name, e->d_name))
+				dv.bonded = 0;
 			dv.paired = 1;
 			dv.trusted = info_value(path, "General", "Trusted", v, sizeof(v)) == 0 && !strcmp(v, "true");
 			snprintf(dv.address, sizeof(dv.address), "%s", e->d_name);

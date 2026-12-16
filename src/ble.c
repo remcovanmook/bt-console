@@ -73,7 +73,7 @@ int bonded_key(const bdaddr_t *local, const char *peer, int le)
 	if (bond_blocked(peer))
 		return 0;
 	if (backend == BACKEND_SHARE)	/* the keys are btshare's to say */
-		return share_has_keys(peer, le);
+		return share_bonded(peer, le);
 	ba2str(local, la);
 	snprintf(path, sizeof(path), "%s/%s", opt.storage, la);
 	if (stat(path, &st) < 0)
