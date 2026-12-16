@@ -73,12 +73,13 @@ zig_lib=$($ZIG env | sed -n -e 's/.*"lib_dir": *"\([^"]*\)".*/\1/p' -e 's/.*\.li
 	$name: https://github.com/$repo/tree/$name (the licence text is in LICENSE there).
 
 	The binaries are statically linked with:
+	  btshare (sharing a Bluetooth adapter), BSD-2-Clause
 	  musl libc, MIT
 	  Monocypher 4.0.3 (Ed25519), BSD-2-Clause or CC0-1.0
 	  micro-ecc 1.1 (P-256), BSD-2-Clause
 	Their licences follow.
 	EOF
-	for f in "$zig_lib/libc/musl/COPYRIGHT" src/vendor/monocypher/LICENCE.md src/vendor/uecc/LICENSE.txt; do
+	for f in btclient/btshare-src/LICENSE "$zig_lib/libc/musl/COPYRIGHT" src/vendor/monocypher/LICENCE.md src/vendor/uecc/LICENSE.txt; do
 		printf '\n==== %s ====\n\n' "$(basename "$(dirname "$f")")/$(basename "$f")"
 		cat "$f"
 	done

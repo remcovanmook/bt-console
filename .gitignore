@@ -22,3 +22,4 @@ release/
 /tests/fuzz-ctl
 /btclient/btclient
 /btclient/obj/
+/btclient/btshare-src/
