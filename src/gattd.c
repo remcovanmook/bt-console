@@ -403,6 +403,21 @@ static void start_session(struct conn *c)
 	logmsg("%s: session started on the service (packets of %u)", c->peer, c->mtu - 3);
 }
 
+/* The session of this connection ends; the connection stays. */
+static void end_session(struct conn *c)
+{
+	c->pend_len = 0;
+	if (c->pid > 0)
+		kill(c->pid, SIGTERM);
+	if (c->sess >= 0) {
+		ev_del(c->sess);
+		close(c->sess);
+	}
+	c->sess = -1;
+	c->pid = 0;
+	c->subscribed = 0;
+}
+
 static void drop(struct conn *c, const char *why)
 {
 	logmsg("%s: %s", c->peer, why);
@@ -413,18 +428,11 @@ static void drop(struct conn *c, const char *why)
 	if (c->stranger)
 		ev_cancel(c->stranger);
 	c->stranger = 0;
-	c->pend_len = c->rsp_len = 0;
-	if (c->pid > 0)
-		kill(c->pid, SIGTERM);
-	if (c->sess >= 0) {
-		ev_del(c->sess);
-		close(c->sess);
-	}
+	c->rsp_len = 0;
+	end_session(c);
 	ev_del(c->fd);
 	close(c->fd);
-	c->fd = c->sess = -1;
-	c->pid = 0;
-	c->subscribed = 0;
+	c->fd = -1;
 }
 
 /*
@@ -581,8 +589,14 @@ static void att_pdu(struct conn *c, const uint8_t *p, ssize_t n)
 				drop(c, "disconnected");
 				return;
 			}
-			if (c->subscribed)
+			if (c->subscribed) {
 				start_session(c);
+			} else if (c->sess >= 0) {
+				/* as under bluetoothd: a client that missed the start of its session
+				 * turns them off and on for a new one (the Windows client, gatt.c) */
+				logmsg("%s: unsubscribed: ending its session", c->peer);
+				end_session(c);
+			}
 		} else if (c->sess >= 0 && n > 3 && send(c->sess, p + 3, n - 3, MSG_DONTWAIT | MSG_NOSIGNAL) < 0) {
 			/* the session isn't reading (its pty is full): the input is dropped, as under bluetoothd;
 			 * waiting here would stop every transport, this being the daemon's one loop */
