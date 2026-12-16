@@ -12,7 +12,8 @@ set -eu
 
 ZIG=${ZIG:-zig}
 cd "$(dirname "$0")"
-VERSION=${VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo 0.1)}
+VERSION=${VERSION:-$(git describe --tags --match 'btclient-v[0-9]*' --always --dirty 2>/dev/null | sed 's/^btclient-//')}
+VERSION=${VERSION:-0.1}
 
 # name       zig target               extra flags
 TARGETS='

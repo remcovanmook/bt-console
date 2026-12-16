@@ -2,7 +2,7 @@
 #   make              for this Mac
 #   make universal    for Apple silicon and Intel Macs, macOS 12 and later (what releases ship)
 PREFIX ?= /usr/local
-VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo 0.1)
+VERSION ?= $(shell git describe --tags --match 'v[0-9]*' --always --dirty 2>/dev/null || echo 0.1)
 MACOS_MIN ?= 12.0
 # The binary lands here, in macos/.
 SRC = src/btconsole/main.swift src/btconsole/rfcomm.swift src/btconsole/le.swift src/btconsole/hosts.swift \

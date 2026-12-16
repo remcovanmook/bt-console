@@ -82,8 +82,9 @@ fi
 "$APK" --version 2>/dev/null | grep -q '^apk-tools 3\.' || die "apk-tools 3 not found (APK=...)"
 command -v fakeroot >/dev/null || die "fakeroot not found"
 umask 022	# the packages and tarballs take their modes from the files staged here
-VERSION=$(git describe --tags --always --dirty)
-tag=$(git describe --tags --exact-match 2>/dev/null || true)
+# btconsole's tags only: btclient's (btclient-vX.Y.Z) are another series, released by btclient/release.sh
+VERSION=$(git describe --tags --match 'v[0-9]*' --always --dirty)
+tag=$(git describe --tags --match 'v[0-9]*' --exact-match 2>/dev/null || true)
 case $tag in
 v[0-9]*.*) pkgver=${tag#v} pkgmeta= ;;
 *) pkgver=0.0.0 pkgmeta=git$(git rev-parse --short HEAD) ;;

@@ -18,7 +18,7 @@
 set -eu
 
 ZIG=${ZIG:-zig}
-VERSION=${VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo 0.1)}
+VERSION=${VERSION:-$(git describe --tags --match 'v[0-9]*' --always --dirty 2>/dev/null || echo 0.1)}
 
 # Each build assumes no more than the distributions it is packaged for do: i686 (Debian i386, no
 # SSE2), ARMv7 with VFPv3-D16 and no NEON (Debian armhf's and Alpine's and Fedora's baseline),
