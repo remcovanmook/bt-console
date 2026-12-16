@@ -20,6 +20,9 @@ release/
 /tests/fuzz-att
 /tests/fuzz-telnet
 /tests/fuzz-ctl
+/tests/ctl-test
+/tests/ctl-test.etc/
+/tests/tries-test.d/
 /btclient/btclient
 /btclient/obj/
 /btclient/btshare-src/

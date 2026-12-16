@@ -34,6 +34,34 @@ static int on;			/* the BLE transports are up */
  * its Device1.Bonded, which is the same stored key. Our own backend makes the adapter's directory
  * when it starts, so it is always the files there.
  */
+static struct { char peer[18]; long long until; } blocks[8];
+
+void bond_block(const char *peer, int ms)
+{
+	size_t i, at = 0;
+
+	for (i = 0; i < sizeof(blocks) / sizeof(blocks[0]); i++) {
+		if (!strcasecmp(blocks[i].peer, peer)) {
+			at = i;
+			break;
+		}
+		if (blocks[i].until < blocks[at].until)
+			at = i;		/* else the one that ends first */
+	}
+	snprintf(blocks[at].peer, sizeof(blocks[at].peer), "%s", peer);
+	blocks[at].until = now_ms() + ms;
+}
+
+int bond_blocked(const char *peer)
+{
+	size_t i;
+
+	for (i = 0; i < sizeof(blocks) / sizeof(blocks[0]); i++)
+		if (blocks[i].until > now_ms() && !strcasecmp(blocks[i].peer, peer))
+			return 1;
+	return 0;
+}
+
 int bonded_key(const bdaddr_t *local, const char *peer, int le)
 {
 	static const char *const ltks[] = { "LongTermKey", "PeripheralLongTermKey", "SlaveLongTermKey" };
@@ -41,6 +69,8 @@ int bonded_key(const bdaddr_t *local, const char *peer, int le)
 	struct stat st;
 	size_t i;
 
+	if (bond_blocked(peer))
+		return 0;
 	ba2str(local, la);
 	snprintf(path, sizeof(path), "%s/%s", opt.storage, la);
 	if (stat(path, &st) < 0)
@@ -72,7 +102,7 @@ static void on_chan(int fd, short revents, void *ud)
 		return;
 	}
 	link_describe(link, sizeof(link), opt.storage, backend == BACKEND_OWN ? (int)own_index : -1, &local.l2_bdaddr,
-		      &peer.l2_bdaddr, -1, s);
+		      &peer.l2_bdaddr, 1, s);
 	if (session_start(s, who, &local.l2_bdaddr, link, T_CHANNEL) > 0)
 		logmsg("%s: connected on the L2CAP channel", who);
 	close(s);

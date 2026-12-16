@@ -46,6 +46,7 @@ HEXEC_REF=${HEXEC_REF:-ae37eb3b3a9b4d61ea1db6006b0adc3e449a10fd}
 ZIG_VERSION=${ZIG_VERSION:-0.17.1}
 NFPM_VERSION=${NFPM_VERSION:-2.49.0}
 BASU_TAG=${BASU_TAG:-v0.2.1}
+BASU_COMMIT=${BASU_COMMIT-684a41d68cfbb05e38aacb60a8548e21ddfbecdb}	# the commit that tag names, as in tools/basu.sh; empty: any (another BASU_TAG)
 BASU_URL=${BASU_URL:-https://git.sr.ht/~emersion/basu}
 
 say() { printf 'release: %s\n' "$*" >&2; }
@@ -65,7 +66,7 @@ cd "$(dirname "$0")/.."
 TOP=$(pwd)
 BASU_SRC=${BASU_SRC:-$TOP/build/basu-src}
 HEXEC_SRC=${HEXEC_SRC:-$TOP/build/hexec-src}
-export BASU_SRC BASU_TAG BASU_URL
+export BASU_SRC BASU_TAG BASU_URL BASU_COMMIT
 
 [ -z "$(git status --porcelain)" ] || [ -n "${ALLOW_DIRTY:-}" ] || die "uncommitted changes (ALLOW_DIRTY=1 to build anyway)"
 command -v "$NFPM" >/dev/null || die "nfpm not found (NFPM=...)"
@@ -110,6 +111,12 @@ say "btconsole $VERSION (packages $pkgver${pkgmeta:++$pkgmeta}), into release/$V
 if [ ! -d "$BASU_SRC" ]; then
 	git -c advice.detachedHead=false clone -q --depth 1 --branch "$BASU_TAG" "$BASU_URL" "$BASU_SRC"
 fi
+# a release's basu is the pinned commit, unchanged: checked here, since with the source in place (as
+# now) tools/basu.sh has no fresh clone to check, and with libbasu.a built already it isn't run
+have=$(git -C "$BASU_SRC" rev-parse HEAD)
+[ -z "$BASU_COMMIT" ] || [ "$have" = "$BASU_COMMIT" ] ||
+	die "basu: $BASU_SRC is at $have, not $BASU_COMMIT: remove it to fetch $BASU_TAG again, or name the commit you mean (BASU_COMMIT=, empty for any)"
+git -C "$BASU_SRC" diff --quiet HEAD || die "basu: $BASU_SRC has changes of its own: remove it to fetch it again"
 VERSION=$VERSION WERROR=1 tools/cross-build.sh >&2
 
 # ---- what every self-installer and package holds -----------------------------------------------
@@ -280,6 +287,7 @@ git -C "$HEXEC_SRC" -c advice.detachedHead=false checkout -q "$HEXEC_REF" 2>/dev
 	{ git -C "$HEXEC_SRC" fetch -q origin && git -C "$HEXEC_SRC" -c advice.detachedHead=false checkout -q "$HEXEC_REF"; }
 have=$(git -C "$HEXEC_SRC" rev-parse HEAD)
 [ "$have" = "$HEXEC_REF" ] || die "hexec: HEXEC_REF ($HEXEC_REF) is commit $have: name the commit by its whole hash"
+git -C "$HEXEC_SRC" diff --quiet HEAD || die "hexec: $HEXEC_SRC has changes of its own: remove it to fetch it again"
 pick() {	# pick FILE: a case branch body
 	printf 'DEFAULT_URL=%s/%s DEFAULT_SUM=%s' "$BASE_URL" "$1" "$(sum "$1")"
 }

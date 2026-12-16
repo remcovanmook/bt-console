@@ -360,18 +360,35 @@ int console_prefetch(const struct console_io *io)
 const char *control_path(const char *given)
 {
 	(void)given;
+#ifdef CTL_TEST
+	return SYSCONFDIR "/run/control";
+#else
 	return "/nonexistent/btconsole-fuzz/control";
+#endif
 }
+
+#ifdef CTL_TEST
+/* ctl-test (below) sets what the fuzzer leaves to chance: the passkey, the link, the password's answer */
+static int t_enrol, t_enrolled, t_sc = 1, t_mitm, t_pw_right, t_pw_checks, t_pw_hold;
+#endif
 
 int enrol_required(void)
 {
+#ifdef CTL_TEST
+	return t_enrol;
+#else
 	return rnd() % 8 == 0;
+#endif
 }
 
 int enrol_check(const char *address)
 {
 	(void)address;
+#ifdef CTL_TEST
+	return t_enrolled;
+#else
 	return rnd() % 2;
+#endif
 }
 
 int link_kernel(int dev, const bdaddr_t *local, const bdaddr_t *peer, struct link_info *li)
@@ -383,6 +400,12 @@ int link_kernel(int dev, const bdaddr_t *local, const bdaddr_t *peer, struct lin
 void link_socket(int fd, struct link_info *li)
 {
 	(void)fd; (void)li;
+#ifdef CTL_TEST
+	li->encrypted = 1;
+	li->sc = t_sc;
+	li->mitm = t_mitm;
+	li->keysize = 16;
+#endif
 }
 
 void link_keys(const char *storage, const bdaddr_t *local, const bdaddr_t *peer, struct link_info *li)
@@ -416,6 +439,10 @@ int passwd_account(const char *shadow, const char *user, int for_password, char 
 		   size_t wlen)
 {
 	(void)shadow; (void)user; (void)hash; (void)hlen;
+#ifdef CTL_TEST
+	(void)why; (void)wlen; (void)for_password;
+	return 1;
+#endif
 	if (for_password)
 		snprintf(why, wlen, "no passwords in a fuzzer");
 	return !for_password;
@@ -424,6 +451,25 @@ int passwd_account(const char *shadow, const char *user, int for_password, char 
 pid_t passwd_check_async(const char *user, const char *pw, int *fd)
 {
 	(void)user; (void)pw; (void)fd;
+#ifdef CTL_TEST
+	{	/* the answer as passwd.c's child writes it, there to read at once */
+		int p[2];
+
+		if (pipe(p) < 0)
+			return -1;
+		t_pw_checks++;
+		if (write(p[1], t_pw_right ? "1" : "0wrong password", t_pw_right ? 1 : 15) < 0) { }
+		close(p[1]);
+		*fd = p[0];
+		{	/* a pid of our own for the checker: the channel may kill it when it closes */
+			pid_t c = fork();
+
+			if (c == 0)
+				_exit(0);
+			return c;
+		}
+	}
+#endif
 	errno = ENOSYS;
 	return -1;	/* no password is checked here: nothing is forked */
 }
@@ -431,6 +477,10 @@ pid_t passwd_check_async(const char *user, const char *pw, int *fd)
 int peers_forward_open(const char *addr, int le, char *why, size_t len)
 {
 	(void)addr; (void)le;
+#ifdef CTL_TEST
+	(void)why; (void)len;
+	return 0;
+#endif
 	snprintf(why, len, "no forwards in a fuzzer");
 	return -1;
 }
@@ -518,13 +568,284 @@ static void one(const uint8_t *in, size_t n)
 }
 #endif
 
+#ifdef CTL_TEST
+/*
+ * ctl-test (make check): the box's side of the forwarding control channel, with a client's lines
+ * as a client sends them, and what the box must and must not answer. The same harness as the
+ * fuzzer, with an access list of its own under SYSCONFDIR (the Makefile points that into tests/).
+ */
+#include <sys/stat.h>
+
+static int fails, checks;
+static char heard[8192];
+
+#define CHECK(cond, ...) do { checks++; if (!(cond)) { fails++; printf("FAIL line %d: ", __LINE__); \
+	printf(__VA_ARGS__); printf("\n  the box said: %s\n", heard); } } while (0)
+
+static void access_file(const char *text)
+{
+	FILE *f;
+
+	mkdir(SYSCONFDIR, 0700);
+	mkdir(SYSCONFDIR "/btconsole", 0700);
+	mkdir(SYSCONFDIR "/run", 0700);
+	mkdir(SYSCONFDIR "/run/logins", 0700);
+	f = fopen(ACCESS_FILE, "w");
+	if (!f) {
+		perror(ACCESS_FILE);
+		exit(2);
+	}
+	fputs(text, f);
+	fclose(f);
+}
+
+/* A new control channel from PEER, as on_accept() leaves it. */
+static struct ctl *channel(const char *peer)
+{
+	struct ctl *k = &ctls[0];
+	int sp[2];
+
+	if (k->fd > 0) {
+		if (k->pw_fd >= 0)
+			close(k->pw_fd);
+		close(k->fd);
+		close(far);
+	}
+	if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sp) < 0)
+		exit(2);
+	memset(k, 0, sizeof(*k));
+	k->used = 1;
+	k->fd = sp[0];
+	far = sp[1];
+	k->pw_fd = -1;
+	snprintf(k->peer, sizeof(k->peer), "%s", peer);
+	return k;
+}
+
+/* The client's LINE to the box; what the box answers is in heard[] (every line of it). */
+static const char *tell(struct ctl *k, const char *line)
+{
+	ssize_t n;
+	size_t have = 0;
+
+	ctl_request(k, line);
+	if (k->login == LG_CHECKING && k->pw_fd >= 0 && !t_pw_hold)
+		on_pw(k->pw_fd, POLLIN, k);	/* the password check's answer is there already */
+	while (have < sizeof(heard) - 1 && (n = read(far, heard + have, sizeof(heard) - 1 - have)) > 0)
+		have += (size_t)n;
+	heard[have] = 0;
+	return heard;
+}
+
+#define MAC	"AA:BB:CC:DD:EE:01"
+#define OTHER	"AA:BB:CC:DD:EE:02"
+#define THIRD	"AA:BB:CC:DD:EE:03"
+#define PW	"auth password=aHVudGVyMg=="
+
+int main(void)
+{
+	struct ctl *k;
+	int i;
+
+	is_server = 1;
+	pubkey_enabled = 1;
+	access_file(MAC "   remco   forward=22/tcp\n"
+		    MAC "   ops\n"
+		    MAC "   admin   sc mitm forward=22/tcp\n"
+		    OTHER "   kim\n");
+
+	/* nothing before a login */
+	k = channel(MAC);
+	tell(k, "open 1 tcp 22");
+	CHECK(strstr(heard, "no 1 not logged in") && !strstr(heard, "ok 1"), "open before any login");
+	tell(k, "listen 2 tcp 8080");
+	CHECK(strstr(heard, "no 2 not logged in"), "listen before any login");
+	k = channel(MAC);
+	tell(k, "auth want=L rev=2 user=remco");
+	tell(k, "open 1 tcp 22");
+	CHECK(strstr(heard, "no 1 not logged in") && k->login != LG_IN, "open while the login is under way");
+
+	/* the link is said first, then the password is asked; a right one logs in, with a token before "auth ok" */
+	t_pw_right = 1;
+	k = channel(MAC);
+	tell(k, "auth want=L rev=2 user=remco");
+	CHECK(!strncmp(heard, "link ", 5) && strstr(heard, "addr="), "rev=2: the link report comes first");
+	CHECK(!strstr(heard, "auth ok") && k->login != LG_IN, "no key, no password yet: not logged in");
+	CHECK(strstr(heard, "auth password") && k->login == LG_PASSWORD && strstr(heard, "link ") < strstr(heard, "auth password"),
+	      "no key offered: the password is asked, after the link report");
+	tell(k, PW);
+	CHECK(k->login == LG_IN && strstr(heard, "token ") && strstr(heard, "auth ok") &&
+	      strstr(heard, "token ") < strstr(heard, "auth ok"), "a right password: the token, then auth ok");
+	CHECK(strlen(k->token) == 32, "a token of 128 bits");
+	{	/* the token is good once, for that user, from that device */
+		char token[40];
+
+		snprintf(token, sizeof(token), "%s", k->token);
+		CHECK(!forward_token_use(OTHER, "remco", token), "the token: not from another device");
+		CHECK(!forward_token_use(MAC, "ops", token), "the token: not for another user");
+		CHECK(!forward_token_use(MAC, "remco", "00112233445566778899aabbccddeeff"), "the token: not a guess");
+		CHECK(forward_token_use(MAC, "remco", token), "the token: its own console");
+		CHECK(!forward_token_use(MAC, "remco", token), "the token: once");
+	}
+	/* logged in: only the ports on the user's own line */
+	tell(k, "open 3 tcp 23");
+	CHECK(strstr(heard, "no 3 ") && !strstr(heard, "ok 3"), "a port that isn't on the line");
+	tell(k, "open 4 udp 22");
+	CHECK(strstr(heard, "no 4 ") && !strstr(heard, "ok 4"), "the port over UDP, which the line doesn't give");
+	/* a client from before the revision gets no link line and no token */
+	k = channel(MAC);
+	tell(k, "auth want=L user=remco");
+	CHECK(!strstr(heard, "link "), "rev 1: no link line");
+	tell(k, PW);
+	CHECK(k->login == LG_IN && !strstr(heard, "token ") && strstr(heard, "auth ok"), "rev 1: logged in, no token");
+
+	/* a user with no forward= gets -R's login, and no port of -L's */
+	k = channel(MAC);
+	tell(k, "auth want=R rev=2 user=ops");
+	tell(k, PW);
+	CHECK(k->login == LG_IN, "ops logs in for -R");
+	tell(k, "open 5 tcp 22");
+	CHECK(strstr(heard, "no 5 ") && !strstr(heard, "ok 5"), "ops has no forward=: no port");
+
+	/* a user who isn't on the device's lines, a device with nothing to forward */
+	k = channel(MAC);
+	tell(k, "auth want=R rev=2 user=kim");
+	CHECK(strstr(heard, "auth refused") && k->login == LG_REFUSED && t_pw_checks == 3, "kim isn't allowed from this device");
+	tell(k, PW);
+	CHECK(k->login == LG_REFUSED && t_pw_checks == 3, "and a password sent all the same isn't looked at");
+	k = channel(OTHER);
+	tell(k, "auth want=L rev=2 user=kim");
+	CHECK(strstr(heard, "auth refused") && !strstr(heard, "link "), "-L from a device with no forward=: refused at once");
+
+	/* sc and mitm on the user's line, before the password is asked */
+	t_sc = 1, t_mitm = 0;
+	k = channel(MAC);
+	tell(k, "auth want=L rev=2 user=admin");
+	CHECK(strstr(heard, "auth refused") && strstr(heard, "better pairing") && !strstr(heard, "auth password"),
+	      "admin's line has mitm: no password asked over Just Works");
+	t_mitm = 1;
+	k = channel(MAC);
+	tell(k, "auth want=L rev=2 user=admin");
+	CHECK(strstr(heard, "auth password"), "admin over an authenticated pairing");
+	t_mitm = 0;
+
+	/* the enrolment passkey gates the forwards */
+	t_enrol = 1, t_enrolled = 0;
+	k = channel(MAC);
+	tell(k, "auth want=L rev=2 user=remco");
+	CHECK(strstr(heard, "auth refused") && strstr(heard, "enrolled") && !strstr(heard, "link "),
+	      "not enrolled: refused before anything else");
+	t_enrolled = 1;
+	k = channel(MAC);
+	tell(k, "auth want=L rev=2 user=remco");
+	CHECK(!strstr(heard, "auth refused"), "enrolled: on to the login");
+	t_enrol = 0;
+
+	/* wrong passwords are counted by device, over its channels: after three, none is checked for a while */
+	t_pw_right = 0;
+	t_pw_checks = 0;
+	for (i = 0; i < 3; i++) {
+		k = channel(OTHER);
+		tell(k, "auth want=R rev=2 user=kim");
+		tell(k, PW);
+		CHECK(strstr(heard, "auth no wrong password") && k->login == LG_PASSWORD, "wrong password %d: asked again", i + 1);
+	}
+	CHECK(t_pw_checks == 3, "three passwords were checked");
+	t_pw_right = 1;
+	k = channel(OTHER);
+	tell(k, "auth want=R rev=2 user=kim");
+	tell(k, PW);
+	CHECK(strstr(heard, "auth refused too many wrong passwords") && t_pw_checks == 3 && k->login != LG_IN,
+	      "after three wrong ones even the right password isn't looked at");
+	k = channel(MAC);
+	tell(k, "auth want=R rev=2 user=ops");
+	tell(k, PW);
+	CHECK(k->login == LG_IN, "another device isn't held up by it");
+
+	/* another user's right password doesn't clear the count of the wrong ones for this user */
+	t_pw_right = 0;
+	for (i = 0; i < 2; i++) {
+		k = channel(MAC);
+		tell(k, "auth want=L rev=2 user=remco");
+		tell(k, PW);
+	}
+	t_pw_right = 1;
+	k = channel(MAC);
+	tell(k, "auth want=R rev=2 user=ops");
+	tell(k, PW);
+	CHECK(k->login == LG_IN, "ops, with the right password, between remco's wrong ones");
+	t_pw_right = 0;
+	k = channel(MAC);
+	tell(k, "auth want=L rev=2 user=remco");
+	tell(k, PW);
+	CHECK(strstr(heard, "auth no wrong password"), "remco's third wrong one");
+	t_pw_right = 1;
+	t_pw_checks = 0;
+	k = channel(MAC);
+	tell(k, "auth want=L rev=2 user=remco");
+	tell(k, PW);
+	CHECK(strstr(heard, "auth refused too many wrong passwords") && !t_pw_checks,
+	      "ops' login in between didn't buy remco's guesser three more");
+
+	/* a check the client doesn't wait for (it hangs up before the answer) is a wrong one */
+	access_file(MAC "   remco   forward=22/tcp\n" THIRD "   kim\n");
+	t_pw_hold = 1;
+	for (i = 0; i < 3; i++) {
+		k = channel(THIRD);
+		tell(k, "auth want=R rev=2 user=kim");
+		tell(k, PW);
+		CHECK(k->login == LG_CHECKING, "a password being checked");
+		if (i == 0) {	/* and meanwhile no second one from the device, on another channel */
+			struct ctl *k2 = &ctls[1];
+			int sp[2];
+
+			if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sp) < 0)
+				exit(2);
+			memset(k2, 0, sizeof(*k2));
+			k2->used = 1;
+			k2->fd = sp[0];
+			k2->pw_fd = -1;
+			snprintf(k2->peer, sizeof(k2->peer), THIRD);
+			ctl_request(k2, "auth want=R rev=2 user=kim");
+			ctl_request(k2, PW);
+			CHECK(k2->login == LG_REFUSED && t_pw_checks == 1, "one password of a device at a time");
+			close(sp[0]);
+			close(sp[1]);
+			k2->used = 0;
+		}
+		ctl_close(k);
+		k->fd = -1;
+		close(far);
+		far = -1;
+	}
+	t_pw_hold = 0;
+	k = channel(THIRD);
+	tell(k, "auth want=R rev=2 user=kim");
+	tell(k, PW);
+	CHECK(strstr(heard, "auth refused too many wrong passwords") && k->login != LG_IN,
+	      "three checks abandoned count as three wrong passwords");
+
+	if (system("rm -rf '" SYSCONFDIR "'") != 0) { }
+	if (fails) {
+		printf("ctl-test: %d of %d checks FAILED\n", fails, checks);
+		return 1;
+	}
+	printf("ok    ctl (%d checks)\n", checks);
+	return 0;
+}
+#else
 int main(int argc, char **argv)
 {
 	unsigned long inputs = argc > 1 ? strtoul(argv[1], NULL, 0) : 200000, i;
 	uint8_t work[IN_MAX];
 
-	if (argc > 2)
+	if (argc > 2) {
 		rng ^= strtoull(argv[2], NULL, 0) * 0x9e3779b97f4a7c15ULL;
+		if (!rng)
+			rng = 1;
+		/* first, and unbuffered: a fault further on has to be made again from this */
+		fprintf(stderr, "fuzz-" NAME ": seed %s\n", argv[2]);
+	}
 	setup();
 	for (i = 0; i < inputs; i++) {
 		size_t n = make_input(seeds, sizeof(seeds) / sizeof(seeds[0]), work);
@@ -537,3 +858,4 @@ int main(int argc, char **argv)
 	printf("fuzz-" NAME ": %lu inputs, no fault\n", inputs);
 	return 0;
 }
+#endif

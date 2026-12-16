@@ -258,9 +258,9 @@ static int parse_line(char *line, char *dev, size_t devlen, struct access_rule *
  */
 static int load_group(const char *file, const char *peer, struct access_rule *g, int *n, int *old)
 {
-	struct access_rule cur;
+	struct access_rule cur, refusal;
 	char line[1024], dev[24], group[24] = "";
-	int ln = 0, rc;
+	int ln = 0, rc, refused = 0;
 	FILE *f;
 
 	*n = 0;
@@ -294,6 +294,16 @@ static int load_group(const char *file, const char *peer, struct access_rule *g,
 			continue;
 		if (cur.deny && cur.forward[0] && old)
 			(*old)++;
+		/*
+		 * A "-" for this very device refuses it wherever the line stands: beside lines that
+		 * would let it in, or after a "*" line that came first. A refusal that is in the file
+		 * and doesn't refuse is the one mistake nobody would find.
+		 */
+		if (cur.deny && !refused && !strcasecmp(dev, peer)) {
+			refused = 1;
+			refusal = cur;
+			refusal.line = ln;
+		}
 		if (!group[0] && (!strcmp(dev, "*") || !strcasecmp(dev, peer)))
 			snprintf(group, sizeof(group), "%s", dev);
 		if (!group[0] || strcasecmp(dev, group))
@@ -307,6 +317,11 @@ static int load_group(const char *file, const char *peer, struct access_rule *g,
 		g[(*n)++] = cur;
 	}
 	fclose(f);
+	if (refused) {
+		g[0] = refusal;
+		*n = 1;
+		return 1;
+	}
 	if (!*n) {
 		g[0].line = -1;
 		snprintf(g[0].why, sizeof(g[0].why), "not on the access list (%s)", file);
@@ -514,6 +529,53 @@ int access_link_ok(const struct access_rule *r, const struct link_info *li, char
 	return 1;
 }
 
+int access_console(const char *file, const char *peer, const char *user, const struct link_info *li,
+		   struct access_rule *r)
+{
+	char why[sizeof(r->why)];
+
+	if (!access_lookup(file, peer, user, r))
+		return 0;
+	if (access_link_ok(r, li, why, sizeof(why)))
+		return 1;
+	memcpy(r->why, why, sizeof(why));
+	return -1;
+}
+
+int access_console_any(const char *file, const char *peer, const struct link_info *li, char *why, size_t len)
+{
+	struct access_rule g[GROUP_MAX];
+	char w[160];
+	int n, i, rc = load_group(file, peer, g, &n, NULL), said = 0;
+
+	if (rc <= 0)
+		return rc < 0 && errno == ENOENT;	/* no list: anyone; a list that refuses: nobody */
+	for (i = 0; i < n; i++) {
+		if (g[i].deny || g[i].noconsole)
+			continue;
+		if (access_link_ok(&g[i], li, w, sizeof(w)))
+			return 1;
+		if (!said++)
+			snprintf(why, len, "%s", w);
+	}
+	if (!said)
+		snprintf(why, len, "none of its lines gives a console");
+	return 0;
+}
+
+int access_forwarder(const char *file, const char *peer, const char *user, const struct link_info *li,
+		     struct access_rule *r)
+{
+	char why[sizeof(r->why)];
+
+	if (!access_user_line(file, peer, user, r))
+		return 0;
+	if (access_link_ok(r, li, why, sizeof(why)))
+		return 1;
+	memcpy(r->why, why, sizeof(why));
+	return -1;
+}
+
 /* One line of the device's group, as btconsole devices shows it, appended to BUF. */
 static void describe_line(const struct access_rule *r, char *buf, size_t len)
 {
@@ -676,6 +738,13 @@ static int rewrite(const char *file, const char *peer, const char *users, const 
 			fputc('\n', out);
 	}
 	fchmod(fileno(out), 0644);
+	/* whole and on the disk before it takes the list's place: a list cut short still reads as one,
+	 * and a device whose "-" was in the lost part would be let in by the "*" line */
+	if (fflush(out) != 0 || ferror(out) || fsync(fileno(out)) != 0) {
+		fclose(out);
+		unlink(tmp);
+		goto out;
+	}
 	if (fclose(out) != 0 || rename(tmp, file) < 0) {
 		unlink(tmp);
 		goto out;

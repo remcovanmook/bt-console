@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <termios.h>
 #include <time.h>
@@ -102,7 +103,13 @@ int enrol_add(const char *address, const char *name)
 	if (enrol_check(address))
 		return 0;
 	mkdir(STATE_DIR, 0700);
-	f = fopen(ENROLLED_FILE, "ae");
+	{	/* root's own: created 0600, whatever the daemon's umask */
+		int fd = open(ENROLLED_FILE, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
+
+		f = fd >= 0 ? fdopen(fd, "a") : NULL;
+		if (!f && fd >= 0)
+			close(fd);
+	}
 	if (!f)
 		return -1;
 	strftime(date, sizeof(date), "%Y-%m-%d", localtime(&now));
@@ -212,6 +219,13 @@ int enrol_session(int sk, const char *peer)
 	}
 
 	sock_write(sk, "\r\nThis device isn't enrolled on this console yet.\r\n");
+	if (tries_wait("passkey", peer)) {
+		/* counted over its sessions: a new connection isn't three new tries */
+		fprintf(stderr, "%s: too many wrong passkeys: none is looked at for %ld s\n", peer, tries_wait("passkey", peer));
+		sock_write(sk, "Too many wrong passkeys from this device: try again later.\r\n");
+		sleep(1);
+		return -1;
+	}
 	for (tries = 1; tries <= MAX_TRIES; tries++) {
 		sock_write(sk, "btconsole passkey: ");
 		if (read_line(sk, input, sizeof(input)) < 0) {
@@ -222,9 +236,17 @@ int enrol_session(int sk, const char *peer)
 			tries--;
 			continue;
 		}
+		/* again, with one to check: another connection of the device may have used the tries up */
+		if (tries_wait("passkey", peer)) {
+			explicit_bzero(input, sizeof(input));
+			fprintf(stderr, "%s: too many wrong passkeys meanwhile: this one isn't looked at\n", peer);
+			sock_write(sk, "Too many wrong passkeys from this device: try again later.\r\n");
+			return -1;
+		}
 		ok = sha512_crypt_check(input, hash) == 1;
 		explicit_bzero(input, sizeof(input));
 		if (ok) {
+			tries_right("passkey", peer, "-");
 			if (enrol_add(peer, NULL) < 0)
 				fprintf(stderr, "%s: enrolled, but %s: %s\n", peer, ENROLLED_FILE, strerror(errno));
 			else
@@ -233,10 +255,149 @@ int enrol_session(int sk, const char *peer)
 			return 0;
 		}
 		fprintf(stderr, "%s: wrong passkey (attempt %d of %d)\n", peer, tries, MAX_TRIES);
+		/* before the delay: hanging up early doesn't save the count */
+		if (tries_wrong("passkey", peer, "-") < 0)
+			fprintf(stderr, "%s: the count of wrong passkeys can't be kept (%s): no limit on them\n", peer, strerror(errno));
 		sleep(FAIL_DELAY);
 		sock_write(sk, "Wrong passkey.\r\n");
+		if (tries_wait("passkey", peer))
+			break;
 	}
 	return -1;
+}
+
+/* ---- wrong secrets, by device (enrol.h) ---- */
+
+#define TRIES_DIR	STATE_DIR "/tries"
+#define TRIES_FREE	3
+#define TRIES_WAIT	30
+#define TRIES_WAIT_MAX	600
+#define TRIES_FORGET	900
+
+static void tries_path(char *out, size_t len, const char *kind, const char *peer)
+{
+	char addr[18];
+	size_t i;
+
+	/* an address, as the kernel wrote it; nothing else gets into a file name */
+	for (i = 0; i < 17 && peer[i]; i++)
+		addr[i] = isxdigit((unsigned char)peer[i]) ? peer[i] : '-';
+	addr[i] = 0;
+	snprintf(out, len, TRIES_DIR "/%s.%s", kind, addr);
+}
+
+struct tries {
+	long wrong;
+	long long last, until;
+	int others;	/* the wrong ones were for more than one user */
+	char user[33];	/* whom they were for; "-": nobody in particular */
+};
+
+static int tries_read(const char *path, struct tries *t)
+{
+	FILE *f = fopen(path, "re");
+	long long now = time(NULL);
+	int n;
+
+	memset(t, 0, sizeof(*t));
+	if (!f)
+		return -1;
+	n = fscanf(f, "%ld %lld %lld %d %32s", &t->wrong, &t->last, &t->until, &t->others, t->user);
+	fclose(f);
+	/*
+	 * Not a record, an old one, or one from a clock that has since gone back (a board without one,
+	 * started again): none of these counts. A wait written by a later clock would otherwise last
+	 * until the clock caught up, and this console is for when little else works.
+	 */
+	if (n != 5 || t->wrong < 0 || now - t->last >= TRIES_FORGET || t->last > now + 60 ||
+	    t->until > now + TRIES_WAIT_MAX) {
+		unlink(path);
+		memset(t, 0, sizeof(*t));
+		return -1;
+	}
+	return 0;
+}
+
+/* One at a time through the count of a device: its sessions are processes of their own. -1: no lock. */
+static int tries_lock(void)
+{
+	int fd;
+
+	mkdir(STATE_DIR, 0700);
+	mkdir(TRIES_DIR, 0700);
+	fd = open(TRIES_DIR "/lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (fd >= 0 && flock(fd, LOCK_EX) < 0) {
+		close(fd);
+		fd = -1;
+	}
+	return fd;
+}
+
+long tries_wait(const char *kind, const char *peer)
+{
+	long long now = time(NULL);
+	char path[160];
+	struct tries t;
+
+	tries_path(path, sizeof(path), kind, peer);
+	if (tries_read(path, &t) < 0 || t.until <= now)
+		return 0;
+	return (long)(t.until - now);
+}
+
+int tries_wrong(const char *kind, const char *peer, const char *user)
+{
+	long long now = time(NULL);
+	char path[160], tmp[176];
+	long wait = TRIES_WAIT, i;
+	struct tries t;
+	int fd, lock = tries_lock(), rc = -1, e;
+	FILE *f;
+
+	tries_path(path, sizeof(path), kind, peer);
+	tries_read(path, &t);
+	if (!t.wrong)
+		snprintf(t.user, sizeof(t.user), "%s", user && *user ? user : "-");
+	else if (strcmp(t.user, user && *user ? user : "-"))
+		t.others = 1;
+	if (++t.wrong >= TRIES_FREE) {
+		for (i = TRIES_FREE; i < t.wrong && wait < TRIES_WAIT_MAX; i++)
+			wait *= 2;
+		t.until = now + (wait > TRIES_WAIT_MAX ? TRIES_WAIT_MAX : wait);
+	}
+	snprintf(tmp, sizeof(tmp), "%s.%d", path, (int)getpid());
+	unlink(tmp);	/* one a process of this number left, long ago */
+	fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+	f = fd >= 0 ? fdopen(fd, "w") : NULL;
+	if (f) {
+		fprintf(f, "%ld %lld %lld %d %s\n", t.wrong, now, t.until, t.others, t.user);
+		if (fclose(f) == 0 && rename(tmp, path) == 0)
+			rc = 0;
+	} else if (fd >= 0) {
+		close(fd);
+	}
+	e = errno;
+	if (rc < 0)
+		unlink(tmp);
+	if (lock >= 0)
+		close(lock);
+	errno = e;
+	return rc;
+}
+
+void tries_right(const char *kind, const char *peer, const char *user)
+{
+	char path[160];
+	struct tries t;
+	int lock = tries_lock();
+
+	tries_path(path, sizeof(path), kind, peer);
+	/* the wrong ones were for this user, and for nobody else: then they are forgiven. Another
+	 * user's right password doesn't buy more tries at this one's. */
+	if (tries_read(path, &t) == 0 && !t.others && !strcmp(t.user, user && *user ? user : "-"))
+		unlink(path);
+	if (lock >= 0)
+		close(lock);
 }
 
 /* ---- btconsole passkey ---- */

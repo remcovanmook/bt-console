@@ -31,8 +31,8 @@ Forwarding logs in as a user, as the console does, in all three clients: `btcons
 - **`-N` from a script** needs a key: with no terminal to ask a password at, the client stops with `not logged in`.
 - **Nothing to forward, nothing asked.** If the device's lines give no `forward=` and only `-L` is wanted, the box says `nothing to forward for this device` before any key or password.
 - **Clients before 0.7 don't log in,** so a box from 0.7 on refuses their forwards (`not logged in`); their console works as before. A client from 0.7 on forwards to an older box the old way.
-- **The link first.** Before it signs anything or asks the password, the client says how the link is protected, as a console does before its login, or warns that it isn't: with `-N` there was nothing to say so before 0.8.
-- **A 0.7 client with a box from 0.8:** its forwards work as before, but its console doesn't go by their login any more (that takes the token a 0.8 client is given, [SECURITY.md](SECURITY.md)): it logs in by itself, so a password is asked a second time. With a key nothing changes.
+- **The link first.** Before it signs anything or asks the password, the client says how the link is protected, as a console does before its login, or warns that it isn't: with `-N` there was nothing to say so before 0.7.2.
+- **A 0.7.0 or 0.7.1 client with a box from 0.7.2:** its forwards work as before, but its console doesn't go by their login any more (that takes the token a 0.7.2 client is given, [SECURITY.md](SECURITY.md)): it logs in by itself, so a password is asked a second time. With a key nothing changes.
 
 ## From the box: -R
 

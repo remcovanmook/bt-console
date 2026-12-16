@@ -34,6 +34,9 @@
 #define MGMT_EV_INDEX_REMOVED		0x0005
 #define MGMT_EV_DEVICE_CONNECTED	0x000b
 #define MGMT_EV_AUTH_FAILED		0x0011
+#define MGMT_EV_NEW_LINK_KEY		0x0009
+#define MGMT_EV_NEW_LONG_TERM_KEY	0x000a
+#define MGMT_EV_NEW_IRK			0x0018
 #define MGMT_EV_DEVICE_DISCONNECTED	0x000c
 #define MGMT_DEV_INITIATED		(1 << 3)	/* Device Connected flags: we connected */
 #define MGMT_STATUS_NOT_CONNECTED	0x02
@@ -218,6 +221,23 @@ static void on_mgmt(int sock, short revents, void *ud)
 			peers_link_up(idx, addr, b, b == BEARER_LE ? !!(p[7] & MGMT_DEV_INITIATED) : -1);
 			if (backend == BACKEND_BLUETOOTHD)
 				bluez_link_up(idx, addr, b, b == BEARER_LE ? !!(p[7] & MGMT_DEV_INITIATED) : -1);
+			break;
+		case MGMT_EV_NEW_LINK_KEY:
+		case MGMT_EV_NEW_LONG_TERM_KEY:
+			/* store hint, then the address: a pairing's key, to be kept or not (the kernel uses
+			 * one that isn't kept all the same, for as long as it has it) */
+			if (plen >= 8 && backend == BACKEND_BLUETOOTHD && adapter_selected(&opt.sel, idx)) {
+				addr_of(p + 1, addr, &b);
+				bluez_new_key(idx, addr, b == BEARER_LE ? "an LE key" : "a classic key");
+			}
+			break;
+		case MGMT_EV_NEW_IRK:
+			/* store hint, the private address used, then the identity it claims: the link goes
+			 * by that address from here on */
+			if (plen >= 14 && backend == BACKEND_BLUETOOTHD && adapter_selected(&opt.sel, idx)) {
+				addr_of(p + 7, addr, &b);
+				bluez_new_key(idx, addr, "an identity");
+			}
 			break;
 		case MGMT_EV_AUTH_FAILED:
 			/* under bluetoothd, pairing mode says why (own.c sees it on its own socket) */

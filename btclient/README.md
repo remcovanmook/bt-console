@@ -116,6 +116,12 @@ The other side of this is that bluetoothd does not know the pairings that btclie
 
 To remove a pairing, delete the device's directory.
 
+### What btclient checks before it connects
+
+- **Every link is encrypted.** btclient asks the kernel for an encrypted link on all three ways in: the L2CAP channel, RFCOMM and the GATT service. If the kernel refuses the request, btclient does not connect.
+- **A stored key, where btclient has joined the adapter.** It connects only to a box that has a key in the key directory (btshare's, or bluetoothd's), and only over the kind of link that key is for (LE, classic, or both), and otherwise says to pair first. A member of btshare's group who can't read the key files isn't held to this: the kernel has the keys, and btclient can't see them. Without this check the kernel would pair silently with whatever device answers at the box's address. Where bluetoothd or `btconsole serve` manages the controller, or btclient does not run as root, it cannot see the keys and relies on the kernel.
+- **The box's link report.** A box says how the link is protected before it sends anything else. btclient warns when that report says the link is weak, and also when output arrives with no report at all.
+
 ### Limitations
 
 - Between runs of btclient, the machine does not respond to pairing requests from other devices.
@@ -127,12 +133,15 @@ To remove a pairing, delete the device's directory.
 make                 # static build with the system's C library
 make GATT= KEYS=     # leave out the GATT service and ssh-key logins
 make OWN=            # leave out joining, scanning and pairing (own.c and btshare)
+make HARDEN=1        # position-independent, with the stack protector
 ZIG="python3 -m ziglang" ./cross-build.sh riscv32 aarch64
 ```
 
 The default build needs the sources of btshare. `btshare.sh` fetches them with git, at a fixed commit, into `btshare-src` the first time. To use a checkout of your own: `make BTSHARE=/path/to/btshare`. Only the parts of the library that btclient uses are compiled in. `HELPER` is the path where btshare's helper is installed, `/usr/libexec/btshare-helper` by default.
 
 A build against musl is about 110 KB. A build against glibc is about 1 MB.
+
+The release binaries are built without `HARDEN`: no stack protector and not position-independent, unlike btconsole's own releases. That is a choice for size and for machines without an MMU, where a static position-independent binary may not load. Where neither matters, build with `HARDEN=1` (`HARDEN=1 ./cross-build.sh aarch64`).
 
 `cross-build.sh` uses zig to build static musl binaries into `dist/`. Without arguments it builds every architecture that `tools/cross-build.sh` builds `btconsole` for, and also riscv32. The riscv32 build targets RV32IMAC with the soft-float ABI. This matches the Buildroot musl userland of the ESP32-S31 Linux port.
 

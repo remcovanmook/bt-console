@@ -375,12 +375,13 @@ static DWORD WINAPI ctl_reader(void *ud)
 		if (n && line[n - 1] == '\r')
 			line[n - 1] = 0;
 		n = 0;
+		plain_name(line);	/* the box's words: some are printed (a refusal's reason) */
 		if (!strcmp(line, "ping")) {	/* the box checks we're here */
 			ctl_send("pong");
 			continue;
 		}
 		if (fl_state == FL_SENT) {	/* logging in: its answers to the main thread, nothing else counts */
-			/* its "link" and "token" lines (a box from 0.8, to our rev=2) go the same way, in order,
+			/* its "link" and "token" lines (a box from 0.7.2, to our rev=2) go the same way, in order,
 			 * marked: they aren't answers to a key or a password */
 			int auth = !strncmp(line, "auth ", 5);
 
@@ -1100,7 +1101,7 @@ const char *fwd_token(void)
 
 /*
  * How the control channel's link is protected, before anything is signed or a password typed: the
- * box's report (NULL: a box from before 0.8 sent none; Windows tells a program nothing of its own).
+ * box's report (NULL: a box from before 0.7.2 sent none; Windows tells a program nothing of its own).
  * Beside a console only a warning: the console says the rest for its own link.
  */
 static void link_told(const char *report)
@@ -1159,6 +1160,8 @@ static int login(void)
 	fl_n = fl_closed = 0;
 	LeaveCriticalSection(&ctl_lock);
 	fl_state = FL_SENT;
+	if (!fca.user[0])	/* a Windows name with a space in it, say: the box asks nobody's name here */
+		return login_failed("not logged in: this account's name isn't one a box takes: name the box's user with -l USER");
 	ca_first(&fca, first, sizeof(first));
 	/* rev=2: the box says how the link is protected first, and gives the login a token for the
 	 * console of this same btconsole */
@@ -1286,10 +1289,33 @@ int fwd_start(BTH_ADDR address, const char *name, int channel, int console)
 	return 0;
 }
 
+/*
+ * Ctrl-C with -N. Not left to the default, which ends the process the long way (every library told,
+ * with threads of ours inside Winsock's Bluetooth calls): seen not to end. Nothing of the console's
+ * was changed here, so there is nothing to put back: the process is ended at once, and Windows
+ * closes the channels.
+ */
+static BOOL WINAPI main_ctrl(DWORD type)
+{
+	(void)type;
+	if (client_verbose)
+		say("interrupted");
+	fflush(stderr);
+	TerminateProcess(GetCurrentProcess(), 0);
+	return TRUE;
+}
+
 int fwd_main(BTH_ADDR address, const char *name, int channel, struct fwd_listener *ls, int n)
 {
+	HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+	DWORD mode;
+
 	if (fwd_listen(ls, n) || fwd_start(address, name, channel, 0))
 		return 1;
+	/* a console left without input processing (a program before this one) gives no Ctrl-C at all */
+	if (GetConsoleMode(in, &mode) && !(mode & ENABLE_PROCESSED_INPUT))
+		SetConsoleMode(in, mode | ENABLE_PROCESSED_INPUT);
+	SetConsoleCtrlHandler(main_ctrl, TRUE);
 	fwd_announce(name, 1);
 	if (client_verbose)
 		say("forwarding until interrupted (Ctrl-C)%s", n ? "; the box's access list says which ports -L may reach" : "");

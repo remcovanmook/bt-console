@@ -513,8 +513,12 @@ static int listener_open(void)
 	/* Medium = encrypted link. Encryption alone doesn't mean paired: see peer_bonded(). */
 	memset(&sec, 0, sizeof(sec));
 	sec.level = opt.insecure ? BT_SECURITY_LOW : BT_SECURITY_MEDIUM;
-	if (setsockopt(fd, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec)) < 0)
-		logmsg("BT_SECURITY: %s", strerror(errno));
+	if (setsockopt(fd, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec)) < 0) {
+		/* no listener rather than one on links nobody asked the kernel to encrypt */
+		logmsg("RFCOMM: BT_SECURITY: %s: not listening", strerror(errno));
+		close(fd);
+		return -1;
+	}
 	memset(&addr, 0, sizeof(addr));
 	addr.rc_family = AF_BLUETOOTH;
 	/* By address: listen on that adapter only. It doesn't have to be there yet. */

@@ -118,6 +118,11 @@ static const char *guid_str(const GUID *g)
 	return buf;
 }
 
+static int no_answer(HRESULT hr)
+{
+	return (unsigned long)hr == 0x80070079 || (unsigned long)hr == 0x8007048f || (unsigned long)hr == 0x80650081;
+}
+
 static int needs_encryption(HRESULT hr)
 {
 	return (unsigned long)hr == 0x80650005 || (unsigned long)hr == 0x8065000f || (unsigned long)hr == 0x80650008;
@@ -214,6 +219,8 @@ int gatt_devices(struct ledev *out, int max)
 		d->name[0] = 0;
 		if (SetupDiGetDeviceRegistryPropertyW(set, &info, SPDRP_FRIENDLYNAME, NULL, (BYTE *)wname, sizeof(wname), NULL))
 			WideCharToMultiByte(CP_UTF8, 0, wname, -1, d->name, sizeof(d->name), NULL, NULL);
+		d->name[sizeof(d->name) - 1] = 0;
+		plain_name(d->name);
 		snprintf(d->path, sizeof(d->path), "%s", detail.d.DevicePath);
 		d->inst = info.DevInst;
 		n++;
@@ -536,7 +543,9 @@ size_t gatt_receive(void *out, size_t len, DWORD ms)
 }
 
 /* Turn notifications on, which is also what makes Windows connect. 0, or -1 having said why. */
-static int subscribe(const struct ledev *dev)
+static int subscribe_again, restarted;
+
+static int subscribe(const struct ledev *dev, int again, int last_try)
 {
 	static BTH_LE_GATT_DESCRIPTOR desc[16];
 	BLUETOOTH_GATT_VALUE_CHANGED_EVENT_REGISTRATION reg;
@@ -572,6 +581,41 @@ static int subscribe(const struct ledev *dev)
 	hr = BluetoothGATTSetDescriptorValue(service, &desc[i], &v, flags_encrypted);
 	if (needs_encryption(hr) && !flags_encrypted)
 		hr = BluetoothGATTSetDescriptorValue(service, &desc[i], &v, BLUETOOTH_GATT_FLAG_CONNECTION_ENCRYPTED);
+	/*
+	 * "Cancelled", or "the device does not recognize the command": Windows and the box don't agree
+	 * on the box's services at this moment. A box tells a bonded device that they may have changed
+	 * when its server started again, and one behind bluetoothd after every session on the service,
+	 * which it registers anew (src/bluez.c: register_again); Windows then reads them again, drops a
+	 * write under way and refuses the handles it gave out before. A client that gives up here ends
+	 * a session the box did start, the box registers again, and the next try meets the same. So
+	 * gatt_open() starts over from the services, a few times. Not by the error's number alone:
+	 * every failure but "no answer" and "wants encryption" is tried again.
+	 */
+	if (FAILED(hr) && !needs_encryption(hr) && !no_answer(hr) && !last_try) {
+		if (gatt_verbose)
+			fprintf(stderr, "[btconsole] turning notifications on failed (0x%08lx: %s)\n",
+				(unsigned long)hr, hr_text(hr));
+		subscribe_again = 1;
+		return -1;
+	}
+	/*
+	 * It worked after a failure: but the box may have had the write that failed here, and started
+	 * a session then, whose first output (the link report, the login) nobody saw. Off, which ends
+	 * the box's session whichever it was, and from the start once more for one that is seen whole.
+	 */
+	if (SUCCEEDED(hr) && again && !restarted) {
+		BTH_LE_GATT_DESCRIPTOR_VALUE off;
+
+		restarted = 1;
+		memset(&off, 0, sizeof(off));
+		off.DescriptorType = ClientCharacteristicConfiguration;
+		if (SUCCEEDED(BluetoothGATTSetDescriptorValue(service, &desc[i], &off, flags_encrypted))) {
+			if (gatt_verbose)
+				fprintf(stderr, "[btconsole] notifications off, for a session from its start\n");
+			subscribe_again = 1;
+			return -1;
+		}
+	}
 	if (FAILED(hr)) {
 		fprintf(stderr, "btconsole: %s: turning notifications on failed: %s\n"
 			"  (a btconsole server has to be in pairing mode when Windows adds it; its log says why)\n",
@@ -587,6 +631,7 @@ int gatt_open(const struct ledev *dev, const struct gatt_want *want, const char 
 	struct gatt_want w = *want;
 	unsigned flags;
 	uint8_t hello[64];
+	int attempt;
 
 	if (!ready) {
 		InitializeCriticalSection(&send_lock);
@@ -596,19 +641,28 @@ int gatt_open(const struct ledev *dev, const struct gatt_want *want, const char 
 	}
 	if (!w.profile && !w.custom && saved && *saved && profile_named(saved))
 		w.profile = saved;
-	if (find_service(dev, &w, &flags) < 0)
-		return -1;
-	write_flags = write_char.IsWritableWithoutResponse && !((flags & BLE_WRITE_RSP) && write_char.IsWritable)
-			      ? BLUETOOTH_GATT_FLAG_WRITE_WITHOUT_RESPONSE : BLUETOOTH_GATT_FLAG_NONE;
-	flags_encrypted = w.encrypt ? BLUETOOTH_GATT_FLAG_CONNECTION_ENCRYPTED : BLUETOOTH_GATT_FLAG_NONE;
-	pace_ms = w.pace_ms;
-	use_telnet = (flags & BLE_TELNET) && !w.raw;
-	if (gatt_verbose)
-		fprintf(stderr, "[btconsole] profile %s, write %s response%s\n", profile_name,
-			write_flags ? "without" : "with", use_telnet ? ", Telnet" : "");
-	if (subscribe(dev) < 0) {
+	for (attempt = 0; ; attempt++) {
+		if (find_service(dev, &w, &flags) < 0)
+			return -1;
+		write_flags = write_char.IsWritableWithoutResponse && !((flags & BLE_WRITE_RSP) && write_char.IsWritable)
+				      ? BLUETOOTH_GATT_FLAG_WRITE_WITHOUT_RESPONSE : BLUETOOTH_GATT_FLAG_NONE;
+		flags_encrypted = w.encrypt ? BLUETOOTH_GATT_FLAG_CONNECTION_ENCRYPTED : BLUETOOTH_GATT_FLAG_NONE;
+		pace_ms = w.pace_ms;
+		use_telnet = (flags & BLE_TELNET) && !w.raw;
+		if (gatt_verbose)
+			fprintf(stderr, "[btconsole] profile %s, write %s response%s\n", profile_name,
+				write_flags ? "without" : "with", use_telnet ? ", Telnet" : "");
+		subscribe_again = 0;
+		if (!attempt)
+			restarted = 0;
+		if (subscribe(dev, attempt > 0, attempt >= 5) == 0)
+			break;
 		gatt_close();
-		return -1;
+		if (!subscribe_again)
+			return -1;
+		if (gatt_verbose)
+			fprintf(stderr, "[btconsole] the service once more from the start (try %d)\n", attempt + 2);
+		Sleep(2000);	/* the services anew, as Windows has them by then */
 	}
 	if (use_telnet)
 		raw_send(hello, telnet_start(&telnet, w.baud, hello));

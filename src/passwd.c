@@ -78,6 +78,7 @@ int passwd_account(const char *shadow, const char *user, int for_password, char 
 	/* 0 name, 1 hash, 2 last change, 3 min, 4 max, 5 warn, 6 inactive, 7 expires, 8 reserved */
 	if (f[1][0] == '!' || !strncmp(f[1], "*LK*", 4)) {
 		snprintf(why, len, "the account of %s is locked", user);
+		explicit_bzero(line, sizeof(line));
 		return 0;
 	}
 	v = field_num(f[7]);
@@ -206,7 +207,14 @@ pid_t passwd_check_async(const char *user, const char *pw, int *fd)
 		char out[400];
 		int r;
 
+		int fd;
+
 		close(p[0]);
+		/* the daemon's listeners and channels aren't this process's to hold while it hashes and
+		 * waits: a channel the daemon closes meanwhile is to be closed */
+		for (fd = 3; fd < 1024; fd++)
+			if (fd != p[1])
+				close(fd);
 		out[0] = 0;
 		r = passwd_check(user, pw, out + 1, sizeof(out) - 1);
 		if (r != 1)

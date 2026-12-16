@@ -52,7 +52,7 @@ while read -r name target flags; do
 	# shellcheck disable=SC2086
 	if make -s VERSION="$VERSION" CC="$ZIG cc -target $target $flags" \
 		CFLAGS="-Os -Wno-unused-command-line-argument ${WERROR:+-Werror}" \
-		${GATT+GATT=$GATT} ${KEYS+KEYS=$KEYS} ${OWN+OWN=$OWN} ${BTSHARE+BTSHARE=$BTSHARE} ${HELPER+HELPER=$HELPER} LDEXTRA="$extra" >/dev/null; then
+		${GATT+GATT=$GATT} ${KEYS+KEYS=$KEYS} ${OWN+OWN=$OWN} ${BTSHARE+BTSHARE=$BTSHARE} ${HELPER+HELPER=$HELPER} ${HARDEN:+HARDEN=$HARDEN} LDEXTRA="$extra" >/dev/null; then
 		mv btclient "$out"
 		printf '%-12s %7s bytes\n' "$name" "$(wc -c < "$out")"
 	else

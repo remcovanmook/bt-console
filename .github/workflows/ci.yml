@@ -40,6 +40,11 @@ jobs:
       - run: >
           make fuzz CC=gcc LDFLAGS=
           CFLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined"
+      # and once more with inputs of this run's own: the fixed ones above find what a change broke,
+      # these find what nobody has looked at yet (the log names the seed, to make a fault again)
+      - run: >
+          make fuzz FUZZ_SEED=${{ github.run_id }} CC=gcc LDFLAGS=
+          CFLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined"
 
   # the release's static musl builds, with zig: a 64-bit, a 32-bit little-endian and a 32-bit
   # big-endian target, and the Windows client; warnings are errors. One job per target, in parallel,

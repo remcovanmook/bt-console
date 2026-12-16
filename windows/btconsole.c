@@ -276,10 +276,19 @@ static int hosts_read(const char *dir, int ble, const char *name, struct host *h
 	return found;
 }
 
-static int hosts_find(const char *name, struct host *h)
+static int hosts_find(const char *who, struct host *h)
 {
 	struct host old;
-	int here = hosts_read(".btconsole", 0, name, h), there = hosts_read(".bleconsole", 1, name, &old);
+	char name[sizeof(h->name)];
+	size_t i;
+	int here, there;
+
+	/* as it was saved: a name's spaces are "-" in the file */
+	for (i = 0; who[i] && i < sizeof(name) - 1; i++)
+		name[i] = isspace((unsigned char)who[i]) || who[i] == '#' ? '-' : who[i];
+	name[i] = 0;
+	here = hosts_read(".btconsole", 0, name, h);
+	there = hosts_read(".bleconsole", 1, name, &old);
 
 	if (!here && there)
 		*h = old;
@@ -403,6 +412,8 @@ static int paired_devices(struct paired *out, int max)
 			continue;
 		memcpy(out[n].address, a, sizeof(a));
 		WideCharToMultiByte(CP_UTF8, 0, d.szName, -1, out[n].name, sizeof(out[n].name), NULL, NULL);
+		out[n].name[sizeof(out[n].name) - 1] = 0;
+		plain_name(out[n].name);
 		n++;
 	} while (next(h, &d));
 	done(h);
@@ -787,6 +798,12 @@ static int open_link(const char *who, const struct opts *o, struct target *t, in
 		link_dev = &le_dev[t->le];
 		vlog("the GATT service of %s (%s)", link_dev->name, link_dev->address);
 		t0 = GetTickCount64();
+		/*
+		 * Not asked of Windows up front, also for a box this client knows: a write that asks for
+		 * an encrypted link before the box has demanded one comes back "cancelled" (seen with a
+		 * bonded box, whose subscription had in fact arrived). The box demands it, and the write
+		 * is made again with the flag then (gatt.c); --encrypt asks from the start.
+		 */
 		if (gatt_open(link_dev, &o->want, t->h.profile) == 0) {
 			*ms = (long)(GetTickCount64() - t0);
 			vlog("GATT connected in %ld ms (%s)", *ms, gatt_profile());
@@ -964,7 +981,7 @@ static struct target *cur_target;
 
 /*
  * The forwards logged in before the console took the keyboard: their login is this console's too,
- * by the token the box gave them (a box from 0.8), presented once, when the box has had our own
+ * by the token the box gave them (a box from 0.7.2), presented once, when the box has had our own
  * keys (all refused, or there were none) and hasn't logged us in by one.
  */
 static int cauth_in, via_sent;
@@ -1004,6 +1021,9 @@ static void console_auth(const char *msg)
 		if (verbose)
 			fprintf(stderr, "\r\n[btconsole] logged in as %s with %s\r\n", cauth.user, reply);
 		ca_wipe(&cauth);
+		break;
+	case CA_OFF:
+		console_via();	/* a box that takes no keys still takes the forwards' token */
 		break;
 	default:
 		break;
@@ -1071,7 +1091,8 @@ static void usage(FILE *f)
 		   "  --no-rfcomm          only the GATT service;  --no-ble: only RFCOMM\n"
 		   "  --no-channel         LE through the service only (the only way here)\n"
 		   "  -v, --verbose        say what it connected to and how (-vv: what is tried, when, and why\n"
-		   "                       it failed; also BTCONSOLE_DEBUG=1)\n"
+		   "                       it failed; also BTCONSOLE_DEBUG=1). Keys typed are never shown, unless\n"
+		   "                       BTCONSOLE_DEBUG_KEYS=1 is set: that shows passwords too\n"
 		   "  -c, --count N        ping: N rounds (--all is taken, but here a box has one transport)\n"
 		   "options for LE only (imply --no-rfcomm):\n"
 		   "  -p, --profile NAME   the adapter's kind (default: found by its services)\n"
@@ -1319,7 +1340,9 @@ int main(int argc, char **argv)
 	}
 	if (getenv("BTCONSOLE_DEBUG") || getenv("BLECONSOLE_DEBUG"))
 		verbose = 2;
-	wincon_debug = gatt_verbose = verbose >= 2;
+	gatt_verbose = verbose >= 2;
+	/* what is typed, passwords too: never with -vv, only when asked for by name */
+	wincon_debug = getenv("BTCONSOLE_DEBUG_KEYS") != NULL;
 	client_verbose = wincon_verbose = verbose;
 	setvbuf(stdout, NULL, _IONBF, 0);
 	InitializeCriticalSection(&send_lock);

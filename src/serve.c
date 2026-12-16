@@ -271,13 +271,14 @@ static char **split_words(const char *s)
 	return n ? v : NULL;
 }
 
+/* 0: not an option of the file's; 1: one; 2: one that takes a value and can't do without. */
 static int is_option(const char *name)
 {
 	const struct option *o;
 
 	for (o = long_opts; o->name; o++)
 		if (!strcmp(o->name, name) && strcmp(name, "config") && strcmp(name, "help"))
-			return 1;
+			return o->has_arg == required_argument ? 2 : 1;
 	return 0;
 }
 
@@ -320,6 +321,13 @@ static int read_config(const char *path, char **args, int *n, int max, char ***c
 		}
 		if (!is_option(k)) {
 			snprintf(err, errlen, "%s:%d: %s: no such option", path, lineno, k);
+			fclose(f);
+			return -1;
+		}
+		if (is_option(k) == 2 && !*v) {
+			/* as "--key" it would take the next line for its value, and that line's option
+			 * would be lost without a word */
+			snprintf(err, errlen, "%s:%d: %s needs a value", path, lineno, k);
 			fclose(f);
 			return -1;
 		}
@@ -543,7 +551,19 @@ pid_t session_start(int sk, const char *peer, const bdaddr_t *local, const char 
 
 		logmsg("%s: refused on %s: %s", peer, transport_name(t), why);
 		snprintf(msg, sizeof(msg), "\r\nbtconsole: refused: %s\r\n", why);
-		write_all(sk, msg, strlen(msg));
+		/*
+		 * Said if it can be said at once, and never waited for: this is the daemon's loop, and
+		 * the socket is a blocking one (the session's). A peer that gives its LE channel no
+		 * credits, or doesn't read, would hold up everything else here.
+		 */
+		if (send(sk, msg, strlen(msg), MSG_DONTWAIT | MSG_NOSIGNAL) < 0 && errno == ENOTSOCK) {
+			int fl = fcntl(sk, F_GETFL);
+
+			if (fl >= 0 && fcntl(sk, F_SETFL, fl | O_NONBLOCK) == 0) {
+				if (write(sk, msg, strlen(msg)) < 0) { }	/* not said, then */
+				fcntl(sk, F_SETFL, fl);
+			}
+		}
 		return -1;
 	}
 	pid = fork();

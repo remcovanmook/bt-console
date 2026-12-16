@@ -102,6 +102,7 @@ struct l2cap_options {
 #endif
 #define FWD_MAX		128		/* data channels at once, at either end */
 #define CTL_MAX		16		/* the box: control channels at once */
+#define CTL_WAITING	4		/* and of one device, those not logged in yet */
 #define Q_MAX		(256 * 1024)	/* a queue's bytes, before reading stops (or UDP drops) */
 #define Q_HARD		(4 << 20)	/* from a basic-mode channel: the most we hold */
 #define LINE_MAX	1024		/* an auth line with a key or a signature is the longest */
@@ -1379,7 +1380,7 @@ static void login_note(const struct ctl *k, const char *state)
 	if (!f)
 		return;
 	/* the token: the console of this client's process presents it (forward_token_use()) */
-	fprintf(f, "%s %s %s\n", state, k->a.user, !strcmp(state, "in") && k->token[0] ? k->token : "-");
+	fprintf(f, "%s %s %s\n", state, k->a.user[0] ? k->a.user : "-", !strcmp(state, "in") && k->token[0] ? k->token : "-");
 	if (fclose(f) == 0)
 		rename(tmp, path);
 	else
@@ -1428,8 +1429,8 @@ static int notes_scan(const char *peer, const char *user, const char *token)
 	FILE *f;
 
 	notes_dir(dir, sizeof(dir));
-	if (stat(dir, &st) < 0 || st.st_uid != 0 || (st.st_mode & 077))
-		return FWD_NONE;	/* not the daemon's own */
+	if (stat(dir, &st) < 0 || st.st_uid != geteuid() || (st.st_mode & 077))
+		return FWD_NONE;	/* not the daemon's own (it and its sessions are root) */
 	d = opendir(dir);
 	while (d && (e = readdir(d))) {
 		if (strncmp(e->d_name, peer, plen) || e->d_name[plen] != '.' || strstr(e->d_name, ".new"))
@@ -1441,6 +1442,11 @@ static int notes_scan(const char *peer, const char *user, const char *token)
 		tok[0] = 0;
 		n = fgets(line, sizeof(line), f) ? sscanf(line, "%9s %39s %39s", state, who, tok) : 0;
 		fclose(f);
+		if (n >= 2 && !strcmp(state, "refused") && (!strcmp(who, user) || !strcmp(who, "-"))) {
+			if (best < FWD_REFUSED)
+				best = FWD_REFUSED;	/* refused before it said who, or as this user */
+			continue;
+		}
 		if (n < 2 || strcmp(who, user))
 			continue;
 		if (strcmp(state, "in")) {
@@ -1488,7 +1494,8 @@ int forward_token_use(const char *peer, const char *user, const char *token)
 /* Refused: tell the client (MSG) and the log (WHY); the client hangs up, or ping_tick() closes it. */
 static void login_refuse(struct ctl *k, const char *why, const char *msg)
 {
-	login_note(k, NULL);
+	/* for the console beside it, which waits for this login: there won't be one (FWD_REFUSED) */
+	login_note(k, "refused");
 	logmsg("%s: forward: refused: %s", k->peer, why);
 	ctl_send(k, "auth refused %s", msg);
 	k->login = LG_REFUSED;
@@ -1500,19 +1507,17 @@ static void login_password(struct ctl *k)
 	struct access_rule ur;
 	struct link_info li;
 	char why[400];
+	int ok;
 
 	if (!k->a.user[0]) {
 		login_refuse(k, "no user", "no user");
 		return;
 	}
-	if (!access_user_line(ACCESS_FILE, k->peer, k->a.user, &ur)) {
-		login_refuse(k, ur.why, "not allowed");
-		return;
-	}
-	/* sc and mitm, before a password crosses a link the user's line doesn't take */
+	/* the user's line, with its sc and mitm: before a password crosses a link the line doesn't take */
 	ctl_link(k, &li);
-	if (!access_link_ok(&ur, &li, why, sizeof(why))) {
-		login_refuse(k, why, "this user needs a better pairing from this device");
+	ok = access_forwarder(ACCESS_FILE, k->peer, k->a.user, &li, &ur);
+	if (ok <= 0) {
+		login_refuse(k, ur.why, ok ? "this user needs a better pairing from this device" : "not allowed");
 		return;
 	}
 	if (ur.key) {
@@ -1549,6 +1554,98 @@ static void logged_in(struct ctl *k, const char *how)
 	ctl_send(k, "auth ok");
 }
 
+/*
+ * Wrong passwords on the control channel, by device: a channel has PW_TRIES, but a device may open
+ * one channel after another, and several at once, and none of it passes through PAM, whose
+ * lockout would count them. So they are counted here: from the PW_FREEth wrong one on the device
+ * waits, longer each time, before a password of its is looked at again. One is checked at a time,
+ * and a check the client doesn't wait for (a wrong one takes its 3 s, so hanging up sooner would
+ * tell as much) counts as wrong. The right password of the user the wrong ones were for, or a
+ * quarter of an hour without a wrong one, and the count is gone: another user's right password
+ * doesn't buy more tries at this one's. A key login is never held up by this.
+ */
+#define PW_FREE		3
+#define PW_WAIT_MS	30000		/* doubled for each wrong one past PW_FREE, to PW_WAIT_MAX_MS */
+#define PW_WAIT_MAX_MS	600000
+#define PW_FORGET_MS	900000
+
+static struct pw_count {
+	char peer[18];
+	char user[33];	/* whom the wrong ones were for */
+	int others;	/* and for other users too */
+	int wrong;
+	long long last, until;
+} pw_counts[16];
+
+static struct pw_count *pw_count(const char *peer, int make)
+{
+	struct pw_count *c, *spare = &pw_counts[0];
+	long long now = now_ms();
+
+	for (c = pw_counts; c < pw_counts + sizeof(pw_counts) / sizeof(pw_counts[0]); c++) {
+		if (c->peer[0] && now - c->last >= PW_FORGET_MS)
+			c->peer[0] = 0;
+		if (c->peer[0] && !strcmp(c->peer, peer))
+			return c;
+		if (!c->peer[0] || (spare->peer[0] && c->last < spare->last))
+			spare = c;	/* a free one, or the one that has been quiet longest */
+	}
+	if (!make)
+		return NULL;
+	memset(spare, 0, sizeof(*spare));
+	snprintf(spare->peer, sizeof(spare->peer), "%s", peer);
+	return spare;
+}
+
+/* How long PEER still waits before a password of its is checked, in ms; 0: not at all. */
+static long long pw_wait(const char *peer)
+{
+	struct pw_count *c = pw_count(peer, 0);
+	long long left = c ? c->until - now_ms() : 0;
+
+	return left > 0 ? left : 0;
+}
+
+static void pw_wrong(const char *peer, const char *user)
+{
+	struct pw_count *c = pw_count(peer, 1);
+	long long wait = PW_WAIT_MS;
+	int i;
+
+	c->last = now_ms();
+	if (!c->wrong)
+		snprintf(c->user, sizeof(c->user), "%s", user);
+	else if (strcmp(c->user, user))
+		c->others = 1;
+	if (++c->wrong < PW_FREE)
+		return;
+	for (i = PW_FREE; i < c->wrong && wait < PW_WAIT_MAX_MS; i++)
+		wait *= 2;
+	if (wait > PW_WAIT_MAX_MS)
+		wait = PW_WAIT_MAX_MS;
+	c->until = c->last + wait;
+	logmsg("%s: forward: %d wrong passwords from this device: none is checked for %lld s", peer, c->wrong, wait / 1000);
+}
+
+static void pw_right(const char *peer, const char *user)
+{
+	struct pw_count *c = pw_count(peer, 0);
+
+	if (c && !c->others && !strcmp(c->user, user))
+		c->peer[0] = 0;
+}
+
+/* Is a password of PEER's being checked now, on a channel other than K? */
+static int pw_checking(const struct ctl *k)
+{
+	int i;
+
+	for (i = 0; i < CTL_MAX; i++)
+		if (&ctls[i] != k && ctls[i].used && ctls[i].login == LG_CHECKING && !strcmp(ctls[i].peer, k->peer))
+			return 1;
+	return 0;
+}
+
 /* The password check's answer (passwd.c): one byte, and why. */
 static void on_pw(int fd, short revents, void *ud)
 {
@@ -1564,10 +1661,13 @@ static void on_pw(int fd, short revents, void *ud)
 	k->pw_pid = 0;
 	buf[n > 0 ? n : 0] = 0;
 	if (n > 0 && buf[0] == '1') {
+		pw_right(k->peer, k->a.user);
 		logged_in(k, "with a password");
 		return;
 	}
 	logmsg("%s: forward: %s", k->peer, n > 1 ? buf + 1 : "the password check failed");
+	if (n > 0 && buf[0] == '0')
+		pw_wrong(k->peer, k->a.user);
 	if (++k->pw_tries >= PW_TRIES || (n > 0 && buf[0] == '-')) {
 		login_refuse(k, k->pw_tries >= PW_TRIES ? "3 wrong passwords" : "the password can't be checked",
 			     "wrong password");
@@ -1587,11 +1687,11 @@ static void login_key(struct ctl *k)
 
 	if (!ok)
 		snprintf(why, sizeof(why), "keys are off (--no-pubkey)");
-	else if (!(ok = access_user_line(ACCESS_FILE, k->peer, k->a.user, &ur)))
-		snprintf(why, sizeof(why), "%s", ur.why);
-	if (ok) {
+	else {
 		ctl_link(k, &li);
-		ok = access_link_ok(&ur, &li, why, sizeof(why));
+		ok = access_forwarder(ACCESS_FILE, k->peer, k->a.user, &li, &ur) > 0;
+		if (!ok)
+			snprintf(why, sizeof(why), "%s", ur.why);
 	}
 	if (ok)
 		ok = auth_key_allowed(&k->a, why, sizeof(why));
@@ -1700,6 +1800,18 @@ static void ctl_login(struct ctl *k, const char *line)
 				return;
 			}
 			pw[n] = 0;
+			if (pw_wait(k->peer) || pw_checking(k)) {
+				char why[100];
+
+				explicit_bzero(pw, sizeof(pw));
+				if (pw_wait(k->peer))
+					snprintf(why, sizeof(why), "too many wrong passwords from this device: try again in %lld s",
+						 (pw_wait(k->peer) + 999) / 1000);
+				else
+					snprintf(why, sizeof(why), "another password from this device is being checked: one at a time");
+				login_refuse(k, why, why);
+				return;
+			}
 			k->pw_pid = passwd_check_async(k->a.user, pw, &k->pw_fd);
 			explicit_bzero(pw, sizeof(pw));
 			if (k->pw_pid < 0) {
@@ -1801,11 +1913,14 @@ static void ctl_close(struct ctl *k)
 		ev_del(k->pw_fd);
 		close(k->pw_fd);
 		kill(k->pw_pid, SIGKILL);	/* serve's reap() collects it */
+		/* a check the client didn't wait for: a right password is answered at once, so this was
+		 * a wrong one, or a client finding that out without its 3 s and without being counted */
+		pw_wrong(k->peer, k->a.user);
+		k->pw_fd = -1;
 	}
 	if (k->counted)
 		peers_forward_closed(k->peer, k->le);
-	if (k->login != LG_START)
-		login_note(k, NULL);
+	login_note(k, NULL);
 	explicit_bzero(&k->a, sizeof(k->a));
 	k->used = 0;
 }
@@ -1820,6 +1935,19 @@ static void on_ctl_server(int fd, short revents, void *ud)
 	}
 }
 
+/*
+ * A channel that gets no slot here: said, in the protocol's words, before it is closed. A close
+ * without a word is what a box from before 0.7 does, and a client takes it for one. Not waited on.
+ */
+static void refuse_at_once(int sk, const char *why)
+{
+	char line[200];
+	int n = snprintf(line, sizeof(line), "auth refused %.150s\n", why);
+
+	if (n > 0 && send(sk, line, (size_t)n, MSG_DONTWAIT | MSG_NOSIGNAL) < 0) { }
+	close(sk);
+}
+
 static void on_accept(int fd, short revents, void *ud)
 {
 	int rfcomm = fd == lsk_rc, le = fd == lsk_le, i;
@@ -1827,7 +1955,7 @@ static void on_accept(int fd, short revents, void *ud)
 	bdaddr_t la, ra;
 	struct ctl *k = NULL;
 	char peer[18] = "?";
-	int sk;
+	int sk, waiting;
 
 	sk = accept4(fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
 	if (sk < 0) {
@@ -1842,12 +1970,20 @@ static void on_accept(int fd, short revents, void *ud)
 		close(sk);
 		return;
 	}
+	for (i = 0, waiting = 0; i < CTL_MAX; i++)
+		waiting += ctls[i].used && ctls[i].login != LG_IN && !strcmp(ctls[i].peer, peer);
+	if (waiting >= CTL_WAITING) {
+		/* its channels that haven't logged in yet: a few at once, so one device can't hold them all */
+		logmsg("%s: forward: refused: %d control channels of this device are still logging in", peer, waiting);
+		refuse_at_once(sk, "too many of this device's channels are logging in: try again in a moment");
+		return;
+	}
 	for (i = 0; i < CTL_MAX && !k; i++)
 		if (!ctls[i].used)
 			k = &ctls[i];
 	if (!k || peers_forward_open(peer, le, why, sizeof(why)) < 0) {
 		logmsg("%s: forward: refused: %s", peer, k ? why : "too many control channels");
-		close(sk);
+		refuse_at_once(sk, k ? why : "the box has too many control channels open");
 		return;
 	}
 	memset(k, 0, sizeof(*k));
@@ -1972,7 +2108,9 @@ static void ping_tick(void *ud)
 
 		if (!k->used)
 			continue;
-		if (now - k->heard >= DEAD_MS) {
+		/* a client signing with its agent (a confirmation, a key to touch) answers nothing
+		 * meanwhile, pings included: it has the challenge's own time */
+		if (now - k->heard >= DEAD_MS && !(k->a.challenged && now < k->a.deadline)) {
 			logmsg("%s: forward: control channel silent for %lld s: closed", k->peer, (now - k->heard) / 1000);
 			ctl_close(k);
 		} else if (k->login == LG_REFUSED ||
@@ -2483,6 +2621,8 @@ static void ctl_answer(struct ctl *k, const char *line)
 /* The control channel is gone: -N ends; next to a console, only the forwards do. */
 static void cc_up_now(void);
 
+static void pw_prompt_stop(void);
+
 static void cc_down(const char *why)
 {
 	int i;
@@ -2521,7 +2661,10 @@ static void cc_down(const char *why)
 			return;
 		}
 	}
+	pw_prompt_stop();	/* a password being asked for it: the terminal's echo back on, before anything exits */
 	say_client("control channel to %s: %s%s", box_name, why, with_console ? "; forwarding stopped" : "");
+	if (fl_state == FL_SENT)
+		fl_state = FL_FAILED;	/* its login won't end now: the console beside it doesn't wait for it */
 	for (i = 0; i < nrv; i++)
 		if (!rv[i].up) {	/* what -R asked for never came */
 			if (cc_up && fl_state != FL_FAILED)	/* a refused login has said why */
@@ -2566,6 +2709,11 @@ static void on_cc(int fd, short revents, void *ud)
 		if (fl_wanted && !fl_legacy) {
 			char msg[1100];
 
+			if (!fca.user[0]) {	/* the box asks nobody's name here: it has to be given */
+				fl_state = FL_SENT;
+				login_failed("not logged in: this account's name isn't one a box takes: name the box's user with -l USER");
+				return;
+			}
 			ca_first(&fca, msg, sizeof(msg));
 			/* rev=2: the box says how the link is protected first, and gives the login a token
 			 * for the console of this same btconsole */
@@ -2714,7 +2862,7 @@ static void login_failed(const char *why)
 /* The box's answer during the login. */
 /*
  * How the control channel's link is protected, before anything is signed or a password typed:
- * the box's report (NULL: a box from before 0.8 sent none) with what this end sees itself. Beside
+ * the box's report (NULL: a box from before 0.7.2 sent none) with what this end sees itself. Beside
  * a console only a warning: the console says the rest for its own link.
  */
 static void link_told(const char *report)
@@ -2788,22 +2936,27 @@ void forward_login(const char *user, int explicit, const char *identity, const c
 int forward_login_wait(long long ms, const struct console_io *io)
 {
 	long long end = now_ms() + ms;
+	int full = 0;	/* the console's output so far fills what is kept of it: the rest waits in the link */
 
 	while (fl_wanted && (fl_state == FL_SENT || (fl_state == FL_NONE && !fl_legacy && cc.used && !cc_up)) &&
 	       now_ms() < end) {
 		struct pollfd p[385];
-		int timeout = (int)(end - now_ms()), n, more = io && io->pending && io->pending(io->ud);
+		int timeout = (int)(end - now_ms()), n, r, more = io && !full && io->pending && io->pending(io->ud);
 
 		if (more)
 			timeout = 0;
 		n = ev_fill(p + 1, 384, &timeout);
-		p[0] = (struct pollfd){ .fd = io ? io->fd : -1, .events = POLLIN };
+		p[0] = (struct pollfd){ .fd = io && !full ? io->fd : -1, .events = POLLIN };
 		if (poll(p, n + 1, timeout) < 0 && errno != EINTR)
 			break;
 		ev_dispatch(p + 1, n);
 		/* the console beside it: its own login goes on (its output waits for console_loop) */
-		if (io && (more || (p[0].revents & (POLLIN | POLLHUP | POLLERR))) && console_prefetch(io) < 0)
-			break;
+		if (io && !full && (more || (p[0].revents & (POLLIN | POLLHUP | POLLERR)))) {
+			r = console_prefetch(io);
+			if (r < 0)
+				break;
+			full = r > 0;	/* and then not polled for: it would be readable for good */
+		}
 	}
 	pw_prompt_stop();	/* out of time: the console's raw mode next */
 	return fl_state == FL_IN || fl_state == FL_NONE ? 0 : -1;

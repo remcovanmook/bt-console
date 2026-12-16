@@ -737,8 +737,21 @@ static int le_done(const struct target *t, struct le *l, int e, int probe, int m
 	l->g.pace_ms = t->pace_ms;
 	l->phase = LE_CHANNEL;
 	trace(t, "le: connected, reading its services");
-	if (t->encrypt && gatt_encrypt(&l->g) < 0)
-		fprintf(stderr, "btconsole: --encrypt: %s\r\n", strerror(errno));
+	/*
+	 * An ATT channel opens on a link nobody has asked to encrypt. A box asks itself, and so the
+	 * link gets encrypted on the way; a device in a box's place wouldn't ask. So for a box this
+	 * client knows (box=btconsole), and with --encrypt, it is asked for here, and not having it
+	 * is the end of this way in: no session in the clear where an encrypted one was meant.
+	 */
+	if ((t->encrypt || t->h.box) && gatt_encrypt(&l->g) < 0) {
+		char e[280];
+
+		snprintf(e, sizeof(e), "the link can't be encrypted (%s)%s", strerror(errno),
+			 t->encrypt ? "" : ": is this still paired with the box? (a serial adapter, not a btconsole box: "
+					   "take box=btconsole out of its line in the hosts file)");
+		le_fail(t, l, EPROTO, e);
+		return -1;
+	}
 	if (!(modes & ONLY(L2CAP)))
 		w.no_channel = 1;
 	w.probe = probe || !(modes & ONLY(GATT));
@@ -756,6 +769,15 @@ static int le_done(const struct target *t, struct le *l, int e, int probe, int m
 		snprintf(l->why, sizeof(l->why), "its L2CAP channel (PSM 0x%02x) doesn't open: %s", l->g.psm,
 			 strerror(-l->fd));
 		l->fd = -1;
+		if (!w.probe) {
+			/* the service after all, and so subscribed to: gatt_setup() stopped at the PSM */
+			w.no_channel = 1;
+			l->g.psm = 0;
+			if (gatt_setup(&l->g, &w) < 0) {
+				le_fail(t, l, EPROTO, l->g.err);
+				return -1;
+			}
+		}
 	}
 	if (w.probe) {
 		l->phase = LE_SERVICE;	/* there, if nothing else answers */
@@ -1055,6 +1077,15 @@ static void console_login(struct target *t, struct conn *c, int forwards)
 		return;
 	if (c->how == GATT && strcmp(c->g.profile, BLE_SERVE_PROFILE))
 		return;		/* a serial adapter's profile */
+	/*
+	 * Through the service the kernel wasn't asked for an encrypted link when it connected, as it
+	 * was for the two streams: no user name, key or signature over one that isn't, where whoever
+	 * answers at the box's address could pass them on to the box.
+	 */
+	if (c->how == GATT && !gatt_encrypted(&c->g) && gatt_encrypt(&c->g) < 0) {
+		fprintf(stderr, "[btconsole] no key login: the link isn't encrypted (%s)\r\n", strerror(errno));
+		return;
+	}
 	ca_init(&ca, user, explicit, t->h.classic, t->le, "console", login_identity(t));
 	ca_first(&ca, msg, sizeof(msg));
 	n = snprintf(osc, sizeof(osc), AUTH_OSC "%s%s\a", msg, forwards ? " forward=1" : "");
@@ -1272,6 +1303,7 @@ static int ping_once(struct target *t, int modes, long long *connect_ms)
 			close(c.g.fd);
 			if ((why = strstr(line, "btconsole: refused: "))) {
 				why[strcspn(why, "\r\n")] = 0;
+				text_clean(why);	/* from whatever answered, paired or not */
 				printf("  %s\n", why);
 			} else {
 				printf("  the box closed the connection without a pong\n");

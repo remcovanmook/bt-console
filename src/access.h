@@ -73,6 +73,26 @@ int access_user_ok(const struct access_rule *r, const char *user);
 /* Whether a link as LI says is good enough for R. 0: no, WHY says what it lacks. */
 int access_link_ok(const struct access_rule *r, const struct link_info *li, char *why, size_t len);
 
+/*
+ * May USER log in on PEER's console over a link as LI says? The one question every way into a
+ * console asks (the name prompt, a key, the forwards' token, a user the client names): the user's
+ * own line, and what that line asks of the link. 1: yes, R is the line; 0: no line lets USER in;
+ * -1: the line does, but not over this link. R->why says why not.
+ */
+int access_console(const char *file, const char *peer, const char *user, const struct link_info *li,
+		   struct access_rule *r);
+
+/*
+ * Before a name is known: is there a user at all that PEER's lines would give a console over a link
+ * as LI says? 0: none of its lines takes this link (WHY says what the first of them lacks), so there
+ * is nobody to ask a name of.
+ */
+int access_console_any(const char *file, const char *peer, const struct link_info *li, char *why, size_t len);
+
+/* The same for the forwarding login, where a line without a console counts too (access_user_line()). */
+int access_forwarder(const char *file, const char *peer, const char *user, const struct link_info *li,
+		     struct access_rule *r);
+
 /* A user name we hand to login(1): letters, digits, . _ - (not first), and a final $. */
 int access_valid_user(const char *s);
 

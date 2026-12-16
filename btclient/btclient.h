@@ -53,6 +53,15 @@ void own_leave(void);
 int own_pair(const bdaddr_t *peer, int type, int number);
 int own_channel(void);
 /*
+ * After own_setup() said OWN_OURS: the keys stored for PEER, in STORE (NULL: btshare's) or in
+ * bluetoothd's directory: OWN_KEY_* bits, 0: none; -1: the key files aren't ours to read (a member
+ * of btshare's group, not root). A link on a bearer without a key would be paired for on the spot,
+ * with whatever answers at the address.
+ */
+#define OWN_KEY_CLASSIC	1
+#define OWN_KEY_LE	2
+int own_knows(const bdaddr_t *peer, const char *store);
+/*
  * After own_setup() said OWN_OURS: scan for btconsole boxes for a few seconds. With NAME NULL,
  * list them on stdout (0). Else find the box with that name, or with a part of it that only one
  * box has: 0 and its address and address type, or -1 (said why).

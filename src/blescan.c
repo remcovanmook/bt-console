@@ -14,6 +14,7 @@
 
 #include "ble.h"
 #include "sdbus.h"
+#include "util.h"
 
 #define MAX_ADAPTERS 8
 
@@ -55,10 +56,15 @@ static int read_device(sd_bus_message *m, struct found *f)
 			f->d.random = !strcmp(s, "random");
 			f->le = 1;
 		} else if (!strcmp(key, "Alias") && sd_bus_message_read(m, "v", "s", &s) >= 0) {
-			if (!f->d.name[0])
+			/* what a device calls itself, from anyone in range: for a terminal, so cleaned */
+			if (!f->d.name[0]) {
 				snprintf(f->d.name, sizeof(f->d.name), "%s", s);
-		} else if (!strcmp(key, "Name") && sd_bus_message_read(m, "v", "s", &s) >= 0)
+				text_clean(f->d.name);
+			}
+		} else if (!strcmp(key, "Name") && sd_bus_message_read(m, "v", "s", &s) >= 0) {
 			snprintf(f->d.name, sizeof(f->d.name), "%s", s);
+			text_clean(f->d.name);
+		}
 		else if (!strcmp(key, "Adapter") && sd_bus_message_read(m, "v", "o", &s) >= 0)
 			snprintf(f->adapter, sizeof(f->adapter), "%s", s);
 		else if (!strcmp(key, "Connected") && sd_bus_message_read(m, "v", "b", &b) >= 0)

@@ -16,6 +16,7 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <string.h>
 #include <time.h>
@@ -244,6 +245,53 @@ int own_pair(const bdaddr_t *peer, int type, int number)
 		return -1;
 	}
 	return 0;
+}
+
+/* The key groups in <DIR>/<adapter>/<PEER>/info: OWN_KEY_* bits, 0: no such file, -1: not ours to read. */
+static int keys_in(const char *dir, const char *peer)
+{
+	char path[256], text[4096];
+	const char *adapter = bts_adapter(joined);
+	size_t dl = strlen(dir), al = adapter ? strlen(adapter) : 0;
+	ssize_t n;
+	int fd, have = 0;
+
+	if (!al || dl + al + 17 + 8 > sizeof(path))
+		return 0;
+	memcpy(path, dir, dl);
+	path[dl] = '/';
+	memcpy(path + dl + 1, adapter, al);
+	path[dl + 1 + al] = '/';
+	memcpy(path + dl + 2 + al, peer, 17);
+	memcpy(path + dl + 2 + al + 17, "/info", 6);
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return errno == EACCES ? -1 : 0;
+	n = read(fd, text, sizeof(text) - 1);
+	close(fd);
+	if (n <= 0)
+		return 0;
+	text[n] = 0;
+	if (strstr(text, "[LinkKey]"))
+		have |= OWN_KEY_CLASSIC;
+	if (strstr(text, "LongTermKey]"))	/* also Peripheral- and, older, SlaveLongTermKey */
+		have |= OWN_KEY_LE;
+	return have;
+}
+
+int own_knows(const bdaddr_t *peer, const char *store)
+{
+	char address[18];
+	int ours, theirs;
+
+	if (!joined)
+		return -1;
+	*put_addr(address, peer->b) = 0;
+	ours = keys_in(store ? store : DEFAULT_STORE, address);
+	theirs = keys_in("/var/lib/bluetooth", address);	/* btshare loads bluetoothd's too */
+	if (ours < 0 || theirs < 0)
+		return ours > 0 ? ours : theirs > 0 ? theirs : -1;
+	return ours ? ours : theirs;	/* as btshare loads them: a device's keys from the first directory that has it */
 }
 
 int own_channel(void)

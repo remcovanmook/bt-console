@@ -91,6 +91,8 @@ int ble_connect_finish(int fd);
 int gatt_setup(struct gatt *g, const struct gatt_want *want);
 /* Ask for an encrypted link, which pairs if the two aren't yet. 0 or -1. */
 int gatt_encrypt(struct gatt *g);
+/* Is the link encrypted, as the kernel has it (the link's own level, not what was asked for)? */
+int gatt_encrypted(const struct gatt *g);
 int gatt_send(struct gatt *g, const void *buf, size_t len);
 /* > 0: data; 0: nothing this time; < 0: disconnected. Doesn't block. */
 ssize_t gatt_recv(struct gatt *g, void *buf, size_t len);

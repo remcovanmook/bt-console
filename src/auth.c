@@ -21,6 +21,7 @@ int auth_offer(struct auth *a, const char *msg, char *why, size_t len)
 	a->haskey = 0;
 	if (auth_field(msg, "user", user, sizeof(user))) {
 		if (!access_valid_user(user)) {
+			text_clean(user);	/* the peer's bytes, for the log */
 			snprintf(why, len, "not a user name (\"%.32s\")", user);
 			return -1;
 		}

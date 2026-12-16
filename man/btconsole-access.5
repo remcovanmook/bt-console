@@ -53,11 +53,16 @@ for every device without lines of its own.
 .It Ql *
 Anyone: the system's usual login, as without the file.
 .It Ar name , Ns Ar name ...
-Only these: btconsole asks the user name and hands only an allowed one to
-.Xr login 1 .
-A name that isn't allowed gets
+Only these: btconsole asks the user name and the password, and starts
+.Xr login 1
+for a user who is logged in, since
+.Xr login 1
+would ask for another name after a wrong password.
+A name that isn't allowed is asked a password too and gets
 .Ql Login incorrect ,
 as a wrong password does; the log says which it was.
+The password is checked against the system's password file, not by PAM's
+authentication modules; wrong ones are counted by device.
 .It Ar name
 One name: that user, with no name prompt (where it is the device's only line
 that lets someone in).

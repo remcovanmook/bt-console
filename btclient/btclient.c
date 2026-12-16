@@ -11,7 +11,8 @@
  * an ssh key. It has no hosts file, no BLE serial adapters, no port forwarding and no ping:
  * btconsole has those.
  *
- * Both sockets ask the kernel for an encrypted link, which needs the key of a pairing. Where
+ * Every link is one the kernel was asked to encrypt, the GATT service's too, which needs the key of
+ * a pairing: where btclient looks after the adapter it connects only to a box it has a key for. Where
  * bluetoothd or btconsole serve runs, the kernel has it from them. Where neither runs, btclient
  * loads the stored keys itself, and scans (-S) and pairs (-P): own.c.
  *
@@ -240,8 +241,9 @@ static int start(const struct target *t, int how)
 		fd = socket(AF_BLUETOOTH, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, BTPROTO_RFCOMM);
 		if (fd < 0)
 			return -errno;
-		setsockopt(fd, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec));
-		if (!bacmp(&t->src, &bt_addr_any) || bind(fd, (struct sockaddr *)&a, sizeof(a)) == 0) {
+		/* no encryption asked for, no connect: a socket that can't be told isn't used without */
+		if (setsockopt(fd, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec)) == 0 &&
+		    (!bacmp(&t->src, &bt_addr_any) || bind(fd, (struct sockaddr *)&a, sizeof(a)) == 0)) {
 			a.rc_bdaddr = t->addr;
 			a.rc_channel = (uint8_t)t->channel;
 			if (connect(fd, (struct sockaddr *)&a, sizeof(a)) == 0 || errno == EINPROGRESS)
@@ -255,8 +257,8 @@ static int start(const struct target *t, int how)
 		if (fd < 0)
 			return -errno;
 		/* bound to an LE address type: that is what makes the connect an LE one */
-		if (bind(fd, (struct sockaddr *)&a, sizeof(a)) == 0) {
-			setsockopt(fd, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec));
+		if (bind(fd, (struct sockaddr *)&a, sizeof(a)) == 0 &&
+		    setsockopt(fd, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec)) == 0) {
 			a.l2_psm = htole16((uint16_t)t->psm);
 			a.l2_bdaddr = t->addr;
 			a.l2_bdaddr_type = t->random ? BDADDR_LE_RANDOM : BDADDR_LE_PUBLIC;
@@ -466,6 +468,7 @@ struct osc {
 	size_t len;
 	char msg[200];
 	int fd;		/* where an answer goes */
+	int reported;	/* the box's link report came */
 };
 
 /* The value of KEY= in the report S, or NULL. */
@@ -532,8 +535,10 @@ static size_t osc_feed(struct osc *o, const char *in, size_t n, char *out)
 			}
 			o->msg[o->len] = 0;
 			o->in = 0;
-			if (!strncmp(o->msg, "link ", 5))
+			if (!strncmp(o->msg, "link ", 5)) {
+				o->reported = 1;
 				link_report(o->msg + 5);
+			}
 #ifdef BTCLIENT_KEYS
 			else if (!strncmp(o->msg, "auth ", 5))
 				auth_message(o->fd, o->msg + 5);
@@ -642,6 +647,14 @@ static int session(int fd, int how)
 			if (n > 0) {
 				received = 1;
 				k = osc_feed(&osc, buf, (size_t)n, mid);
+				if (k && !osc.reported) {
+					/* a box says how the link is protected before anything else: this one didn't
+					 * (one run with --no-winsize doesn't either; its refusal of a session isn't a session) */
+					osc.reported = 1;
+					if (k < 20 || memcmp(mid, "\r\nbtconsole: refused", 20))
+						say("\r\n[btclient] WARNING: the box didn't say how this link is protected. "
+						    "Think before typing a password.\r\n\r\n", NULL);
+				}
 				k = csi_feed(&scan, (uint8_t *)mid, k, obuf, on_csi, &s);
 				write_full(STDOUT_FILENO, obuf, k);
 			}
@@ -735,6 +748,25 @@ static int service(const struct target *t, const char *who, int *err)
 		return -1;
 	}
 	gatt.fd = att;
+	/*
+	 * An ATT channel opens on a link that isn't encrypted, and a box asks for encryption itself; a
+	 * device that only says it is the box wouldn't. So ask here, as the two streams do, before a
+	 * login prompt can cross it.
+	 */
+	if (gatt_encrypt(&gatt) < 0) {
+		struct bt_security sec = { 0 };
+		socklen_t len = sizeof(sec);
+		int e = errno;
+
+		/* EINVAL is also the kernel's answer when the link is encrypted already (the channel that
+		 * was tried first saw to it): then the link's own level says so, and nothing else will do */
+		if (e != EINVAL || getsockopt(att, SOL_BLUETOOTH, BT_SECURITY, &sec, &len) < 0 ||
+		    sec.level < BT_SECURITY_MEDIUM) {
+			*err = e;
+			close(att);
+			return -1;
+		}
+	}
 	ok = gatt_setup(&gatt, &want) == 0;
 	if (ok && gatt.psm) {	/* found, and nothing subscribed to yet */
 		if (gatt.psm != (unsigned)t->psm && (fd = le_connect(t, gatt.psm)) >= 0) {
@@ -918,6 +950,23 @@ int main(int argc, char **argv)
 #ifndef BTCLIENT_NO_OWN
 	fd = own_channel();	/* the channel that came with a pairing */
 	how = modes == 1 << RF ? RF : LE;
+	/*
+	 * No key for this box, and the kernel would pair with whatever answers at its address, with no
+	 * word here: the box itself refuses that outside pairing mode, a device in its place doesn't.
+	 * And only over the kinds of link there is a key for: the other would be paired for the same way.
+	 */
+	if (fd < 0 && own == OWN_OURS) {
+		int have = own_knows(&t.addr, store);
+
+		if (have >= 0)
+			modes &= (have & OWN_KEY_LE ? 1 << LE : 0) | (have & OWN_KEY_CLASSIC ? 1 << RF : 0);
+		if (!modes) {
+			say("btclient: no pairing with ", who, have ? " for that kind of link" : "",
+			    " is stored here: pair first (btclient -P ", who, ", with the box in pairing mode)\n", NULL);
+			own_leave();
+			return 1;
+		}
+	}
 	own_leave();
 	if (fd < 0)
 #endif

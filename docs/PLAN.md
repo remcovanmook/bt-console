@@ -7,7 +7,7 @@ Work that is designed but not built. [DESIGN.md](DESIGN.md) describes what is.
 **Status:** `btconsole NAME` connects over RFCOMM or Bluetooth LE on Linux, macOS and Windows ([DESIGN.md](DESIGN.md#the-console-over-ble)). Still to come:
 
 - **Only transports that are paired should race.** An attempt on a transport that isn't paired yet can make the OS ask to pair. Linux can't tell from bluetoothd which transport a device is bonded over (without the experimental bearer interfaces), so its client races any box with a public address over both.
-- **The same box over both on macOS:** CoreBluetooth gives no LE address, so the client finds the box's LE side by its name. From 0.8 the box says its address in the pong and the link report (`addr=`), and the client checks it against the address it has, and keeps it as the box's classic address when a paired device has it. Still to come: finding the LE side by that address rather than by the name, which needs a first connection to hear it.
+- **The same box over both on macOS:** CoreBluetooth gives no LE address, so the client finds the box's LE side by its name. From 0.7.2 the box says its address in the pong and the link report (`addr=`), and the client checks it against the address it has, and keeps it as the box's classic address when a paired device has it. Still to come: finding the LE side by that address rather than by the name, which needs a first connection to hear it.
 
 ## Port forwarding: the rest
 

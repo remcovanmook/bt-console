@@ -101,6 +101,12 @@ void ble_status(say_fn say, void *ud);
  * nothing for the adapter (btconsole in a container), bluetoothd itself (bluez_bonded()).
  */
 int bonded_key(const bdaddr_t *local, const char *peer, int le);
+/*
+ * PEER's address was used in a pairing that wasn't its own, which is being undone: for MS no key
+ * counts as its bond, on either backend, so that nothing starts as that device meanwhile.
+ */
+void bond_block(const char *peer, int ms);
+int bond_blocked(const char *peer);
 
 /* ---- the bluetoothd backend (bluez.c) ---- */
 
@@ -121,6 +127,13 @@ int bluez_remove(const char *peer);
 void bluez_link_up(int index, const char *addr, enum bearer b, int central);
 void bluez_link_down(const char *addr, enum bearer b);
 void bluez_auth_failed(int index, const char *addr, int status);
+/*
+ * links.c saw the kernel announce, on adapter hciINDEX, something a pairing brings for ADDR: WHAT
+ * ("a classic key", "an LE key", "an identity"), to be kept or not.
+ */
+void bluez_new_key(int index, const char *addr, const char *what);
+/* devices.c: bonded devices, each with its adapter's object path; the count, or -1. Weak: not in every program. */
+int bonded_on(char addrs[][18], char adapters[][64], int max) __attribute__((weak));
 
 /* ---- the own backend (own.c; the rest is in own.h) ---- */
 

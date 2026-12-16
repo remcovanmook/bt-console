@@ -14,11 +14,16 @@
 
 #include "auth.h"
 #include "crypt.h"
+#include "enrol.h"
 #include "passwd.h"
 #include "pubkey.h"
 #include "sshkey.h"
 #include "util.h"
 #include "vendor/monocypher/monocypher-ed25519.h"
+
+#ifndef STATE_DIR
+#define STATE_DIR "tests/tries-test.d"
+#endif
 
 static int fails, checks;
 
@@ -219,6 +224,67 @@ static void test_auth(void)
 	CHECK(auth_check(&a, "console", "AA:BB:CC:DD:EE:FF", sig, why, sizeof(why)) == 0 && strstr(why, "after"), "too late");
 }
 
+/* Wrong secrets, counted by device over its sessions (enrol.h); the state directory is tests/tries-test.d. */
+static void test_tries(void)
+{
+	static const char dev[] = "AA:BB:CC:DD:EE:01", other[] = "AA:BB:CC:DD:EE:02";
+
+	if (system("rm -rf '" STATE_DIR "'")) { }
+	CHECK(tries_wait("password", dev) == 0, "tries: nothing counted yet");
+	tries_wrong("password", dev, "kim");
+	tries_wrong("password", dev, "kim");
+	CHECK(tries_wait("password", dev) == 0, "tries: two wrong ones, no wait");
+	tries_wrong("password", dev, "kim");
+	CHECK(tries_wait("password", dev) > 25 && tries_wait("password", dev) <= 30, "tries: the third, 30 s (%ld)",
+	      tries_wait("password", dev));
+	CHECK(tries_wait("passkey", dev) == 0 && tries_wait("password", other) == 0,
+	      "tries: by kind and by device");
+	tries_wrong("password", dev, "kim");
+	CHECK(tries_wait("password", dev) > 55 && tries_wait("password", dev) <= 60, "tries: the fourth, twice as long (%ld)",
+	      tries_wait("password", dev));
+	{
+		int i;
+
+		for (i = 0; i < 20; i++)
+			tries_wrong("password", dev, "kim");
+	}
+	CHECK(tries_wait("password", dev) > 590 && tries_wait("password", dev) <= 600, "tries: ten minutes at most (%ld)",
+	      tries_wait("password", dev));
+	tries_right("password", dev, "kim");
+	CHECK(tries_wait("password", dev) == 0, "tries: a right one, and the count is gone");
+	/* another user's right password doesn't forgive the wrong ones for this one */
+	tries_wrong("password", dev, "root");
+	tries_wrong("password", dev, "root");
+	tries_right("password", dev, "kim");
+	tries_wrong("password", dev, "root");
+	CHECK(tries_wait("password", dev) > 0, "tries: kim's right password doesn't clear the count of root's wrong ones");
+	tries_right("password", dev, "root");
+	CHECK(tries_wait("password", dev) == 0, "tries: root's own does");
+	tries_wrong("password", dev, "root");
+	tries_wrong("password", dev, "kim");
+	tries_wrong("password", dev, "root");
+	tries_right("password", dev, "root");
+	CHECK(tries_wait("password", dev) > 0, "tries: wrong ones for two users: neither's right password clears them");
+	tries_right("password", dev, "root");
+	if (system("rm -rf '" STATE_DIR "'")) { }
+	/* a record from a clock that has since gone back doesn't count */
+	{
+		FILE *f;
+
+		tries_wrong("password", dev, "kim");	/* makes the directory */
+		f = fopen(STATE_DIR "/tries/password.AA-BB-CC-DD-EE-01", "w");
+		if (f) {
+			fprintf(f, "9 %lld %lld 0 kim\n", (long long)time(NULL) + 86400, (long long)time(NULL) + 86400 + 600);
+			fclose(f);
+		}
+		CHECK(f && tries_wait("password", dev) == 0, "tries: a wait written by a clock a day ahead isn't kept");
+	}
+	/* what a device is called stays a file name inside the directory */
+	CHECK(tries_wrong("passkey", "../../etc/x", "-") == 0 && access(STATE_DIR "/tries/passkey.------e-c--", F_OK) == 0 &&
+	      access("tests/etc", F_OK) != 0, "tries: a device's name stays inside the directory");
+	if (system("rm -rf '" STATE_DIR "'")) { }
+}
+
 int main(void)
 {
 	char cmd[128];
@@ -229,6 +295,7 @@ int main(void)
 	test_shadow();
 	test_authorized_keys();
 	test_auth();
+	test_tries();
 	snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
 	if (system(cmd)) { }
 	printf("login-test: %d checks, %d failed\n", checks, fails);
