@@ -6,15 +6,17 @@
  *   btclient -P [options] ADDRESS|NAME       pair with the box first
  *   btclient -S                              list the boxes in range
  *
- * It reaches a btconsole serve box by address, over the box's L2CAP channel (Bluetooth LE) or
- * RFCOMM, whichever opens first, and relays this terminal. What it leaves to btconsole: names, the
- * hosts file, scans, the GATT service and BLE serial adapters, key logins, port forwarding, ping.
- * The box's login prompt asks who is there.
+ * It connects to a btconsole serve box by address, over the box's L2CAP channel (Bluetooth LE),
+ * RFCOMM or the GATT service, and relays this terminal. With the Makefile's KEYS it logs in with
+ * an ssh key. It has no hosts file, no BLE serial adapters, no port forwarding and no ping:
+ * btconsole has those.
  *
- * The console's own code uses no stdio; what it shares with btconsole does (the Makefile's GATT
- * and KEYS), with printf.c in place of the C library's. Both sockets ask for an encrypted link, which the kernel sees to
- * before anything is sent, with the key of the pairing: from bluetoothd or btconsole serve where
- * one of them runs, and where neither does from btclient itself (own.c), which then also pairs (-P).
+ * Both sockets ask the kernel for an encrypted link, which needs the key of a pairing. Where
+ * bluetoothd or btconsole serve runs, the kernel has it from them. Where neither runs, btclient
+ * loads the stored keys itself, and scans (-S) and pairs (-P): own.c.
+ *
+ * The code in this file uses no stdio. The GATT client and the key login are btconsole's sources
+ * and do; printf.c stands in for the C library's printf there.
  */
 #define _GNU_SOURCE
 #include <errno.h>
