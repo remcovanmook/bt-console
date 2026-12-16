@@ -1289,10 +1289,33 @@ int fwd_start(BTH_ADDR address, const char *name, int channel, int console)
 	return 0;
 }
 
+/*
+ * Ctrl-C with -N. Not left to the default, which ends the process the long way (every library told,
+ * with threads of ours inside Winsock's Bluetooth calls): seen not to end. Nothing of the console's
+ * was changed here, so there is nothing to put back: the process is ended at once, and Windows
+ * closes the channels.
+ */
+static BOOL WINAPI main_ctrl(DWORD type)
+{
+	(void)type;
+	if (client_verbose)
+		say("interrupted");
+	fflush(stderr);
+	TerminateProcess(GetCurrentProcess(), 0);
+	return TRUE;
+}
+
 int fwd_main(BTH_ADDR address, const char *name, int channel, struct fwd_listener *ls, int n)
 {
+	HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+	DWORD mode;
+
 	if (fwd_listen(ls, n) || fwd_start(address, name, channel, 0))
 		return 1;
+	/* a console left without input processing (a program before this one) gives no Ctrl-C at all */
+	if (GetConsoleMode(in, &mode) && !(mode & ENABLE_PROCESSED_INPUT))
+		SetConsoleMode(in, mode | ENABLE_PROCESSED_INPUT);
+	SetConsoleCtrlHandler(main_ctrl, TRUE);
 	fwd_announce(name, 1);
 	if (client_verbose)
 		say("forwarding until interrupted (Ctrl-C)%s", n ? "; the box's access list says which ports -L may reach" : "");
