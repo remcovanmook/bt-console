@@ -5,7 +5,7 @@
 #   btclient/cross-build.sh [NAME ...]      default: all of them
 #   ZIG="python3 -m ziglang" btclient/cross-build.sh riscv32
 #   GATT= KEYS= OWN= ...                    without those (the Makefile says what they are)
-#   BTSHARE=/path/to/btshare ...            where btshare's sources are (default: next to this checkout)
+#   BTSHARE=/path/to/btshare ...            a checkout of btshare to use (default: fetched, btshare.sh)
 #
 # riscv32 is RV32IMAC with the soft-float ABI, which every 32-bit RISC-V Linux runs, with or
 # without an FPU. The rest are the baselines tools/cross-build.sh builds btconsole for.

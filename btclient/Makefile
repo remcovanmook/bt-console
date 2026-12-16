@@ -4,7 +4,7 @@
 #   make                 static, with the C library CC brings (small with musl, large with glibc)
 #   make GATT= KEYS=     without the GATT service as a fallback, without logins with an ssh key
 #   make OWN=            without own.c and btshare: only for machines where bluetoothd always runs
-#   make BTSHARE=DIR     where btshare's sources are (default: next to this checkout)
+#   make BTSHARE=DIR     a checkout of btshare to use (default: btshare-src here, fetched by btshare.sh)
 #   make HARDEN=1        the stack protector, as btconsole's release builds have
 #   ./cross-build.sh     for a list of targets, with zig
 # btclient's own version, from its own tags: btclient-vX.Y.Z (release.sh)
@@ -20,9 +20,10 @@ HDRS    := btclient.h $(wildcard ../src/*.h)
 
 # The adapter itself, where no bluetoothd and no btconsole serve has it (own.c): keys, power,
 # scanning and pairing, through btshare, the library for programs that share an adapter. Its
-# sources are taken from BTSHARE, and only the parts btclient uses.
+# sources are in BTSHARE, fetched at a fixed commit if they are not there (btshare.sh), and only
+# the parts btclient uses are compiled.
 OWN     ?= 1
-BTSHARE ?= ../../btshare
+BTSHARE ?= btshare-src
 ifneq ($(OWN),)
 SRCS    += own.c
 BTS     := claim mgmt addr keys join item scan channel pairing helper
@@ -79,7 +80,12 @@ obj/printf.o: printf.c Makefile
 	@mkdir -p obj
 	$(CC) $(CPPFLAGS) $(CFLAGS) -fno-builtin -U_FORTIFY_SOURCE -c -o $@ $<
 
-# btshare's sources, under names of their own: btconsole has a pairing.c too
+# btshare's sources: fetched once, and compiled under names of their own (btconsole has a pairing.c too)
+$(BTSHARE)/include/btshare.h:
+	./btshare.sh $(BTSHARE)
+$(patsubst %,$(BTSHARE)/src/%.c,$(BTS)): $(BTSHARE)/include/btshare.h ;
+obj/own.o: $(BTSHARE)/include/btshare.h
+
 obj/bts_%.o: $(BTSHARE)/src/%.c $(wildcard $(BTSHARE)/src/*.h $(BTSHARE)/include/*.h) Makefile
 	@mkdir -p obj
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<

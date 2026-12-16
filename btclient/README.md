@@ -130,7 +130,7 @@ make OWN=            # leave out joining, scanning and pairing (own.c and btshar
 ZIG="python3 -m ziglang" ./cross-build.sh riscv32 aarch64
 ```
 
-The default build needs the sources of btshare. They are taken from `BTSHARE`, which defaults to a `btshare` directory next to the bt-console checkout: `make BTSHARE=/path/to/btshare`. Only the parts of the library that btclient uses are compiled in. `HELPER` is the path where btshare's helper is installed, `/usr/libexec/btshare-helper` by default.
+The default build needs the sources of btshare. `btshare.sh` fetches them with git, at a fixed commit, into `btshare-src` the first time. To use a checkout of your own: `make BTSHARE=/path/to/btshare`. Only the parts of the library that btclient uses are compiled in. `HELPER` is the path where btshare's helper is installed, `/usr/libexec/btshare-helper` by default.
 
 A build against musl is about 110 KB. A build against glibc is about 1 MB.
 
