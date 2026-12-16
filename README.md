@@ -415,7 +415,19 @@ It uses one adapter: `hci0`, unless `adapter` says otherwise. It offers no audio
 When bluetoothd starts or stops while btconsole runs, btconsole stops, and the init system starts it again on the other backend. A box that changes over keeps the pairings that were made under bluetoothd. Two things do not carry over:
 
 - A device that was paired without bluetoothd is not known to bluetoothd: pair it again there.
-- A Mac that knew the box while bluetoothd ran it asks for services that only bluetoothd offers, and does not connect over RFCOMM until it has forgotten the box and paired again.
+- A Mac that knew the box while bluetoothd ran it has to pair again, as described below.
+
+### Upgrading a box that ran without bluetoothd
+
+Up to version 0.7 a box without bluetoothd ran the own backend. After the upgrade it runs the share backend, and its stored pairings are still there. A Linux client connects as before.
+
+**A Mac has to pair again.** macOS remembers where it found the console's service on the box, and the share backend has it in another place. The Mac then fails over Bluetooth LE with "The handle is invalid", and does not connect over RFCOMM either. The same goes for a Mac that knew the box while bluetoothd ran it. To [start over](docs/PAIRING.md#starting-over):
+
+1. On the box: `sudo btconsole devices remove NAME`.
+2. On the Mac: System Settings → Bluetooth → ⓘ → Forget This Device.
+3. On the box: `sudo btconsole pairing --now`, and on the Mac: `btconsole NAME`.
+
+A box that should not change yet can stay on the own backend with `backend own` in `/etc/btconsole/btconsole.conf`.
 
 `--backend own` is the daemon's earlier way without bluetoothd: it owns the controller alone, lays out its GATT server as bluetoothd does, and can take over from bluetoothd and back without any re-pairing. It is still there for a box that needs that.
 

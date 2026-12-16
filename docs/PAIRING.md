@@ -115,6 +115,7 @@ For a device in the wrong state, or one the box forgot:
 | macOS: no pairing dialog, and the connection fails | macOS says it's paired, so the client went over RFCOMM or the channel | forget the box on the Mac, then `btconsole NAME` during pairing mode |
 | RFCOMM works, LE is refused | paired over Classic only | start over |
 | It worked, then nothing does, and the box no longer lists the device | an LE link from a device paired over Classic only dropped, and bluetoothd forgot it | start over |
+| macOS: `The handle is invalid`, after the box was upgraded or bluetoothd was removed from it | macOS remembers the console's service where the box had it before | start over |
 | `Encryption is insufficient` while pairing | the box still has keys for the device | `btconsole devices remove NAME`, then pair |
 | `Peer removed pairing information` | the computer has keys the box doesn't | forget the box on the computer, then pair |
 
