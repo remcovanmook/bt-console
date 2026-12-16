@@ -375,6 +375,7 @@ static DWORD WINAPI ctl_reader(void *ud)
 		if (n && line[n - 1] == '\r')
 			line[n - 1] = 0;
 		n = 0;
+		plain_name(line);	/* the box's words: some are printed (a refusal's reason) */
 		if (!strcmp(line, "ping")) {	/* the box checks we're here */
 			ctl_send("pong");
 			continue;

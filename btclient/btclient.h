@@ -44,7 +44,13 @@ enum {
 
 /* Take adapter hciINDEX in hand if nobody has it; the keys are under STORE, as bluetoothd keeps them. */
 int own_setup(int index, const char *store);
-/* After own_setup() said OWN_OURS: did the kernel get a key for PEER from us (the store, or own_pair())? */
+/*
+ * After own_setup() said OWN_OURS: the keys the kernel got for PEER from us (the store, or own_pair()),
+ * OWN_KEY_* bits; 0: none. A link on a bearer without one would be paired for on the spot, with
+ * whatever answers.
+ */
+#define OWN_KEY_CLASSIC	1
+#define OWN_KEY_LE	2
 int own_knows(const bdaddr_t *peer);
 /* After own_setup() said OWN_OURS: pair with PEER (TYPE: BDADDR_*) and keep the keys. 0, or -1 (said why). */
 int own_pair(const bdaddr_t *peer, int type);

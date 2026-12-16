@@ -515,12 +515,18 @@ void describe_pong(const char *line, char *out, size_t len)
 
 	if ((p = strstr(line, "host=")))
 		sscanf(p + 5, "%127s", host);
+	plain_name(host);	/* the box's words, on this console */
 	if (strstr(line, "enrolled=no")) {
 		snprintf(out, len, "host %s (this computer isn't enrolled: it gets a passkey prompt first)", host);
 		return;
 	}
+	if (strstr(line, "access=no")) {
+		snprintf(out, len, "host %s (its access list gives this computer no console)", host);
+		return;
+	}
 	if ((p = strstr(line, "version=")))
 		sscanf(p + 8, "%63s", version);
+	plain_name(version);
 	if ((p = strstr(line, "uptime=")))
 		uptime = strtol(p + 7, NULL, 10);
 	if ((p = strstr(line, "sessions=")))

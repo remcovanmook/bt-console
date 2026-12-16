@@ -1026,6 +1026,9 @@ static void console_auth(const char *msg)
 			fprintf(stderr, "\r\n[btconsole] logged in as %s with %s\r\n", cauth.user, reply);
 		ca_wipe(&cauth);
 		break;
+	case CA_OFF:
+		console_via();	/* a box that takes no keys still takes the forwards' token */
+		break;
 	default:
 		break;
 	}

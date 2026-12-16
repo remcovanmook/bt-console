@@ -47,7 +47,7 @@ final class RFCOMMLink: NSObject, IOBluetoothRFCOMMChannelDelegate, Link {
     func open(_ done: @escaping (String?) -> Void) {
         self.done = done
         linkWasUp = device.isConnected()
-        dbg("rfcomm: device \(device.addressString ?? "?") name=\(device.name ?? "?") paired=\(device.isPaired()) connected=\(linkWasUp)")
+        dbg("rfcomm: device \(device.addressString ?? "?") name=\(plainName(device.name ?? "?")) paired=\(device.isPaired()) connected=\(linkWasUp)")
         let t0 = Date()
         querySDP { [self] status in
             sdpMs = Int(Date().timeIntervalSince(t0) * 1000)

@@ -518,14 +518,15 @@ var pingRound = 0, pongs = 0, pingConnects: [Int] = [], pingFailed = 0
 func describePong(_ line: String) -> String {
     var kv: [String: String] = [:]
     for f in line.split(separator: " ") { let p = f.split(separator: "=", maxSplits: 1); if p.count == 2 { kv[String(p[0])] = String(p[1]) } }
-    let host = kv["host"] ?? "?"
+    let host = plainName(kv["host"] ?? "?")   // the box's words, on this terminal
     if kv["enrolled"] == "no" { return "host \(host) (this Mac isn't enrolled: it gets a passkey prompt first)" }
+    if kv["access"] == "no" { return "host \(host) (its access list gives this Mac no console)" }
     var up = "?"
     if let u = Int(kv["uptime"] ?? ""), u >= 0 {
         up = u >= 86400 ? "\(u / 86400)d \(u % 86400 / 3600)h" : u >= 3600 ? "\(u / 3600)h \(u % 3600 / 60)m" : "\(u / 60)m"
     }
     let n = Int(kv["sessions"] ?? "") ?? -1
-    return "host \(host), btconsole \(kv["version"] ?? "?"), up \(up), \(n) session\(n == 1 ? "" : "s") open"
+    return "host \(host), btconsole \(plainName(kv["version"] ?? "?")), up \(up), \(n) session\(n == 1 ? "" : "s") open"
 }
 
 func pingNextWay() {

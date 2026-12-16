@@ -42,19 +42,23 @@ static int mgmt = -1;
 static unsigned hci_index;
 static char dir[200];		/* <store>/<adapter> */
 
-/* The devices whose keys the kernel got from us (own_setup(), own_pair()): own_knows(). */
-static uint8_t known[MAX_KEYS + MAX_LTKS][6];
+/* The devices whose keys the kernel got from us (own_setup(), own_pair()), and of which kind: own_knows(). */
+static struct { uint8_t addr[6], kinds; } known[MAX_KEYS + MAX_LTKS];
 static int n_known;
 
-static void know(const uint8_t addr[6])
+static void know(const uint8_t addr[6], int kinds)
 {
 	int i;
 
-	for (i = 0; i < n_known; i++)
-		if (!memcmp(known[i], addr, 6))
+	for (i = 0; i < n_known && memcmp(known[i].addr, addr, 6); i++)
+		;
+	if (i == n_known) {
+		if (n_known == (int)(sizeof(known) / sizeof(known[0])))
 			return;
-	if (n_known < (int)(sizeof(known) / sizeof(known[0])))
-		memcpy(known[n_known++], addr, 6);
+		memcpy(known[n_known++].addr, addr, 6);
+		known[i].kinds = 0;
+	}
+	known[i].kinds |= (uint8_t)kinds;
 }
 
 int own_knows(const bdaddr_t *peer)
@@ -62,8 +66,8 @@ int own_knows(const bdaddr_t *peer)
 	int i;
 
 	for (i = 0; i < n_known; i++)
-		if (!memcmp(known[i], peer->b, 6))
-			return 1;
+		if (!memcmp(known[i].addr, peer->b, 6))
+			return known[i].kinds;
 	return 0;
 }
 
@@ -328,7 +332,6 @@ static int store_keys(void)
 		say("btclient: ", path, ": can't write it: the pairing won't outlast this controller's power\n", NULL);
 		return -1;
 	}
-	know(id);
 	return 0;
 }
 
@@ -581,9 +584,9 @@ int own_setup(int index, const char *store)
 	memcpy(buf + 2, irks, (size_t)n_irk * sizeof(irks[0]));
 	cmd(0x0030, buf, 2 + (size_t)n_irk * sizeof(irks[0]), 3000, NULL);
 	for (st = 0; st < n_lk; st++)
-		know(lks[st].addr);
+		know(lks[st].addr, OWN_KEY_CLASSIC);
 	for (st = 0; st < n_ltk; st++)
-		know(ltks[st].addr);
+		know(ltks[st].addr, OWN_KEY_LE);
 	/* what the controller hasn't got is refused, and then it isn't needed: an LE-only one has no simple pairing */
 	set(0x000b, 1);		/* simple pairing */
 	set(0x000d, 1);		/* low energy */
@@ -652,7 +655,8 @@ int own_pair(const bdaddr_t *peer, int type)
 		    "the kernel refused, with management status ", code, "\n", NULL);
 		return -1;
 	}
-	know(peer->b);	/* the kernel has its key now, kept or not */
+	/* the kernel has these now, kept or not: an LE pairing brings the classic key only where both ends derive it */
+	know(peer->b, (pair.has_lk ? OWN_KEY_CLASSIC : 0) | (pair.n_ltk ? OWN_KEY_LE : 0));
 	if (!pair.has_lk && !pair.n_ltk) {
 		say("btclient: paired, but the kernel gave no key to keep: it lasts until this controller is switched off\n", NULL);
 		return 0;

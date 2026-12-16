@@ -52,7 +52,7 @@ func parseForward(_ s: String) -> ForwardSpec? {
 private let fwdDebug = ProcessInfo.processInfo.environment["BTCONSOLE_DEBUG"] != nil
 private var eol = "\n"                 // "\r\n" next to a console, whose terminal is raw
 private func trace(_ m: @autoclosure () -> String) { if fwdDebug { FileHandle.standardError.write("[btconsole] debug: \(m())\(eol)".data(using: .utf8)!) } }
-private func say(_ m: String) { FileHandle.standardError.write("[btconsole] \(m)\(eol)".data(using: .utf8)!) }
+private func say(_ m: String) { FileHandle.standardError.write("[btconsole] \(plainName(m))\(eol)".data(using: .utf8)!) }   // the box's words are in some of these
 
 private let outLimit = 256 * 1024     // toward the box: stop reading the local socket
 private let inLimit = 4 << 20         // from the box: give up past this

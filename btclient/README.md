@@ -111,7 +111,7 @@ Pairing with `-P` replaces the existing `info` file for that device. To remove a
 ### What btclient checks before it connects
 
 - **Every link is encrypted.** btclient asks the kernel for an encrypted link on all three ways in: the L2CAP channel, RFCOMM and the GATT service. If the kernel refuses the request, btclient does not connect.
-- **A stored key, where btclient manages the controller.** It connects only to a box whose key it loaded or just made with `-P`, and otherwise says to pair first. Without this check the kernel would pair silently with whatever device answers at the box's address. Where bluetoothd or `btconsole serve` manages the controller, or btclient does not run as root, it cannot see the keys and relies on the kernel.
+- **A stored key, where btclient manages the controller.** It connects only to a box whose key it loaded or just made with `-P`, and only over the kind of link that key is for (LE, classic, or both), and otherwise says to pair first. Without this check the kernel would pair silently with whatever device answers at the box's address. Where bluetoothd or `btconsole serve` manages the controller, or btclient does not run as root, it cannot see the keys and relies on the kernel.
 - **The box's link report.** A box says how the link is protected before it sends anything else. btclient warns when that report says the link is weak, and also when output arrives with no report at all.
 
 ### Limitations

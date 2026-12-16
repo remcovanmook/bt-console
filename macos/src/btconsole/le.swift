@@ -225,7 +225,7 @@ final class LELink: NSObject, CBPeripheralDelegate, StreamDelegate, Link {
         central.whenOn { [self] in
             guard !over else { return }
             if let id = id, let p = central.manager.retrievePeripherals(withIdentifiers: [id]).first {
-                connect(p, name: p.name ?? names.first ?? id.uuidString)
+                connect(p, name: plainName(p.name ?? names.first ?? id.uuidString))
             } else {
                 scan()   // not a device this Mac has seen before (or its ID no longer means anything)
             }

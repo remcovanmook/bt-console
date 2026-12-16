@@ -648,10 +648,12 @@ static int session(int fd, int how)
 				received = 1;
 				k = osc_feed(&osc, buf, (size_t)n, mid);
 				if (k && !osc.reported) {
-					/* a box says how the link is protected before anything else: this one didn't */
+					/* a box says how the link is protected before anything else: this one didn't
+					 * (one run with --no-winsize doesn't either; its refusal of a session isn't a session) */
 					osc.reported = 1;
-					say("\r\n[btclient] WARNING: the box didn't say how this link is protected: it runs an old "
-					    "btconsole, or it isn't a btconsole box. Think before typing a password.\r\n\r\n", NULL);
+					if (k < 20 || memcmp(mid, "\r\nbtconsole: refused", 20))
+						say("\r\n[btclient] WARNING: the box didn't say how this link is protected. "
+						    "Think before typing a password.\r\n\r\n", NULL);
 				}
 				k = csi_feed(&scan, (uint8_t *)mid, k, obuf, on_csi, &s);
 				write_full(STDOUT_FILENO, obuf, k);
@@ -947,10 +949,16 @@ int main(int argc, char **argv)
 	 * No key for this box, and the kernel would pair with whatever answers at its address, with no
 	 * word here: the box itself refuses that outside pairing mode, a device in its place doesn't.
 	 */
-	if (own == OWN_OURS && !own_knows(&t.addr)) {
-		say("btclient: no pairing with ", who, " is stored here: pair first (btclient -P ", who,
-		    ", with the box in pairing mode)\n", NULL);
-		return 1;
+	if (own == OWN_OURS) {
+		int have = own_knows(&t.addr);
+
+		/* and only over the bearers it has a key for: the other would be paired for the same way */
+		modes &= (have & OWN_KEY_LE ? 1 << LE : 0) | (have & OWN_KEY_CLASSIC ? 1 << RF : 0);
+		if (!modes) {
+			say("btclient: no pairing with ", who, have ? " for that kind of link" : "",
+			    " is stored here: pair first (btclient -P ", who, ", with the box in pairing mode)\n", NULL);
+			return 1;
+		}
 	}
 #endif
 	fd = race(&t, modes, &how, err);
