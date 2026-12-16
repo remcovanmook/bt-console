@@ -440,11 +440,37 @@ int wincon_start_input(void)
 
 #define RECEIVE_PIECE	4096
 
+/*
+ * The box's END_MARKER (src/session.h): the session is over, whatever Windows says of the link.
+ * Through the GATT service it says nothing: the box drops the link, Windows makes a new one to a
+ * bonded device by itself, and the client would sit at a session that ended. The marker may come
+ * in pieces.
+ */
+static const char end_marker[] = "\033]btconsole;end\007";
+static size_t end_at;
+static int session_over;
+
+static void end_scan(const char *buf, size_t n)
+{
+	size_t i;
+
+	for (i = 0; i < n && !session_over; i++) {
+		if (buf[i] == end_marker[end_at])
+			end_at++;
+		else
+			end_at = buf[i] == end_marker[0];
+		if (end_at == sizeof(end_marker) - 1)
+			session_over = 1;
+	}
+}
+
 static void receive_piece(const char *buf, size_t n)
 {
 	static char lbuf[RECEIVE_PIECE + LINK_SCAN_SLACK];
 	static uint8_t obuf[RECEIVE_PIECE + LINK_SCAN_SLACK + CSI_SCAN_SLACK];
 	int found = 0;
+
+	end_scan(buf, n);
 
 	n = link_scan_feed(&ls, buf, n, lbuf, &found);
 	if (found & AUTH_FOUND) {
@@ -480,6 +506,8 @@ void wincon_receive(const void *buf, size_t n)
 		n -= k;
 	}
 	LeaveCriticalSection(&out_lock);
+	if (session_over)
+		stop();		/* as "~." does: the terminal back, the link closed, and out */
 }
 
 int wincon_held(void)
