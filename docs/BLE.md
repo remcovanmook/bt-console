@@ -70,7 +70,8 @@ btconsole --dmesg nanopi        # a server run with --kmsg: the buffered kernel 
 `btconsole serve` offers the console over BLE on the adapter it serves, next to RFCOMM, with the same options, pairing, devices, passkey and [access list](../README.md#access-list). A device that connects and turns notifications on gets the login prompt. It needs an LE-capable controller, and with bluetoothd, **BlueZ 5.62 or later**.
 
 - **Under bluetoothd,** it registers the Nordic UART Service with bluetoothd and advertises it under the box's name.
-- **On the [own backend](../README.md#without-bluez),** its own GATT server has the service, and it advertises itself. Each connection's ATT is handled on its own, so notifications go only to the device they're for.
+- **Without bluetoothd, on the [share backend](../README.md#without-bluez),** btshare's GATT server has the service, beside the services of other programs on the adapter, and the daemon advertises through btshare. Notifications go only to the device they're for.
+- **With `--backend own`,** the daemon's own GATT server has the service, and it advertises itself. Each connection's ATT is handled on its own.
 
 Either way it advertises every 100 to 150 ms, not every 1.28 s as bluetoothd and the kernel would: a client's connection waits for an advertisement. A kernel before 5.11 has no way to set the interval, and the own backend then advertises at the kernel's.
 

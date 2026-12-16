@@ -81,11 +81,11 @@ Every policy is a rule over one table (`src/peers.c`), with tests (`tests/peers-
 - **Never connect out.** The own backend adds no device to the kernel's auto-connect list. Under bluetoothd, `PreferredBearer=last-used` (its default) puts a dual-mode device that connected over LE after a classic connection on that list (`device_update_last_used()` → `device_set_auto_connect()`), and the box then connects back to the client as central whenever it advertises (a Mac: every 10 s or so), a link on which macOS opens no L2CAP channel. So when the LE link of a paired device that isn't trusted goes down, the server takes it off that list (mgmt Remove Device). bluetoothd puts it back at the next LE connection, and the next disconnect takes it off again. A trusted device (a keyboard someone trusted on the box) stays on it; pairing mode never marks a device trusted. `PreferredBearer` itself is experimental in bluetoothd, so the server doesn't set it.
 - **The service's one session,** and none next to the channel's: a check in the table.
 
-### The two backends
+### The backends
 
-Chosen at startup:
+Chosen at startup: bluetoothd when it is there, else share. Own is taken only with `--backend own`.
 
-- **Own:** no `org.bluez` on the system bus (no bluetoothd, or no D-Bus at all). The daemon owns one controller (`hci0`, or `--adapter`) through the kernel's management socket (`src/own.c`): settings, advertising, pairing, keys in `/var/lib/bluetooth` in bluetoothd's format, the SDP server on PSM 1 (`src/sdp.c`), and ATT on LE and on classic (`src/gattd.c`). One adapter: more would mean a GATT table, SDP records and keys per adapter, for a rare case on a box that is only a console. The adapter is the controller with that address: when it goes away and comes back under another index (a USB reset can renumber it), the daemon takes it up there. Whether advertising took, mgmt doesn't say: it accepts the advertisement before the kernel has sent the controller the commands. So the daemon reads the controller's answers to those commands on a raw HCI socket, and when one is refused it adds the advertisement again, up to three times; `btconsole status` says whether advertising is on.
+- **Own** (`--backend own`): the daemon owns one controller (`hci0`, or `--adapter`) through the kernel's management socket (`src/own.c`): settings, advertising, pairing, keys in `/var/lib/bluetooth` in bluetoothd's format, the SDP server on PSM 1 (`src/sdp.c`), and ATT on LE and on classic (`src/gattd.c`). One adapter: more would mean a GATT table, SDP records and keys per adapter, for a rare case on a box that is only a console. The adapter is the controller with that address: when it goes away and comes back under another index (a USB reset can renumber it), the daemon takes it up there. Whether advertising took, mgmt doesn't say: it accepts the advertisement before the kernel has sent the controller the commands. So the daemon reads the controller's answers to those commands on a raw HCI socket, and when one is refused it adds the advertisement again, up to three times; `btconsole status` says whether advertising is on.
 - **bluetoothd:** `org.bluez` has an owner on the system bus (`src/bluez.c`). Everything that is bluetoothd's goes through it: the GATT application and advertisement (`GattManager1`, `LEAdvertisingManager1`), the agent, adapter properties, `Adapter1.RemoveDevice`. Connectable and the SDP record stay on the mgmt socket and `/run/sdp` (`bluetoothd --compat`). The links come from mgmt's events, read-only.
 
 What a backend provides:
@@ -102,7 +102,7 @@ What a backend provides:
 
 ### The share backend
 
-A third backend, `src/share.c`, is taken only with `--backend share`. The daemon is then one of the programs on an adapter that is shared through [btshare](https://github.com/remcovanmook/btshare), and owns nothing of it. It is meant to replace the own backend once it has run on the test boxes.
+`src/share.c`: what the daemon runs on when there is no `org.bluez` on the system bus (no bluetoothd, or no D-Bus at all). The daemon is then one of the programs on an adapter that is shared through [btshare](https://github.com/remcovanmook/btshare), and owns nothing of it. It uses one adapter, `hci0` unless `--adapter` says otherwise, and waits for it when it is not there yet at start.
 
 What btshare does for it:
 
@@ -130,7 +130,7 @@ What it does differently from the own backend, because the adapter is shared:
 - **The LE connection interval** is a wish stated to btshare, which gives the adapter the shortest that any program wants.
 - **Not there:** GATT over classic Bluetooth (PSM 31), the thirteen RFCOMM channels that the own backend holds to refuse them the way bluetoothd does, and the same GATT handles as under bluetoothd. A Mac that knew the box from bluetoothd has to forget it and pair again; one that pairs with a box on this backend does not ask for any of them.
 
-**If bluetoothd appears** on a box where the daemon owns the controller, the two would fight over it. The daemon watches for `org.bluez` to get an owner, logs it, and exits; the init system restarts it, and it starts on the bluetoothd backend. When bluetoothd goes away, the same in reverse. It never shares the controller with bluetoothd. The keys stay in bluetoothd's format and place, so switching loses no pairings.
+**If bluetoothd appears** on a box where the daemon runs without it, the two would fight over the adapter. The daemon watches for `org.bluez` to get an owner, logs it, and exits; the init system restarts it, and it starts on the bluetoothd backend. When bluetoothd goes away, the same in reverse. It never shares the controller with bluetoothd. With `--backend own` or `--backend share` given, it stays on that one. The keys stay in bluetoothd's format and place, so switching loses no pairings.
 
 **The same GATT handles on both.** macOS caches a paired device's handles. Under bluetoothd the service is registered at fixed object paths in a fixed order, and the handle bluetoothd gave it is kept in `/var/lib/btconsole/ble-handle`; the own backend lays out its table as bluetoothd does (Generic Access, Generic Attribute, Device Information, then the service at that handle), so a Mac finds the console where it expects it on either.
 

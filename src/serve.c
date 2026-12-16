@@ -132,10 +132,10 @@ static void serve_usage(FILE *f)
 		"      --storage DIR     bluetoothd's state directory, to check bonds (default\n"
 		"                        /var/lib/bluetooth)\n"
 		"      --backend B       auto (the default): through bluetoothd when it runs, else\n"
-		"                        owning the controller; bluetoothd: only through it, waiting\n"
-		"                        for it (a container beside the host's bluetoothd); own:\n"
-		"                        always owning the controller; share: one of the programs\n"
-		"                        on an adapter that is shared through btshare\n"
+		"                        share; bluetoothd: only through it, waiting for it (a\n"
+		"                        container beside the host's bluetoothd); share: as one of\n"
+		"                        the programs on an adapter shared through btshare, with\n"
+		"                        no bluetoothd; own: owning the controller alone\n"
 		"      --idle-timeout T  log a session out after T with no input from the client\n"
 		"                        (seconds, or e.g. 15m, 1h; 0 = never, the default). It\n"
 		"                        warns a minute before\n"
@@ -741,9 +741,9 @@ static int bluetoothd_on_bus(void)
 }
 
 /*
- * bluetoothd if org.bluez has an owner on the system bus; else our own. --backend bluetoothd
- * waits for bluetoothd instead (until SIGTERM or SIGINT, which are blocked here: -1); --backend
- * own doesn't look.
+ * bluetoothd if org.bluez has an owner on the system bus; else the share backend. --backend
+ * bluetoothd waits for bluetoothd instead (until SIGTERM or SIGINT, which are blocked here: -1);
+ * --backend own and --backend share don't look.
  */
 static int choose_backend(void)
 {
@@ -776,8 +776,8 @@ static int choose_backend(void)
 		if (sigtimedwait(&stop, NULL, &two) > 0)
 			return -1;
 	}
-	backend = BACKEND_OWN;
-	logmsg("backend: own (no bluetoothd)");
+	backend = BACKEND_SHARE;
+	logmsg("backend: share (no bluetoothd)");
 	return 0;
 }
 
@@ -802,9 +802,9 @@ static int on_name_owner(sd_bus_message *m, void *ud, sd_bus_error *e)
 
 	if (sd_bus_message_read(m, "sss", &name, &old, &new) < 0 || strcmp(name, "org.bluez"))
 		return 0;
-	if ((backend == BACKEND_OWN && *new && opt.want != BACKEND_OWN) || (backend == BACKEND_BLUETOOTHD && !*new)) {
+	if ((backend != BACKEND_BLUETOOTHD && *new && opt.want < 0) || (backend == BACKEND_BLUETOOTHD && !*new)) {
 		logmsg("bluetoothd %s the system bus: stopping, to start again on the %s backend",
-		       *new ? "appeared on" : "left", *new ? "bluetoothd" : "own");
+		       *new ? "appeared on" : "left", *new ? "bluetoothd" : "share");
 		backend_changed = 1;
 		ev_stop();
 	}

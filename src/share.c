@@ -639,7 +639,18 @@ int share_start(void)
 
 	for (i = 0; i < MAX_SESS; i++)
 		sess[i].fd = -1;
-	bt = bts_join(&c);
+	/*
+	 * As the own backend: hci0 unless --adapter says otherwise (btshare's own choice is the first
+	 * the kernel lists, which need not be hci0). The daemon may start while the adapter's driver
+	 * still loads its firmware: wait for it, as bluetoothd waits for Index Added.
+	 */
+	if (!c.adapter)
+		c.adapter = "hci0";
+	for (i = 0; !(bt = bts_join(&c)) && errno == ENODEV && i < 30; i++) {
+		if (!i)
+			logmsg("%s: not there yet: waiting for it", c.adapter);
+		sleep(2);
+	}
 	if (!bt) {
 		logmsg("the share backend: %s", bts_why());
 		return -1;
