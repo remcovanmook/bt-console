@@ -10,7 +10,7 @@ set -eu
 BASU_URL=${BASU_URL:-https://git.sr.ht/~emersion/basu}
 BASU_TAG=${BASU_TAG:-v0.2.1}
 # the commit that tag names: a tag can be moved, so a fresh clone is checked against this
-BASU_COMMIT=${BASU_COMMIT:-684a41d68cfbb05e38aacb60a8548e21ddfbecdb}
+BASU_COMMIT=${BASU_COMMIT-684a41d68cfbb05e38aacb60a8548e21ddfbecdb}	# BASU_COMMIT= (empty): any commit
 
 prefix=${1:?usage: tools/basu.sh PREFIX [CROSS_FILE]}
 cross=${2:-}
@@ -31,7 +31,7 @@ check_src() {
 		echo "basu: $BASU_SRC is at $got, not $BASU_COMMIT: not building it (BASU_COMMIT= to accept another)" >&2
 		return 1
 	fi
-	if [ -n "$(git -C "$BASU_SRC" status --porcelain)" ]; then
+	if ! git -C "$BASU_SRC" diff --quiet HEAD; then	# its own files changed; files beside them don't count
 		echo "basu: $BASU_SRC has changes of its own: not building it (remove it to fetch it again)" >&2
 		return 1
 	fi
