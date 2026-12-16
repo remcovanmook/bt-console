@@ -768,7 +768,6 @@ static int open_link(const char *who, const struct opts *o, struct target *t, in
 	char why[400] = "";
 	ULONGLONG t0;
 	int e = 0, records;
-	struct gatt_want want;
 
 	if (mask & (1 << T_RFCOMM)) {
 		vlog("RFCOMM to %s channel %d", t->classic, t->channel);
@@ -800,15 +799,12 @@ static int open_link(const char *who, const struct opts *o, struct target *t, in
 		vlog("the GATT service of %s (%s)", link_dev->name, link_dev->address);
 		t0 = GetTickCount64();
 		/*
-		 * A box this client has had a console on before (box=btconsole in the hosts file) serves
-		 * only an encrypted link: ask Windows for one, where it otherwise leaves that to the
-		 * device, and a device in the box's place wouldn't ask.
+		 * Not asked of Windows up front, also for a box this client knows: a write that asks for
+		 * an encrypted link before the box has demanded one comes back "cancelled" (seen with a
+		 * bonded box, whose subscription had in fact arrived). The box demands it, and the write
+		 * is made again with the flag then (gatt.c); --encrypt asks from the start.
 		 */
-		if (t->h.box) {
-			want = o->want;
-			want.encrypt = 1;
-		}
-		if (gatt_open(link_dev, t->h.box ? &want : &o->want, t->h.profile) == 0) {
+		if (gatt_open(link_dev, &o->want, t->h.profile) == 0) {
 			*ms = (long)(GetTickCount64() - t0);
 			vlog("GATT connected in %ld ms (%s)", *ms, gatt_profile());
 			checked = GetTickCount64();
