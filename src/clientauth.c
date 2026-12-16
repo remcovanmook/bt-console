@@ -17,6 +17,12 @@
 
 #include "clientauth.h"
 
+/* An isxdigit() character's value (sscanf would do, and bring floating point with it). */
+static int hexval(char c)
+{
+	return c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10;
+}
+
 const char *ca_local_user(void)
 {
 	static char name[64];
@@ -207,11 +213,11 @@ enum ca_result ca_answer(struct client_auth *ca, const char *msg, char *out, siz
 		    strlen(nonce_hex) != 2 * AUTH_NONCE || !auth_field(msg, "addr", addr, sizeof(addr)))
 			return next(ca, out, len);
 		for (i = 0; i < AUTH_NONCE; i++) {
-			unsigned v;
+			const char *h = nonce_hex + 2 * i;
 
-			if (sscanf(nonce_hex + 2 * i, "%2x", &v) != 1)
+			if (!isxdigit((unsigned char)h[0]) || !isxdigit((unsigned char)h[1]))
 				return next(ca, out, len);
-			nonce[i] = (uint8_t)v;
+			nonce[i] = (uint8_t)(hexval(h[0]) << 4 | hexval(h[1]));
 		}
 		for (i = 0; addr[i]; i++)
 			addr[i] = (char)toupper((unsigned char)addr[i]);

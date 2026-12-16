@@ -91,22 +91,24 @@ static inline void ba2str(const bdaddr_t *ba, char *buf)
 		 ba->b[5], ba->b[4], ba->b[3], ba->b[2], ba->b[1], ba->b[0]);
 }
 
-/* 0, or -1 if S isn't an address (colons or dashes). */
+/* A hex digit's value, or -1. */
+static inline int bt_hex(char c)
+{
+	return c >= '0' && c <= '9' ? c - '0' : (c | 0x20) >= 'a' && (c | 0x20) <= 'f' ? (c | 0x20) - 'a' + 10 : -1;
+}
+
+/* 0, or -1 if S isn't an address (colons or dashes). By hand: sscanf brings floating point with it. */
 static inline int str2ba(const char *s, bdaddr_t *ba)
 {
-	unsigned int v[6];
-	char sep[5], end;
 	int i;
 
-	if (strlen(s) != 17 ||
-	    sscanf(s, "%2x%c%2x%c%2x%c%2x%c%2x%c%2x%c", &v[0], &sep[0], &v[1], &sep[1], &v[2], &sep[2],
-		   &v[3], &sep[3], &v[4], &sep[4], &v[5], &end) != 11)
+	if (strlen(s) != 17)
 		return -1;
-	for (i = 0; i < 5; i++)
-		if (sep[i] != ':' && sep[i] != '-')
+	for (i = 0; i < 6; i++, s += 3) {
+		if (bt_hex(s[0]) < 0 || bt_hex(s[1]) < 0 || (i < 5 && s[2] != ':' && s[2] != '-'))
 			return -1;
-	for (i = 0; i < 6; i++)
-		ba->b[5 - i] = (uint8_t)v[i];
+		ba->b[5 - i] = (uint8_t)(bt_hex(s[0]) << 4 | bt_hex(s[1]));
+	}
 	return 0;
 }
 

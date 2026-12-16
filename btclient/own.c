@@ -1,0 +1,512 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * btclient on a machine where nothing looks after the Bluetooth controller: no bluetoothd, no
+ * btconsole serve. Then btclient does, for as long as it takes: through the kernel's management
+ * socket it loads the keys of earlier pairings, turns the controller on, and with -P pairs. The
+ * kernel does the pairing itself and keeps what it was given after btclient has gone, so the next
+ * run finds the controller as this one left it and loads the same keys again.
+ *
+ * The keys are kept where bluetoothd keeps them and in its format (src/own.c has the details):
+ * <store>/<adapter>/<device>/info. A bluetoothd or a btconsole serve installed later finds them
+ * there, and btclient finds theirs.
+ *
+ * Where something else has the controller, this touches nothing: the keys are in the kernel
+ * already, and pairing is that program's business. The sign of it is an SDP server, which both
+ * bluetoothd and btconsole serve run: L2CAP PSM 1 is taken.
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#include "btclient.h"
+
+/* The kernel's key records (include/net/bluetooth/mgmt.h); addr: 6 bytes and the address type. */
+struct link_key { uint8_t addr[7], type, val[16], pin_len; } __attribute__((packed));
+struct ltk { uint8_t addr[7], type, central, enc_size; uint16_t ediv; uint64_t rand; uint8_t val[16]; } __attribute__((packed));
+struct irk { uint8_t addr[7], val[16]; } __attribute__((packed));
+
+#define MAX_KEYS	16
+#define MAX_LTKS	28	/* what one management command holds */
+
+static int mgmt = -1;
+static unsigned hci_index;
+static char dir[200];		/* <store>/<adapter> */
+
+/* A pairing under way: the device, and the keys the kernel has announced for it. */
+static struct {
+	int on;
+	uint8_t peer[6];
+	struct link_key lk;
+	struct ltk ltk[2];
+	struct irk irk;
+	int has_lk, n_ltk, has_irk, le_type;
+} pair;
+
+#define getdents_(fd, buf, len)	syscall(SYS_getdents64, fd, buf, len)
+
+/* ---- small things ---- */
+
+static char *app(char *p, const char *s)
+{
+	size_t n = strlen(s);
+
+	memcpy(p, s, n);
+	return p + n;
+}
+
+/* V in decimal, without a 64-bit division (a library call on 32-bit machines). */
+static char *app_u64(char *p, uint64_t v)
+{
+	char tmp[20];
+	int n = 0, i;
+
+	do {
+		uint64_t q = 0;
+		unsigned r = 0;
+
+		for (i = 63; i >= 0; i--) {
+			r = r << 1 | (unsigned)(v >> i & 1);
+			q <<= 1;
+			if (r >= 10) {
+				r -= 10;
+				q |= 1;
+			}
+		}
+		tmp[n++] = (char)('0' + r);
+		v = q;
+	} while (v);
+	while (n)
+		*p++ = tmp[--n];
+	return p;
+}
+
+static char *app_key(char *p, const uint8_t val[16])
+{
+	int i;
+
+	for (i = 0; i < 16; i++) {
+		*p++ = "0123456789ABCDEF"[val[i] >> 4];
+		*p++ = "0123456789ABCDEF"[val[i] & 15];
+	}
+	return p;
+}
+
+static char *app_addr(char *p, const uint8_t a[6])
+{
+	int i;
+
+	for (i = 5; i >= 0; i--) {
+		*p++ = "0123456789ABCDEF"[a[i] >> 4];
+		*p++ = "0123456789ABCDEF"[a[i] & 15];
+		if (i)
+			*p++ = ':';
+	}
+	return p;
+}
+
+/* ---- the key files ---- */
+
+/* The value of KEY in [GROUP] of a key file's TEXT (it ends at the line's end), or NULL. */
+static const char *info_get(const char *text, const char *group, const char *key)
+{
+	size_t gl = strlen(group), kl = strlen(key);
+	const char *p = text;
+	int in = 0;
+
+	while (*p) {
+		if (*p == '[')
+			in = !strncmp(p + 1, group, gl) && p[1 + gl] == ']';
+		else if (in && !strncmp(p, key, kl) && p[kl] == '=')
+			return p + kl + 1;
+		while (*p && *p != '\n')
+			p++;
+		if (*p)
+			p++;
+	}
+	return NULL;
+}
+
+static uint64_t info_num(const char *text, const char *group, const char *key, uint64_t otherwise)
+{
+	const char *v = info_get(text, group, key);
+	uint64_t n = 0;
+
+	if (!v || *v < '0' || *v > '9')
+		return otherwise;
+	for (; *v >= '0' && *v <= '9'; v++)
+		n = n * 10 + (uint64_t)(*v - '0');
+	return n;
+}
+
+/* [GROUP] Key: 32 hex digits. 0, or -1. */
+static int info_key(const char *text, const char *group, uint8_t val[16])
+{
+	const char *v = info_get(text, group, "Key");
+	int i;
+
+	if (!v)
+		return -1;
+	for (i = 0; i < 16; i++) {
+		if (hex(v[2 * i]) < 0 || hex(v[2 * i + 1]) < 0)
+			return -1;
+		val[i] = (uint8_t)(hex(v[2 * i]) << 4 | hex(v[2 * i + 1]));
+	}
+	return 0;
+}
+
+static char *info_path(char *path, const char *peer)
+{
+	char *p = app(path, dir);
+
+	*p++ = '/';
+	p = app(p, peer);
+	return p;
+}
+
+/* One device's keys, as bluetoothd's load_devices() takes them from its file. */
+static void load_device(const char *peer, struct link_key *lks, int *n_lk, struct ltk *ltks, int *n_ltk,
+			struct irk *irks, int *n_irk)
+{
+	static const char *const groups[] = { "LongTermKey", "PeripheralLongTermKey", "SlaveLongTermKey" };
+	char text[4096], path[260];
+	const char *v;
+	bdaddr_t ba;
+	uint8_t addr[7];
+	ssize_t n;
+	int fd, i;
+
+	if (parse_addr(peer, &ba) < 0)
+		return;
+	*app(info_path(path, peer), "/info") = 0;
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return;
+	n = read(fd, text, sizeof(text) - 1);
+	close(fd);
+	if (n <= 0)
+		return;
+	text[n] = 0;
+	memcpy(addr, ba.b, 6);
+	v = info_get(text, "General", "AddressType");
+	addr[6] = v && !strncmp(v, "static", 6) ? BDADDR_LE_RANDOM : BDADDR_LE_PUBLIC;
+
+	if (*n_lk < MAX_KEYS && info_key(text, "LinkKey", lks[*n_lk].val) == 0) {
+		struct link_key *k = &lks[(*n_lk)++];
+
+		memcpy(k->addr, ba.b, 6);
+		k->addr[6] = BDADDR_BREDR;
+		k->type = (uint8_t)info_num(text, "LinkKey", "Type", 0);
+		k->pin_len = (uint8_t)info_num(text, "LinkKey", "PINLength", 0);
+	}
+	for (i = 0; i < 3; i++) {
+		struct ltk *k = &ltks[*n_ltk];
+
+		if (*n_ltk >= MAX_LTKS || (i == 2 && info_get(text, groups[1], "Key")) || info_key(text, groups[i], k->val) < 0)
+			continue;	/* SlaveLongTermKey: the older name of the one before it */
+		memcpy(k->addr, addr, 7);
+		k->central = i == 0;
+		k->type = (uint8_t)info_num(text, groups[i], "Authenticated", 0);
+		k->enc_size = (uint8_t)info_num(text, groups[i], "EncSize", 16);
+		k->ediv = htole16((uint16_t)info_num(text, groups[i], "EDiv", 0));
+		k->rand = htole64(info_num(text, groups[i], "Rand", 0));
+		(*n_ltk)++;
+	}
+	if (*n_irk < MAX_KEYS && info_key(text, "IdentityResolvingKey", irks[*n_irk].val) == 0)
+		memcpy(irks[(*n_irk)++].addr, addr, 7);
+}
+
+/* The keys of the pairing just made, as a new info file for the device: what was there is replaced. */
+static int store_keys(void)
+{
+	char text[1024], path[260], peer[18], *p = text, *end;
+	const uint8_t *id = pair.n_ltk ? pair.ltk[0].addr : pair.has_lk ? pair.lk.addr : pair.peer;
+	int fd, i, ok;
+
+	*app_addr(peer, id) = 0;
+	/* the directories, one by one: a machine that never had bluetoothd has none of them */
+	end = info_path(path, peer);
+	*end = 0;
+	for (p = path + 1; p <= end; p++)
+		if (*p == '/' || p == end) {
+			char c = *p;
+
+			*p = 0;
+			mkdir(path, 0700);
+			*p = c;
+		}
+	*app(end, "/info") = 0;
+
+	p = app(text, "[General]\nAddressType=");
+	p = app(p, pair.le_type == BDADDR_LE_RANDOM ? "static\n" : "public\n");
+	if (pair.has_lk) {
+		p = app_key(app(p, "\n[LinkKey]\nKey="), pair.lk.val);
+		p = app_u64(app(p, "\nType="), pair.lk.type);
+		p = app_u64(app(p, "\nPINLength="), pair.lk.pin_len);
+		*p++ = '\n';
+	}
+	for (i = 0; i < pair.n_ltk; i++) {
+		const struct ltk *k = &pair.ltk[i];
+		const char *groups[2] = { k->central ? "LongTermKey" : "PeripheralLongTermKey",
+					  k->central ? NULL : "SlaveLongTermKey" };
+		int g;
+
+		for (g = 0; g < 2 && groups[g]; g++) {
+			p = app(app(app(p, "\n["), groups[g]), "]\nKey=");
+			p = app_key(p, k->val);
+			p = app_u64(app(p, "\nAuthenticated="), k->type);
+			p = app_u64(app(p, "\nEncSize="), k->enc_size);
+			p = app_u64(app(p, "\nEDiv="), le16toh(k->ediv));
+			p = app_u64(app(p, "\nRand="), le64toh(k->rand));
+			*p++ = '\n';
+		}
+	}
+	if (pair.has_irk) {
+		p = app_key(app(p, "\n[IdentityResolvingKey]\nKey="), pair.irk.val);
+		*p++ = '\n';
+	}
+	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	if (fd < 0) {
+		say("btclient: ", path, ": can't write it: the pairing won't outlast this controller's power\n", NULL);
+		return -1;
+	}
+	ok = write_full(fd, text, (size_t)(p - text)) == 0;
+	close(fd);
+	return ok ? 0 : -1;
+}
+
+/* ---- the management socket ---- */
+
+/* An event that isn't the answer waited for: the keys of the pairing, and its question. */
+static void on_event(const uint8_t *buf, size_t n)
+{
+	unsigned ev = buf[0] | buf[1] << 8;
+	const uint8_t *p = buf + 6;
+	uint8_t hdr_and_addr[6 + 7] = { 0x1c, 0, (uint8_t)hci_index, (uint8_t)(hci_index >> 8), 7, 0 };
+
+	if (!pair.on || (buf[2] | buf[3] << 8) != (int)hci_index)
+		return;
+	n -= 6;
+	switch (ev) {
+	case 0x000f:	/* User Confirmation Request: "just works" needs a yes; ours, for the device asked for */
+		if (n < 7 || memcmp(p, pair.peer, 6))
+			break;
+		memcpy(hdr_and_addr + 6, p, 7);
+		write_full(mgmt, hdr_and_addr, sizeof(hdr_and_addr));	/* User Confirmation Reply */
+		break;
+	case 0x0009:	/* New Link Key: store hint, then the key */
+		if (n >= 1 + sizeof(pair.lk) && p[0]) {
+			memcpy(&pair.lk, p + 1, sizeof(pair.lk));
+			pair.has_lk = 1;
+		}
+		break;
+	case 0x000a:	/* New Long Term Key: store hint, then the key; one for each role at most */
+		if (n >= 1 + sizeof(pair.ltk[0]) && p[0] && pair.n_ltk < 2) {
+			memcpy(&pair.ltk[pair.n_ltk], p + 1, sizeof(pair.ltk[0]));
+			pair.le_type = pair.ltk[pair.n_ltk++].addr[6];
+		}
+		break;
+	case 0x0018:	/* New IRK: store hint, the private address it used, then identity address and key */
+		if (n >= 7 + sizeof(pair.irk) && p[0]) {
+			memcpy(&pair.irk, p + 7, sizeof(pair.irk));
+			pair.has_irk = 1;
+		}
+		break;
+	}
+}
+
+/*
+ * A command, and its answer within MS: the status (0: done), or -1. RSP gets the first 20 bytes of
+ * what it returned. What else arrives meanwhile goes to on_event().
+ */
+static int cmd(unsigned op, const void *data, size_t len, int ms, uint8_t *rsp)
+{
+	uint8_t buf[6 + 2 + MAX_LTKS * sizeof(struct ltk)], ev[512];
+	struct pollfd p = { .fd = mgmt, .events = POLLIN };
+	ssize_t n;
+
+	buf[0] = (uint8_t)op;
+	buf[1] = (uint8_t)(op >> 8);
+	buf[2] = (uint8_t)hci_index;
+	buf[3] = (uint8_t)(hci_index >> 8);
+	buf[4] = (uint8_t)len;
+	buf[5] = (uint8_t)(len >> 8);
+	if (len)
+		memcpy(buf + 6, data, len);
+	if (write(mgmt, buf, 6 + len) < 0)
+		return -1;
+	while (poll(&p, 1, ms) > 0) {
+		n = read(mgmt, ev, sizeof(ev));
+		if (n < 6)
+			return -1;
+		if (n >= 9 && (ev[0] | ev[1] << 8) <= 2 && (ev[6] | ev[7] << 8) == (int)op) {
+			if (rsp) {
+				memset(rsp, 0, 20);
+				memcpy(rsp, ev + 9, n - 9 > 20 ? 20 : (size_t)(n - 9));
+			}
+			return ev[8];
+		}
+		on_event(ev, (size_t)n);
+	}
+	return -1;
+}
+
+static int set(unsigned op, int on)
+{
+	uint8_t v = (uint8_t)on;
+
+	return cmd(op, &v, 1, 3000, NULL);
+}
+
+/*
+ * Is an SDP server running on the adapter: PSM 1 taken at its address, or at any (bluetoothd's)?
+ * 1, 0, or -1: not for us to find out (the PSM is root's), and then the controller isn't ours either.
+ */
+static int has_sdp(const bdaddr_t *adapter)
+{
+	int i, fd, r, e;
+
+	for (i = 0; i < 2; i++) {
+		struct sockaddr_l2 a = { .l2_family = AF_BLUETOOTH, .l2_psm = htole16(1) };
+
+		if (i)
+			a.l2_bdaddr = *adapter;
+		fd = socket(AF_BLUETOOTH, SOCK_SEQPACKET | SOCK_CLOEXEC, BTPROTO_L2CAP);
+		if (fd < 0)
+			return 0;	/* no L2CAP sockets at all: nobody has one */
+		r = bind(fd, (struct sockaddr *)&a, sizeof(a));
+		e = errno;
+		close(fd);
+		if (r < 0 && e == EADDRINUSE)
+			return 1;
+		if (r < 0 && e != EADDRNOTAVAIL)
+			return -1;
+	}
+	return 0;
+}
+
+int own_setup(int index, const char *store)
+{
+	struct sockaddr_hci a = { .hci_family = AF_BLUETOOTH, .hci_dev = HCI_DEV_NONE, .hci_channel = HCI_CHANNEL_CONTROL };
+	struct link_key lks[MAX_KEYS];
+	struct ltk ltks[MAX_LTKS];
+	struct irk irks[MAX_KEYS];
+	uint8_t buf[3 + MAX_LTKS * sizeof(struct ltk)], info[20], io = 3;	/* NoInputNoOutput */
+	int n_lk = 0, n_ltk = 0, n_irk = 0, fd, st;
+	bdaddr_t adapter;
+	char *p;
+
+	mgmt = socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC, BTPROTO_HCI);
+	if (mgmt < 0)
+		return OWN_NOT_ROOT;	/* or no Bluetooth in this kernel: the connect says so */
+	if (bind(mgmt, (struct sockaddr *)&a, sizeof(a)) < 0)
+		goto not_ours;
+	hci_index = (unsigned)index;
+	/* Read Info: address (6), version, manufacturer (2), supported and current settings (4 each) */
+	st = cmd(0x0004, NULL, 0, 3000, info);
+	if (st) {
+		say("btclient: no Bluetooth adapter hci", (char[]){ (char)('0' + index % 10), 0 }, "\n", NULL);
+		close(mgmt);
+		return OWN_FAILED;
+	}
+	memcpy(adapter.b, info, 6);
+	st = has_sdp(&adapter);
+	if (st < 0)
+		goto not_ours;
+	if (st) {
+		close(mgmt);
+		mgmt = -1;
+		return OWN_THEIRS;
+	}
+
+	p = app(dir, store);
+	*p++ = '/';
+	*app_addr(p, adapter.b) = 0;
+	fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd >= 0) {
+		unsigned char ents[1024];
+		long n, at;
+
+		while ((n = getdents_(fd, ents, sizeof(ents))) > 0)
+			for (at = 0; at < n; at += ents[at + 16] | ents[at + 17] << 8) {
+				const char *name = (const char *)ents + at + 19;	/* struct linux_dirent64: d_name */
+
+				if (strlen(name) == 17 && name[2] == ':')
+					load_device(name, lks, &n_lk, ltks, &n_ltk, irks, &n_irk);
+			}
+		close(fd);
+	}
+	/* keys, settings, then power: in bluetoothd's order, so the controller has them all as it comes up */
+	buf[0] = 0;	/* no debug keys */
+	buf[1] = (uint8_t)n_lk;
+	buf[2] = 0;
+	memcpy(buf + 3, lks, (size_t)n_lk * sizeof(lks[0]));
+	cmd(0x0012, buf, 3 + (size_t)n_lk * sizeof(lks[0]), 3000, NULL);
+	buf[0] = (uint8_t)n_ltk;
+	buf[1] = 0;
+	memcpy(buf + 2, ltks, (size_t)n_ltk * sizeof(ltks[0]));
+	cmd(0x0013, buf, 2 + (size_t)n_ltk * sizeof(ltks[0]), 3000, NULL);
+	buf[0] = (uint8_t)n_irk;
+	memcpy(buf + 2, irks, (size_t)n_irk * sizeof(irks[0]));
+	cmd(0x0030, buf, 2 + (size_t)n_irk * sizeof(irks[0]), 3000, NULL);
+	/* what the controller hasn't got is refused, and then it isn't needed: an LE-only one has no simple pairing */
+	set(0x000b, 1);		/* simple pairing */
+	set(0x000d, 1);		/* low energy */
+	if (info[10] & 8)	/* supported setting 11 */
+		set(0x002d, 1);	/* secure connections */
+	set(0x0009, 0);		/* not bondable, but for own_pair() */
+	cmd(0x0018, &io, 1, 3000, NULL);
+	if (set(0x0005, 1)) {
+		say("btclient: the Bluetooth adapter doesn't switch on (rfkill?)\n", NULL);
+		close(mgmt);
+		return OWN_FAILED;
+	}
+	return OWN_OURS;
+not_ours:
+	close(mgmt);
+	mgmt = -1;
+	return OWN_NOT_ROOT;
+}
+
+int own_pair(const bdaddr_t *peer, int type)
+{
+	uint8_t cp[8], rsp[20];
+	struct pollfd p = { .fd = mgmt, .events = POLLIN };
+	uint8_t ev[512];
+	ssize_t n;
+	int st;
+
+	memset(&pair, 0, sizeof(pair));
+	memcpy(pair.peer, peer->b, 6);
+	pair.le_type = type == BDADDR_LE_RANDOM ? type : BDADDR_LE_PUBLIC;
+	pair.on = 1;
+	set(0x0009, 1);		/* bondable: the keys are kept */
+	memcpy(cp, peer->b, 6);
+	cp[6] = (uint8_t)type;
+	cp[7] = 3;		/* NoInputNoOutput: "just works", as the box's side */
+	st = cmd(0x0019, cp, sizeof(cp), 40000, rsp);	/* Pair Device */
+	/* the rest of the keys follow the answer: an identity key, the classic key an LE pairing derives */
+	while (!st && poll(&p, 1, 1500) > 0 && (n = read(mgmt, ev, sizeof(ev))) >= 6)
+		on_event(ev, (size_t)n);
+	set(0x0009, 0);
+	pair.on = 0;
+	if (st) {
+		say("btclient: pairing failed: ",
+		    st < 0 ? "no answer from the controller" :
+		    st == 0x04 || st == 0x08 ? "no answer (is the box in pairing mode, and in range?)" :
+		    st == 0x05 || st == 0x0b || st == 0x10 ? "the box refused (is it in pairing mode? does it have an old pairing with this machine? \"btconsole devices\" on the box)" :
+		    st == 0x09 ? "paired already: remove the device's directory in the key store to pair again" :
+		    "the controller refused", "\n", NULL);
+		return -1;
+	}
+	if (!pair.has_lk && !pair.n_ltk) {
+		say("btclient: paired, but the kernel gave no key to keep: it lasts until this controller is switched off\n", NULL);
+		return 0;
+	}
+	return store_keys();
+}

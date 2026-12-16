@@ -92,10 +92,9 @@ int uuid_parse(const char *s, uint8_t out[16])
 				return -1;
 			continue;
 		}
-		if (!isxdigit((unsigned char)s[i]) || !isxdigit((unsigned char)s[i + 1]) ||
-		    sscanf(s + i, "%2x", &v) != 1)
+		if (bt_hex(s[i]) < 0 || bt_hex(s[i + 1]) < 0)
 			return -1;
-		out[n++] = v;
+		out[n++] = (uint8_t)(bt_hex(s[i]) << 4 | bt_hex(s[i + 1]));
 		i++;
 	}
 	return n == 16 ? 0 : -1;

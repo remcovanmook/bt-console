@@ -55,6 +55,7 @@ ZIG="python3 -m ziglang" tools/cross-build.sh            # all of them, or name 
 - **Linux:** the same binary as the server: `make`.
 - **macOS:** `cd macos && make` (Xcode command line tools) builds `btconsole`. `make universal` builds for Apple silicon and Intel. The key login's C (`src/clientauth.c`, `sshagent.c`, `sshkey.c` and the vendored crypto) is compiled per architecture with clang and called from Swift through `macos/src/bridge.h`.
 - **Windows:** `tools/cross-build.sh win-x86_64 win-aarch64`, on any machine with zig.
+- **btclient:** the client without the server, the forwarding and D-Bus, about 85 KB static, for machines too small for `btconsole`, with or without bluetoothd: [btclient/README.md](../btclient/README.md). It isn't in the releases or the packages.
 
 ## Making a release
 

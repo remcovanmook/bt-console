@@ -1,0 +1,76 @@
+# btclient: the console client without the server, the forwarding and D-Bus (btclient.c says what
+# it has). Not part of btconsole's packages or releases: build it where it is needed.
+#
+#   make                 static, with the C library CC brings (small with musl, large with glibc)
+#   make GATT= KEYS=     without the GATT service as a fallback, without logins with an ssh key
+#   make OWN=            without own.c: only for machines where bluetoothd always runs
+#   make HARDEN=1        the stack protector, as btconsole's release builds have
+#   ./cross-build.sh     for a list of targets, with zig
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo 0.1)
+CFLAGS  ?= -Os
+override CFLAGS += -Wall -Wextra -Wno-unused-parameter -DVERSION='"$(VERSION)"' -ffunction-sections -fdata-sections \
+		   -fno-asynchronous-unwind-tables -fno-unwind-tables -fomit-frame-pointer
+SRCS    := btclient.c ../src/term.c
+HDRS    := btclient.h $(wildcard ../src/*.h)
+
+# The controller itself, where no bluetoothd and no btconsole serve has it (own.c): keys, power,
+# pairing.
+OWN     ?= 1
+ifneq ($(OWN),)
+SRCS    += own.c
+else
+override CFLAGS += -DBTCLIENT_NO_OWN
+endif
+# From btconsole's own sources: the box's GATT service when neither stream opens, and logins with
+# an ssh key.
+GATT    ?= 1
+KEYS    ?= 1
+ifneq ($(GATT),)
+SRCS    += ../src/gatt.c ../src/telnet.c ../src/util.c
+override CFLAGS += -DBTCLIENT_GATT
+endif
+ifneq ($(KEYS),)
+SRCS    += ../src/clientauth.c ../src/sshagent.c ../src/sshkey.c ../src/sha256.c ../src/uecc.c \
+	   ../src/vendor/monocypher/monocypher.c ../src/vendor/monocypher/monocypher-ed25519.c
+override CFLAGS += -DBTCLIENT_KEYS
+endif
+
+# printf without floating point, in place of the C library's (printf.c says why): for what the
+# sources above use of it. Without them nothing calls printf at all.
+ifneq ($(GATT)$(KEYS),)
+SRCS    += printf.c
+endif
+
+ifdef HARDEN
+override CFLAGS += -fPIE -fstack-protector-strong
+LDFLAGS ?= -static-pie -s
+else
+override CFLAGS += -fno-stack-protector
+LDFLAGS ?= -static -s
+endif
+# The stack: a Linux without an MMU gives a program exactly what its PT_GNU_STACK asks for, and zig's
+# default there is 16 MB.
+STACK   ?= 65536
+override LDFLAGS += -Wl,--gc-sections -Wl,--build-id=none -Wl,-z,norelro -Wl,-z,stack-size=$(STACK) $(LDEXTRA)
+
+all: btclient
+
+OBJS    := $(patsubst %.c,obj/%.o,$(notdir $(SRCS)))
+vpath %.c . ../src ../src/vendor/monocypher
+
+obj/%.o: %.c $(HDRS) Makefile
+	@mkdir -p obj
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
+
+# no builtins: the compiler mustn't know better what printf is
+obj/printf.o: printf.c Makefile
+	@mkdir -p obj
+	$(CC) $(CPPFLAGS) $(CFLAGS) -fno-builtin -U_FORTIFY_SOURCE -c -o $@ $<
+
+btclient: $(OBJS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(OBJS)
+
+clean:
+	rm -rf btclient obj
+
+.PHONY: all clean

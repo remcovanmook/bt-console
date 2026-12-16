@@ -20,3 +20,5 @@ release/
 /tests/fuzz-att
 /tests/fuzz-telnet
 /tests/fuzz-ctl
+/btclient/btclient
+/btclient/obj/
