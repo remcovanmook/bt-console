@@ -131,7 +131,7 @@ uninstall:
 		$(addprefix $(DESTDIR)$(MANDIR)/man8/,$(notdir $(MAN8)))
 
 # Unit tests (no Bluetooth needed).
-check: tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test tests/term-test tests/sshkey-test tests/login-test
+check: tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test tests/term-test tests/sshkey-test tests/login-test tests/ctl-test
 	tests/kmsg-test
 	tests/peers-test
 	tests/access-test
@@ -139,6 +139,7 @@ check: tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test tests
 	tests/term-test
 	tests/sshkey-test
 	tests/login-test
+	tests/ctl-test
 	tools/check-man.sh
 
 tests/kmsg-test: tests/kmsg-test.c src/kmsg.c src/kmsg.h
@@ -168,14 +169,16 @@ tests/login-test: tests/login-test.c $(LOGIN) $(CRYPTO) src/access.c src/util.c 
 # decoder, and the box's side of the forwarding control channel. They say something only under the
 # sanitizers: make fuzz CC=gcc LDFLAGS= CFLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined"
 FUZZ_INPUTS ?= 200000
+# FUZZ_SEED=N: other inputs than the fixed ones (CI gives each run its own; the output names it)
+FUZZ_SEED ?=
 # no access list, passkey or control socket of this machine's: the lines fuzzed must not reach them
 FUZZ_FLAGS := -Isrc -Wno-unused-function -Wno-unused-variable -Wno-unused-const-variable \
 	      -USYSCONFDIR -DSYSCONFDIR='"/nonexistent/btconsole-fuzz"'
 fuzz: tests/fuzz-sdp tests/fuzz-att tests/fuzz-telnet tests/fuzz-ctl
-	tests/fuzz-sdp $(FUZZ_INPUTS)
-	tests/fuzz-att $(FUZZ_INPUTS)
-	tests/fuzz-telnet $(FUZZ_INPUTS)
-	tests/fuzz-ctl $(FUZZ_INPUTS)
+	tests/fuzz-sdp $(FUZZ_INPUTS) $(FUZZ_SEED)
+	tests/fuzz-att $(FUZZ_INPUTS) $(FUZZ_SEED)
+	tests/fuzz-telnet $(FUZZ_INPUTS) $(FUZZ_SEED)
+	tests/fuzz-ctl $(FUZZ_INPUTS) $(FUZZ_SEED)
 
 tests/fuzz-sdp: tests/fuzz.c src/sdp.c $(HDRS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(FUZZ_FLAGS) -DFUZZ_SDP $(LDFLAGS) -o $@ tests/fuzz.c
@@ -191,12 +194,18 @@ FUZZ_CTL := src/access.c src/auth.c src/pubkey.c src/crypt.c src/sha512crypt.c s
 tests/fuzz-ctl: tests/fuzz.c src/forward.c src/util.c $(FUZZ_CTL) $(HDRS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(FUZZ_FLAGS) -DFUZZ_CTL $(LDFLAGS) -o $@ tests/fuzz.c $(FUZZ_CTL)
 
+# the box's side of the forwarding control channel, with what it must and must not answer: the
+# fuzzer's harness (tests/fuzz.c), with assertions, and an access list of its own under tests/
+tests/ctl-test: tests/fuzz.c src/forward.c src/util.c $(FUZZ_CTL) $(HDRS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc -Wno-unused-function -Wno-unused-variable -Wno-unused-const-variable \
+		-USYSCONFDIR -DSYSCONFDIR='"$(CURDIR)/tests/ctl-test.etc"' -DFUZZ_CTL -DCTL_TEST $(LDFLAGS) -o $@ tests/fuzz.c $(FUZZ_CTL)
+
 # the peer table against a fake loop and backend (tests/peers-test.c)
 tests/peers-test: tests/peers-test.c src/peers.c $(HDRS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $(LDFLAGS) -o $@ tests/peers-test.c src/peers.c
 
 clean:
-	rm -f btconsole btconsole.service.tmp bluetooth-compat.conf.tmp tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test tests/term-test tests/sshkey-test tests/login-test \
+	rm -f btconsole btconsole.service.tmp bluetooth-compat.conf.tmp tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test tests/term-test tests/sshkey-test tests/login-test tests/ctl-test \
 		tests/fuzz-sdp tests/fuzz-att tests/fuzz-telnet tests/fuzz-ctl
 
 .PHONY: all check fuzz install install-bin install-conf install-systemd install-procd install-openrc install-sysvinit install-runit install-sdp install-man uninstall clean

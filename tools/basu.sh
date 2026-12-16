@@ -21,6 +21,22 @@ prefix=$(cd "$prefix" && pwd)
 work=$(dirname "$prefix")
 log=$work/basu.log
 
+# The source, where it is a git checkout (ours, from a build before this one, or a release's): at
+# the commit named above and unchanged, before anything built from it is used. A source tree
+# without git (a distribution's tarball, which has its own checksum) is taken as it is.
+check_src() {
+	[ -d "$BASU_SRC/.git" ] && [ -n "$BASU_COMMIT" ] || return 0
+	got=$(git -C "$BASU_SRC" rev-parse HEAD)
+	if [ "$got" != "$BASU_COMMIT" ]; then
+		echo "basu: $BASU_SRC is at $got, not $BASU_COMMIT: not building it (BASU_COMMIT= to accept another)" >&2
+		return 1
+	fi
+	if [ -n "$(git -C "$BASU_SRC" status --porcelain)" ]; then
+		echo "basu: $BASU_SRC has changes of its own: not building it (remove it to fetch it again)" >&2
+		return 1
+	fi
+}
+[ ! -d "$BASU_SRC" ] || check_src
 [ -f "$prefix/lib/libbasu.a" ] && exit 0
 need="meson ninja gperf"
 [ -d "$BASU_SRC" ] || need="git $need"	# git only to fetch it
@@ -29,12 +45,7 @@ for t in $need; do
 done
 if [ ! -d "$BASU_SRC" ]; then
 	git -c advice.detachedHead=false clone -q --depth 1 --branch "$BASU_TAG" "$BASU_URL" "$BASU_SRC"
-	got=$(git -C "$BASU_SRC" rev-parse HEAD)
-	if [ "$got" != "$BASU_COMMIT" ]; then
-		echo "basu: $BASU_TAG is $got, not $BASU_COMMIT: not building it (BASU_COMMIT= to accept another)" >&2
-		rm -rf "$BASU_SRC"
-		exit 1
-	fi
+	check_src || { rm -rf "$BASU_SRC"; exit 1; }
 fi
 rm -rf "$work/basu"
 if meson setup "$work/basu" "$BASU_SRC" ${cross:+--cross-file "$cross"} \

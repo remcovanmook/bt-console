@@ -65,9 +65,9 @@ ZIG="python3 -m ziglang" tools/cross-build.sh            # all of them, or name 
 4. **Upload:** `--draft` also uploads it as a draft GitHub release; gh needs write access to the repository. Otherwise: `gh release create vX.Y.Z --draft --verify-tag --notes-file release/vX.Y.Z.notes release/vX.Y.Z/*`. Check the draft and publish it.
 5. **The recipes and the add-on:** update the version and the two source checksums in `packaging/recipes/` (its README says where), and the version in `packaging/homeassistant/btconsole/config.yaml` (Home Assistant builds the add-on from that release), once the release is out.
 
-**Hardened:** the binaries `tools/cross-build.sh` makes are static position-independent executables, loaded at an address the kernel picks each time, and built with the stack protector. That is 4 to 10% more bytes. `make` on the box itself builds a plain static binary.
+**Hardened:** the binaries `tools/cross-build.sh` makes are static position-independent executables, loaded at an address the kernel picks each time, and built with the stack protector (btconsole's own code; basu and the C library are built as zig and meson build them). That is 4 to 10% more bytes. `make` on the box itself builds a plain static binary.
 
-**Pinned:** `tools/release.sh` refuses another zig or nfpm than the versions it names (`ZIG_VERSION`, `NFPM_VERSION`; set one to release with another on purpose), takes hexec at one commit, by its whole hash, and basu at a tag whose commit `tools/basu.sh` checks.
+**Pinned:** `tools/release.sh` refuses another zig or nfpm than the versions it names (`ZIG_VERSION`, `NFPM_VERSION`; set one to release with another on purpose), takes hexec at one commit, by its whole hash, and basu at a tag whose commit it checks on every run, with the source unchanged, as it does hexec's (`tools/basu.sh` checks the same for any build from a git checkout of basu).
 
 **Signed:** with `MINISIGN_KEY=FILE` the release gets `SHA256SUMS.minisig`, a [minisign](https://jedisct1.github.io/minisign/) signature over the checksums and so over every file, checked against `packaging/minisign.pub` before the script ends; the release notes then say how to check it. Once, to make the key: `minisign -G -s FILE -p packaging/minisign.pub`, and commit the public key. Without `MINISIGN_KEY` the release is as before, and the script says it isn't signed.
 
