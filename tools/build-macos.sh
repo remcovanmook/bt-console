@@ -7,7 +7,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 [ "$(uname -s)" = Darwin ] || { echo "build-macos: this runs on a Mac" >&2; exit 1; }
-VERSION=$(git describe --tags --always --dirty)
+VERSION=$(git describe --tags --match 'v[0-9]*' --always --dirty)
 make -s -C macos clean
 make -s -C macos universal VERSION="$VERSION" >/dev/null
 stage=$(mktemp -d "${TMPDIR:-/tmp}/btconsole-macos.XXXXXX")

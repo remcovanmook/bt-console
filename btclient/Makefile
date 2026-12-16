@@ -6,7 +6,11 @@
 #   make OWN=            without own.c: only for machines where bluetoothd always runs
 #   make HARDEN=1        the stack protector, as btconsole's release builds have
 #   ./cross-build.sh     for a list of targets, with zig
-VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo 0.1)
+# btclient's own version, from its own tags: btclient-vX.Y.Z (release.sh)
+VERSION ?= $(shell git describe --tags --match 'btclient-v[0-9]*' --always --dirty 2>/dev/null | sed 's/^btclient-//')
+ifeq ($(VERSION),)
+VERSION := 0.1
+endif
 CFLAGS  ?= -Os
 override CFLAGS += -Wall -Wextra -Wno-unused-parameter -DVERSION='"$(VERSION)"' -ffunction-sections -fdata-sections \
 		   -fno-asynchronous-unwind-tables -fno-unwind-tables -fomit-frame-pointer

@@ -2,7 +2,8 @@
 PREFIX    ?= /usr/local
 SYSCONFDIR ?= /etc
 UNITDIR   ?= $(SYSCONFDIR)/systemd/system
-VERSION   ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo 0.1)
+# btconsole's tags are vX.Y.Z; btclient has its own (btclient-vX.Y.Z, btclient/release.sh)
+VERSION   ?= $(shell git describe --tags --match 'v[0-9]*' --always --dirty 2>/dev/null || echo 0.1)
 CFLAGS    ?= -O2 -g
 # Static: the console is what you reach for when the box is broken, so it needs nothing from
 # userspace at runtime, not even ld.so. (LDFLAGS= on the command line builds it dynamic.)

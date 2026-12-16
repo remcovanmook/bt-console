@@ -2,7 +2,20 @@
 
 btclient is a small console client for `btconsole serve`. It is meant for machines where the 600 KB `btconsole` binary is too large, such as a 32-bit RISC-V board with a few megabytes of free RAM, an initramfs or a rescue image. The static binary is about 85 KB.
 
-btclient is not included in the btconsole releases or packages. Build it yourself for the machine that needs it.
+btclient has its own releases, separate from btconsole's. It is not in the btconsole releases or packages.
+
+## Download
+
+Each btclient release has one static binary per architecture, and no installer. The releases are tagged `btclient-vX.Y.Z` and are listed on the [releases page](https://github.com/remcovanmook/bt-console/releases). Download the binary for your architecture and make it executable:
+
+```bash
+curl -fsSLO https://github.com/remcovanmook/bt-console/releases/download/btclient-v0.1.0/btclient-linux-riscv32
+chmod +x btclient-linux-riscv32
+```
+
+The release notes list the available architectures. `SHA256SUMS` in each release has the checksums.
+
+The `releases/latest` link always points to btconsole, so a btclient download URL must name the tag.
 
 ## Usage
 
@@ -101,6 +114,17 @@ A build against musl is about 85 KB. A build against glibc is about 1 MB.
 The GATT client and the key login come from the btconsole sources (`src/gatt.c`, `src/clientauth.c` and the files they depend on). These sources use `printf`. The C library's `printf` supports long doubles, and on a 32-bit machine without an FPU this links in 128-bit soft-float arithmetic. `sscanf` links in the matching parser.
 
 To avoid this, btclient links its own `printf.c`, which supports strings and integers only. The three `sscanf` calls in the shared sources were replaced with hex parsers. Together this reduced the riscv32 binary from 125 KB to 85 KB, and the x86_64 binary from 110 KB to 88 KB.
+
+## Making a release
+
+btclient is versioned separately from btconsole. Its tags are `btclient-vX.Y.Z`. btconsole's version ignores these tags, and btclient's version ignores btconsole's `vX.Y.Z` tags.
+
+1. Tag the commit: `git tag -a btclient-vX.Y.Z` and push the tag.
+2. On a Linux build host with zig, at the tag, run `btclient/release.sh`. It builds every target into `release/btclient-vX.Y.Z/`, with `SHA256SUMS` and `btclient-licenses.txt`, and writes the release notes to `release/btclient-vX.Y.Z.notes`. With `MINISIGN_KEY=FILE` it also signs `SHA256SUMS`.
+3. Upload it as a draft: `btclient/release.sh --draft`, or `gh release create btclient-vX.Y.Z --draft --verify-tag --latest=false --title "btclient vX.Y.Z" --notes-file release/btclient-vX.Y.Z.notes release/btclient-vX.Y.Z/*`.
+4. Publish it with `gh release edit btclient-vX.Y.Z --draft=false --latest=false`.
+
+A btclient release must never be marked as the latest release. The btconsole installer is downloaded from `releases/latest/download/`, and that link follows the latest release. When publishing in the GitHub web interface, clear "Set as the latest release".
 
 ## Sizes
 
