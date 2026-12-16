@@ -8,7 +8,7 @@
 set -eu
 
 BTSHARE_URL=${BTSHARE_URL:-https://github.com/remcovanmook/btshare}
-BTSHARE_COMMIT=${BTSHARE_COMMIT:-e7ac9ce74452398ea62ccf3b4ae99648de85b4af}
+BTSHARE_COMMIT=${BTSHARE_COMMIT:-ef18a64c8645d6824284690200332c84ad361015}
 
 dir=${1:?usage: btclient/btshare.sh DIR}
 [ -f "$dir/include/btshare.h" ] && exit 0
