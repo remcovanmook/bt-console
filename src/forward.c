@@ -847,7 +847,7 @@ static bdaddr_t le_bind_addr(void)
 {
 	bdaddr_t a = bt_addr_any;
 
-	if (backend == BACKEND_OWN)
+	if (backend != BACKEND_BLUETOOTHD)
 		return own_addr;
 	if (opt.sel.name && opt.sel.by_addr)
 		return opt.sel.addr;

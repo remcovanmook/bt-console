@@ -38,6 +38,7 @@
 #include "daemon.h"
 #include "devices.h"
 #include "ev.h"
+#include "share.h"
 #include "util.h"
 
 #define BUTTON_RETRY_MS	10000	/* a button device that went away (USB): try again this often */
@@ -180,7 +181,8 @@ int pairing_open(unsigned secs, int classic, char *why, size_t len)
 		logmsg("pairing mode: discoverable over classic too: BLE is off (--no-ble)");
 		ble = 0;
 	}
-	r = backend == BACKEND_OWN ? own_pair_open(secs, ble, why, len) : bluez_pair_open(secs, ble, why, len);
+	r = backend == BACKEND_OWN ? own_pair_open(secs, ble, why, len) :
+	    backend == BACKEND_SHARE ? share_pair_open(secs, ble, why, len) : bluez_pair_open(secs, ble, why, len);
 
 	if (r == 0)
 		led_blink();
@@ -191,13 +193,15 @@ void pairing_stop(void)
 {
 	if (backend == BACKEND_OWN)
 		own_pair_stop();
+	else if (backend == BACKEND_SHARE)
+		share_pair_stop();
 	else
 		bluez_pair_stop();
 }
 
 long long pairing_left(void)
 {
-	return backend == BACKEND_OWN ? own_pair_left() : bluez_pair_left();
+	return backend == BACKEND_OWN ? own_pair_left() : backend == BACKEND_SHARE ? share_pair_left() : bluez_pair_left();
 }
 
 /* ---- in the daemon: the button ---- */

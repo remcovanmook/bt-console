@@ -68,6 +68,22 @@ under the own backend, or leaves it under the bluetoothd backend,
 stops, and the init system starts it again on the other.
 .Nm btconsole status
 says which one runs.
+.Pp
+A third, the
+.Em share backend ,
+is used only when
+.Fl -backend Cm share
+asks for it.
+The daemon then owns nothing of the adapter: it is one of the programs that
+share it through the btshare library.
+New keys go to btshare's directory
+.Pq Pa /var/lib/btshare ;
+those in
+.Pa /var/lib/bluetooth
+are still used.
+A link is ended only when no other program uses the device, and the GATT
+connection of a device is not closed when its session ends, because other
+programs' services use it too.
 .Sh OPTIONS
 .Ss The console, on every transport
 .Bl -tag -width Ds
@@ -91,7 +107,7 @@ Where it has nothing for an adapter, as in a container beside the host's
 bluetoothd, bluetoothd's own word on each device counts: its
 .Sy Bonded
 property.
-.It Fl -backend Cm auto | bluetoothd | own
+.It Fl -backend Cm auto | bluetoothd | own | share
 .Cm auto ,
 the default: through bluetoothd when it is on the system bus, else owning the
 controller itself.
@@ -100,6 +116,13 @@ only through bluetoothd, waiting for it when it isn't there yet; for a container
 beside the host's bluetoothd, which must keep the controller.
 .Cm own :
 always owning the controller, never looking for bluetoothd.
+.Cm share :
+as one of the programs on an adapter that is shared through btshare, with no
+bluetoothd.
+Other programs that use btshare can advertise, scan, pair and offer services on
+the same adapter.
+It is never chosen by
+.Cm auto .
 .It Fl -idle-timeout Ar time
 Log a session out after
 .Ar time

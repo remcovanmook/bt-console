@@ -19,6 +19,7 @@
 #include "ev.h"
 #include "links.h"
 #include "peers.h"
+#include "share.h"
 #include "util.h"
 
 #define MGMT_OP_READ_INDEX_LIST		0x0003
@@ -141,6 +142,8 @@ static void le_interval(uint16_t index)
 	int min = opt.le_int_min, max = opt.le_int_max;
 	uint8_t cp[10];
 
+	if (backend == BACKEND_SHARE)
+		return;		/* one setting for the adapter: btshare gives it what its programs want (share.c) */
 	if (!min && !le_interval_set)
 		return;
 	if (!min)
@@ -219,6 +222,19 @@ static void on_mgmt(int sock, short revents, void *ud)
 			else
 				remember(addr, idx, 0);
 			peers_link_up(idx, addr, b, b == BEARER_LE ? !!(p[7] & MGMT_DEV_INITIATED) : -1);
+			if (backend == BACKEND_SHARE) {
+				size_t end = plen >= 13 ? 13 + (size_t)(p[11] | p[12] << 8) : 0, i;
+
+				share_link_up(addr, b, p[6]);
+				/* its name, from what it sent as it connected: the complete one */
+				for (i = 13; end <= plen && i + 1 < end && p[i]; i += (size_t)p[i] + 1)
+					if (p[i + 1] == 0x09 && i + p[i] < end) {
+						char name[64];
+
+						snprintf(name, sizeof(name), "%.*s", p[i] - 1, (const char *)p + i + 2);
+						share_name(addr, name);
+					}
+			}
 			if (backend == BACKEND_BLUETOOTHD)
 				bluez_link_up(idx, addr, b, b == BEARER_LE ? !!(p[7] & MGMT_DEV_INITIATED) : -1);
 			break;
@@ -251,6 +267,8 @@ static void on_mgmt(int sock, short revents, void *ud)
 				break;
 			addr_of(p, addr, &b);
 			peers_link_down(addr, b);
+			if (backend == BACKEND_SHARE)
+				share_link_down(addr, b);
 			if (backend == BACKEND_BLUETOOTHD)
 				bluez_link_down(addr, b);
 			break;

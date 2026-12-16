@@ -92,6 +92,8 @@ static int by_name(const void *a, const void *b)
 #ifndef BT_STORAGE
 #define BT_STORAGE	"/var/lib/bluetooth"
 #endif
+#define SHARE_STORAGE	"/var/lib/btshare"
+#define NAMES_DIR	"/var/lib/btconsole/names"
 
 /* One value of a device's info file, as btconsole serve and bluetoothd keep it; 0 or -1. */
 static int info_value(const char *path, const char *group, const char *key, char *out, size_t len)
@@ -121,21 +123,54 @@ static int info_value(const char *path, const char *group, const char *key, char
  * whose address is ADAPTER. Paired and bonded mean a stored key, as for bluetoothd; whether one
  * is connected isn't known.
  */
+/* A device's name where the key file has none: what the daemon noted when it connected (share.c). */
+static int noted_name(const char *address, char *out, size_t len)
+{
+	char path[128];
+	FILE *f;
+
+	snprintf(path, sizeof(path), NAMES_DIR "/%s", address);
+	f = fopen(path, "re");
+	if (!f)
+		return -1;
+	if (!fgets(out, (int)len, f))
+		out[0] = 0;
+	fclose(f);
+	out[strcspn(out, "\r\n")] = 0;
+	return out[0] ? 0 : -1;
+}
+
+static int list_store(const char *root, const char *adapter, struct bt_device *devs, int n, int max);
+
+/*
+ * Two directories: the one that btshare's programs keep their keys in (the daemon's share
+ * backend), then bluetoothd's. A device in both is listed once, from the first, as btshare loads it.
+ */
 static int list_stored(const char *adapter, struct bt_device *devs, int max)
 {
-	DIR *top = opendir(BT_STORAGE), *d;
-	struct dirent *a, *e;
-	char path[600], v[64];
-	int n = 0;
+	int n = list_store(SHARE_STORAGE, adapter, devs, 0, max), m;
 
-	if (!top) {
+	m = list_store(BT_STORAGE, adapter, devs, n < 0 ? 0 : n, max);
+	if (m < 0 && n < 0) {
 		fprintf(stderr, "btconsole: %s: %s\n", BT_STORAGE, strerror(errno));
 		return -1;
 	}
+	return m < 0 ? n : m;
+}
+
+static int list_store(const char *root, const char *adapter, struct bt_device *devs, int n, int max)
+{
+	DIR *top = opendir(root), *d;
+	struct dirent *a, *e;
+	char path[600], v[64];
+	int k;
+
+	if (!top)
+		return -1;
 	while ((a = readdir(top))) {
 		if (strlen(a->d_name) != 17 || (adapter && strcasecmp(adapter, a->d_name)))
 			continue;
-		snprintf(path, sizeof(path), "%s/%s", BT_STORAGE, a->d_name);
+		snprintf(path, sizeof(path), "%s/%s", root, a->d_name);
 		if (!(d = opendir(path)))
 			continue;
 		while ((e = readdir(d)) && n < max) {
@@ -143,7 +178,12 @@ static int list_stored(const char *adapter, struct bt_device *devs, int max)
 
 			if (strlen(e->d_name) != 17 || e->d_name[2] != ':')
 				continue;
-			snprintf(path, sizeof(path), "%s/%s/%s/info", BT_STORAGE, a->d_name, e->d_name);
+			for (k = 0; k < n; k++)
+				if (!strcasecmp(devs[k].address, e->d_name) && !strcasecmp(devs[k].adapter, a->d_name))
+					break;
+			if (k < n)
+				continue;	/* listed from the directory before this one */
+			snprintf(path, sizeof(path), "%s/%s/%s/info", root, a->d_name, e->d_name);
 			dv.bonded = info_value(path, "LinkKey", "Key", v, sizeof(v)) == 0 ||
 				    info_value(path, "LongTermKey", "Key", v, sizeof(v)) == 0 ||
 				    info_value(path, "PeripheralLongTermKey", "Key", v, sizeof(v)) == 0 ||
@@ -156,7 +196,8 @@ static int list_stored(const char *adapter, struct bt_device *devs, int max)
 			snprintf(dv.adapter, sizeof(dv.adapter), "%s", a->d_name);
 			/* as bluetoothd's Alias: the alias, the name, or the address with dashes */
 			if ((info_value(path, "General", "Alias", dv.name, sizeof(dv.name)) < 0 || !dv.name[0]) &&
-			    (info_value(path, "General", "Name", dv.name, sizeof(dv.name)) < 0 || !dv.name[0])) {
+			    (info_value(path, "General", "Name", dv.name, sizeof(dv.name)) < 0 || !dv.name[0]) &&
+			    noted_name(e->d_name, dv.name, sizeof(dv.name)) < 0) {
 				char *c;
 
 				snprintf(dv.name, sizeof(dv.name), "%s", e->d_name);

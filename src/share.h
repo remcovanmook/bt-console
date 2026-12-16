@@ -1,0 +1,33 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* The share backend (share.c): the daemon as one of the programs on an adapter shared through btshare. */
+#ifndef BTCONSOLE_SHARE_H
+#define BTCONSOLE_SHARE_H
+
+#include "daemon.h"
+
+int share_start(void);
+void share_stop(void);
+void share_reload(void);
+void share_status(say_fn say, void *ud);
+/* Pairing mode, as the own backend's. */
+int share_pair_open(unsigned secs, int ble, char *why, size_t len);
+void share_pair_stop(void);
+long long share_pair_left(void);
+int share_remove(const char *peer);
+/* Has PEER a key here: a long-term key (le), or a link key? And where its key file is. */
+int share_has_keys(const char *peer, int le);
+const char *share_storage(const char *peer);
+/* The console's advertisement, GATT service and Serial Port record. */
+void share_advertise(void);
+void share_service_on(unsigned with_psm);
+void share_service_off(const char *why);
+int share_service_is_on(void);
+void share_record(unsigned channel);
+int share_record_is_on(void);
+/* From links.c and the peer table. */
+void share_link_up(const char *addr, enum bearer b, int type);
+void share_link_down(const char *addr, enum bearer b);
+void share_name(const char *addr, const char *name);
+void share_disconnect(int index, const char *addr, enum bearer b);
+
+#endif

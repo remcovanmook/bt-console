@@ -100,6 +100,35 @@ What a backend provides:
 | link up/down per device and bearer | mgmt events | mgmt events (read-only) |
 | disconnect a device, remove a bond | mgmt | mgmt; `RemoveDevice` |
 
+### The share backend
+
+A third backend, `src/share.c`, is taken only with `--backend share`. The daemon is then one of the programs on an adapter that is shared through [btshare](https://github.com/remcovanmook/btshare), and owns nothing of it. It is meant to replace the own backend once it has run on the test boxes.
+
+What btshare does for it:
+
+| | share |
+|---|---|
+| the adapter, and its coming and going | btshare's join, and its events |
+| connectable, advertising | btshare: an advertisement item, kept on air by the library; a record item makes the adapter connectable |
+| the Serial Port record | a record item, in the SDP server that the programs share |
+| the GATT service, writes, notifications | a GATT service item; whichever program holds the GATT server's place serves it, and a notification goes to one device (`bts_notify_to`) |
+| pairing window, yes/no to a pairing | a pairing item: `allow` for the kernel's question, `store` before a key is kept |
+| keys: bonded?, key type for the link report | `bts_device_keys`; the files are in `/var/lib/btshare`, and those in `/var/lib/bluetooth` are still read |
+| link up/down per device and bearer | mgmt events, read-only, as under bluetoothd |
+| disconnect a device, remove a bond | `bts_unuse`: the link goes if no other program uses the device; `bts_forget_links` for a removed device |
+
+What stays the daemon's own: its listeners. The RFCOMM channel, the LE channel and the forwarding channels are kernel sockets that the daemon opens itself, as under the other backends, because the process of a session holds the connection.
+
+What it does differently from the own backend, because the adapter is shared:
+
+- **Nothing is switched off and no setting is forced.** The own backend removes every advertisement at start, answers every pairing on the adapter, and puts connectable back whenever it goes. Here btshare switches on what its programs need, and the daemon touches only its own advertisement, its own pairing window and its own records.
+- **A link is ended only when nobody else uses the device.** The daemon records a use of every paired device that has a link, and the peer table's wish to drop an idle link takes that record back: the link ends if no other program has one.
+- **The ATT connection is not closed** when a session on the service ends or a stranger lingers: other programs' services use it.
+- **The pairing policy is the same, by other means.** The first device to pair closes pairing mode; the window stays three more seconds for the rest of its keys. A device that has keys already is refused: at the kernel's question where it asks, and before the key is stored where it does not. btshare takes a refused key out of the kernel and ends its link.
+- **Device names** are noted in `/var/lib/btconsole/names` when a paired device connects, because btshare's key files hold keys only. `btconsole devices` lists the devices of both key directories.
+- **The LE connection interval** is a wish stated to btshare, which gives the adapter the shortest that any program wants.
+- **Not there:** GATT over classic Bluetooth (PSM 31), the thirteen RFCOMM channels that the own backend holds to refuse them the way bluetoothd does, and the same GATT handles as under bluetoothd. A Mac that knew the box from bluetoothd has to forget it and pair again; one that pairs with a box on this backend does not ask for any of them.
+
 **If bluetoothd appears** on a box where the daemon owns the controller, the two would fight over it. The daemon watches for `org.bluez` to get an owner, logs it, and exits; the init system restarts it, and it starts on the bluetoothd backend. When bluetoothd goes away, the same in reverse. It never shares the controller with bluetoothd. The keys stay in bluetoothd's format and place, so switching loses no pairings.
 
 **The same GATT handles on both.** macOS caches a paired device's handles. Under bluetoothd the service is registered at fixed object paths in a fixed order, and the handle bluetoothd gave it is kept in `/var/lib/btconsole/ble-handle`; the own backend lays out its table as bluetoothd does (Generic Access, Generic Attribute, Device Information, then the service at that handle), so a Mac finds the console where it expects it on either.

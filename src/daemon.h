@@ -56,8 +56,11 @@ struct options {
 
 extern struct options opt;
 
-/* Chosen at startup: bluetoothd if it is on the system bus, else our own (own.c). */
-enum backend { BACKEND_OWN, BACKEND_BLUETOOTHD };
+/*
+ * Chosen at startup: bluetoothd if it is on the system bus, else our own (own.c). The share
+ * backend (share.c) is taken only when asked for: the adapter is then shared with other programs.
+ */
+enum backend { BACKEND_OWN, BACKEND_BLUETOOTHD, BACKEND_SHARE };
 extern enum backend backend;
 
 /* btconsole serve [options] [-- command]: argv[0] is "serve". */
