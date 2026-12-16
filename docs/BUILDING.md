@@ -23,6 +23,8 @@ sudo make install
 
 `make` builds `btconsole`, the server and the client in one binary. `make check` runs the unit tests, and checks the man pages in `man/`: that they render without warnings (with `mandoc` or `groff`, where one is installed), and that every long option the binary takes is in them (`tools/check-man.sh`).
 
+`make OWN=1` builds the own backend in as well (`--backend own`: the daemon owns the controller alone, with its own GATT and SDP servers). A normal build leaves it out.
+
 `make fuzz` builds and runs four fuzzers of what reads bytes from the other end (`tests/fuzz.c`): the SDP and ATT servers, the Telnet decoder and the box's side of the forwarding control channel, 200,000 mutated inputs each. They find something only under the sanitizers: `make fuzz CC=gcc LDFLAGS= CFLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined"`, which is what CI runs.
 
 **`make install`** puts the binaries in `/usr/local/bin` (`/usr/bin` on OpenWrt), `/etc/btconsole/btconsole.conf` if there is none yet, the man pages in `$(PREFIX)/share/man` (`make install-man`; `MANDIR=` puts them elsewhere), and one service, `btconsole serve`, for the init system it finds: systemd, procd (OpenWrt), OpenRC, runit or sysvinit. `make install INIT=runit` picks one. The service files are in `init/`:

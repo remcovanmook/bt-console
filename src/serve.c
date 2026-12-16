@@ -135,7 +135,11 @@ static void serve_usage(FILE *f)
 		"                        share; bluetoothd: only through it, waiting for it (a\n"
 		"                        container beside the host's bluetoothd); share: as one of\n"
 		"                        the programs on an adapter shared through btshare, with\n"
-		"                        no bluetoothd; own: owning the controller alone\n"
+		"                        no bluetoothd"
+#ifdef OWN_BACKEND
+		"; own: owning the controller alone"
+#endif
+		"\n"
 		"      --idle-timeout T  log a session out after T with no input from the client\n"
 		"                        (seconds, or e.g. 15m, 1h; 0 = never, the default). It\n"
 		"                        warns a minute before\n"
@@ -407,7 +411,12 @@ static int parse_options(struct options *o, char *err, size_t errlen, int *help)
 			else if (!strcmp(a, "bluetoothd"))
 				o->want = BACKEND_BLUETOOTHD;
 			else if (!strcmp(a, "own"))
+#ifdef OWN_BACKEND
 				o->want = BACKEND_OWN;
+#else
+				return snprintf(err, errlen, "--backend own: this build has no own backend (it is built in with make OWN=1); "
+						"without bluetoothd the daemon runs on the share backend"), -1;
+#endif
 			else if (!strcmp(a, "share"))
 				o->want = BACKEND_SHARE;
 			else

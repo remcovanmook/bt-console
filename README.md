@@ -427,9 +427,9 @@ Up to version 0.7 a box without bluetoothd ran the own backend. After the upgrad
 2. On the Mac: System Settings → Bluetooth → ⓘ → Forget This Device.
 3. On the box: `sudo btconsole pairing --now`, and on the Mac: `btconsole NAME`.
 
-A box that should not change yet can stay on the own backend with `backend own` in `/etc/btconsole/btconsole.conf`.
+### The own backend
 
-`--backend own` is the daemon's earlier way without bluetoothd: it owns the controller alone, lays out its GATT server as bluetoothd does, and can take over from bluetoothd and back without any re-pairing. It is still there for a box that needs that.
+The own backend is the daemon's earlier way without bluetoothd: it owns the controller alone, lays out its GATT server as bluetoothd does, and can take over from bluetoothd and back without any re-pairing. It is still in the source, but a normal build and the released binaries leave it out. A box that should stay on it needs a build with `make OWN=1`, and `backend own` in `/etc/btconsole/btconsole.conf`. A build without it refuses `backend own` and says so.
 
 ## More
 

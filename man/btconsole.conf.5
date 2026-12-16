@@ -57,6 +57,9 @@ How the daemon uses the adapter.
 Default
 .Cm auto :
 through bluetoothd when it runs, else the share backend.
+.Cm own
+is only in a build made with
+.Ql make OWN=1 .
 .It Cm max-sessions Ar n
 Sessions open at once, on every transport together, 1 to 1000.
 Default 8.
