@@ -6,9 +6,10 @@
  * kernel does the pairing itself and keeps what it was given after btclient has gone, so the next
  * run finds the controller as this one left it and loads the same keys again.
  *
- * The keys are kept where bluetoothd keeps them and in its format (src/own.c has the details):
- * <store>/<adapter>/<device>/info. A bluetoothd or a btconsole serve installed later finds them
- * there, and btclient finds theirs.
+ * The keys are kept in bluetoothd's format (src/own.c has the details), in btclient's own
+ * directory: <store>/<adapter>/<device>/info. Not in bluetoothd's: a machine may start bluetoothd
+ * when it finds a pairing there (the ESP32-S31 image does at boot), and a pairing made here isn't
+ * a reason to. Bluetoothd's keys are read too, so its pairings work while it doesn't run.
  *
  * Where something else has the controller, this touches nothing: the keys are in the kernel
  * already, and pairing is that program's business. The sign of it is an SDP server, which both
@@ -22,6 +23,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "btclient.h"
@@ -32,6 +34,8 @@ struct ltk { uint8_t addr[7], type, central, enc_size; uint16_t ediv; uint64_t r
 struct irk { uint8_t addr[7], val[16]; } __attribute__((packed));
 
 #define MAX_KEYS	16
+#define PAIR_TRY_MS	5000
+#define PAIR_TRIES	3
 #define MAX_LTKS	28	/* what one management command holds */
 
 static int mgmt = -1;
@@ -97,19 +101,6 @@ static char *app_key(char *p, const uint8_t val[16])
 	return p;
 }
 
-static char *app_addr(char *p, const uint8_t a[6])
-{
-	int i;
-
-	for (i = 5; i >= 0; i--) {
-		*p++ = "0123456789ABCDEF"[a[i] >> 4];
-		*p++ = "0123456789ABCDEF"[a[i] & 15];
-		if (i)
-			*p++ = ':';
-	}
-	return p;
-}
-
 /* ---- the key files ---- */
 
 /* The value of KEY in [GROUP] of a key file's TEXT (it ends at the line's end), or NULL. */
@@ -160,9 +151,9 @@ static int info_key(const char *text, const char *group, uint8_t val[16])
 	return 0;
 }
 
-static char *info_path(char *path, const char *peer)
+static char *info_path(char *path, const char *in, const char *peer)
 {
-	char *p = app(path, dir);
+	char *p = app(path, in);
 
 	*p++ = '/';
 	p = app(p, peer);
@@ -170,7 +161,7 @@ static char *info_path(char *path, const char *peer)
 }
 
 /* One device's keys, as bluetoothd's load_devices() takes them from its file. */
-static void load_device(const char *peer, struct link_key *lks, int *n_lk, struct ltk *ltks, int *n_ltk,
+static void load_device(const char *in, const char *peer, struct link_key *lks, int *n_lk, struct ltk *ltks, int *n_ltk,
 			struct irk *irks, int *n_irk)
 {
 	static const char *const groups[] = { "LongTermKey", "PeripheralLongTermKey", "SlaveLongTermKey" };
@@ -183,7 +174,14 @@ static void load_device(const char *peer, struct link_key *lks, int *n_lk, struc
 
 	if (parse_addr(peer, &ba) < 0)
 		return;
-	*app(info_path(path, peer), "/info") = 0;
+	/* a device that has keys already (from the store read before this one) keeps those */
+	for (i = 0; i < *n_lk; i++)
+		if (!memcmp(lks[i].addr, ba.b, 6))
+			return;
+	for (i = 0; i < *n_ltk; i++)
+		if (!memcmp(ltks[i].addr, ba.b, 6))
+			return;
+	*app(info_path(path, in, peer), "/info") = 0;
 	fd = open(path, O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
 		return;
@@ -221,6 +219,29 @@ static void load_device(const char *peer, struct link_key *lks, int *n_lk, struc
 		memcpy(irks[(*n_irk)++].addr, addr, 7);
 }
 
+/* The keys of every device in <STORE>/<ADAPTER>. */
+static void load_store(const char *store, const char *adapter, struct link_key *lks, int *n_lk,
+		       struct ltk *ltks, int *n_ltk, struct irk *irks, int *n_irk)
+{
+	unsigned char ents[1024];
+	char in[200];
+	long n, at;
+	int fd;
+
+	*app(app(app(in, store), "/"), adapter) = 0;
+	fd = open(in, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd < 0)
+		return;
+	while ((n = getdents_(fd, ents, sizeof(ents))) > 0)
+		for (at = 0; at < n; at += ents[at + 16] | ents[at + 17] << 8) {
+			const char *name = (const char *)ents + at + 19;	/* struct linux_dirent64: d_name */
+
+			if (strlen(name) == 17 && name[2] == ':')
+				load_device(in, name, lks, n_lk, ltks, n_ltk, irks, n_irk);
+		}
+	close(fd);
+}
+
 /* The keys of the pairing just made, as a new info file for the device: what was there is replaced. */
 static int store_keys(void)
 {
@@ -228,9 +249,9 @@ static int store_keys(void)
 	const uint8_t *id = pair.n_ltk ? pair.ltk[0].addr : pair.has_lk ? pair.lk.addr : pair.peer;
 	int fd, i, ok;
 
-	*app_addr(peer, id) = 0;
+	*put_addr(peer, id) = 0;
 	/* the directories, one by one: a machine that never had bluetoothd has none of them */
-	end = info_path(path, peer);
+	end = info_path(path, dir, peer);
 	*end = 0;
 	for (p = path + 1; p <= end; p++)
 		if (*p == '/' || p == end) {
@@ -280,6 +301,71 @@ static int store_keys(void)
 	return ok ? 0 : -1;
 }
 
+/* ---- scanning ---- */
+
+#define SCAN_MS		5000
+#define MAX_FOUND	16
+
+/* The boxes a scan found: btconsole serve advertises the Nordic UART Service. */
+static struct {
+	int on;
+	int n;
+	struct {
+		uint8_t addr[7];	/* the address, and its type */
+		int8_t rssi;
+		char name[40];
+	} dev[MAX_FOUND];
+} scan;
+
+/* 6e400001-b5a3-f393-e0a9-e50e24dcca9e, as it is in an advertisement: the last byte first */
+static const uint8_t nus_uuid[16] = { 0x9e, 0xca, 0xdc, 0x24, 0x0e, 0xe5, 0xa9, 0xe0,
+				      0x93, 0xf3, 0xa3, 0xb5, 0x01, 0x00, 0x40, 0x6e };
+
+/* A Device Found event's parameters: address (7), RSSI, flags (4), the advertisement's length (2), and it. */
+static void found(const uint8_t *p, size_t n)
+{
+	const uint8_t *name = NULL;
+	size_t end, i, k, nl = 0;
+	int box = 0, at;
+
+	if (n < 14 || p[6] == BDADDR_BREDR)
+		return;
+	end = 14 + (p[12] | p[13] << 8);
+	if (end > n)
+		return;
+	for (i = 14; i + 1 < end && p[i]; i += p[i] + 1u) {
+		const uint8_t *d = p + i + 2;
+		size_t dl = p[i] - 1u;
+
+		if (i + 1 + p[i] > end)
+			break;
+		if (p[i + 1] == 0x06 || p[i + 1] == 0x07)	/* 128-bit service UUIDs */
+			for (k = 0; k + 16 <= dl; k += 16)
+				box |= !memcmp(d + k, nus_uuid, 16);
+		if (p[i + 1] == 0x08 || p[i + 1] == 0x09) {	/* its name, shortened or whole */
+			name = d;
+			nl = dl;
+		}
+	}
+	for (at = 0; at < scan.n && memcmp(scan.dev[at].addr, p, 7); at++)
+		;
+	if (at == scan.n) {	/* new: only a box; one known already may send its name apart */
+		if (!box || scan.n == MAX_FOUND)
+			return;
+		memset(&scan.dev[at], 0, sizeof(scan.dev[at]));
+		memcpy(scan.dev[at].addr, p, 7);
+		scan.n++;
+	}
+	scan.dev[at].rssi = (int8_t)p[7];
+	if (name) {
+		if (nl > sizeof(scan.dev[at].name) - 1)
+			nl = sizeof(scan.dev[at].name) - 1;
+		for (k = 0; k < nl; k++)	/* the device's words, on our terminal */
+			scan.dev[at].name[k] = name[k] < 0x20 || name[k] == 0x7f ? '?' : (char)name[k];
+		scan.dev[at].name[nl] = 0;
+	}
+}
+
 /* ---- the management socket ---- */
 
 /* An event that isn't the answer waited for: the keys of the pairing, and its question. */
@@ -289,9 +375,15 @@ static void on_event(const uint8_t *buf, size_t n)
 	const uint8_t *p = buf + 6;
 	uint8_t hdr_and_addr[6 + 7] = { 0x1c, 0, (uint8_t)hci_index, (uint8_t)(hci_index >> 8), 7, 0 };
 
-	if (!pair.on || (buf[2] | buf[3] << 8) != (int)hci_index)
+	if ((buf[2] | buf[3] << 8) != (int)hci_index)
 		return;
 	n -= 6;
+	if (scan.on && ev == 0x0012) {
+		found(p, n);
+		return;
+	}
+	if (!pair.on)
+		return;
 	switch (ev) {
 	case 0x000f:	/* User Confirmation Request: "just works" needs a yes; ours, for the device asked for */
 		if (n < 7 || memcmp(p, pair.peer, 6))
@@ -397,9 +489,9 @@ int own_setup(int index, const char *store)
 	struct ltk ltks[MAX_LTKS];
 	struct irk irks[MAX_KEYS];
 	uint8_t buf[3 + MAX_LTKS * sizeof(struct ltk)], info[20], io = 3;	/* NoInputNoOutput */
-	int n_lk = 0, n_ltk = 0, n_irk = 0, fd, st;
+	int n_lk = 0, n_ltk = 0, n_irk = 0, st;
 	bdaddr_t adapter;
-	char *p;
+	char name[18];
 
 	mgmt = socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC, BTPROTO_HCI);
 	if (mgmt < 0)
@@ -413,7 +505,12 @@ int own_setup(int index, const char *store)
 		char n[12];
 
 		n[put_num(n, (unsigned)index)] = 0;
-		say("btclient: the kernel doesn't answer for adapter hci", n, "\n", NULL);
+		/* Invalid Index for a device that exists: a program has it to itself (an HCI user channel) */
+		if (st == 0x11)
+			say("btclient: another program has adapter hci", n, " to itself (a proxy or scanner that "
+			    "uses the adapter directly, such as ble-ha): stop that program first\n", NULL);
+		else
+			say("btclient: the kernel doesn't answer for adapter hci", n, "\n", NULL);
 		close(mgmt);
 		return OWN_FAILED;
 	}
@@ -427,23 +524,12 @@ int own_setup(int index, const char *store)
 		return OWN_THEIRS;
 	}
 
-	p = app(dir, store);
-	*p++ = '/';
-	*app_addr(p, adapter.b) = 0;
-	fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-	if (fd >= 0) {
-		unsigned char ents[1024];
-		long n, at;
-
-		while ((n = getdents_(fd, ents, sizeof(ents))) > 0)
-			for (at = 0; at < n; at += ents[at + 16] | ents[at + 17] << 8) {
-				const char *name = (const char *)ents + at + 19;	/* struct linux_dirent64: d_name */
-
-				if (strlen(name) == 17 && name[2] == ':')
-					load_device(name, lks, &n_lk, ltks, &n_ltk, irks, &n_irk);
-			}
-		close(fd);
-	}
+	*put_addr(name, adapter.b) = 0;
+	*app(app(app(dir, store), "/"), name) = 0;
+	/* ours first: where both have a device, ours is the pairing made last */
+	load_store(store, name, lks, &n_lk, ltks, &n_ltk, irks, &n_irk);
+	if (strcmp(store, BLUEZ_STORE))
+		load_store(BLUEZ_STORE, name, lks, &n_lk, ltks, &n_ltk, irks, &n_irk);
 	/* keys, settings, then power: in bluetoothd's order, so the controller has them all as it comes up */
 	buf[0] = 0;	/* no debug keys */
 	buf[1] = (uint8_t)n_lk;
@@ -482,29 +568,47 @@ int own_pair(const bdaddr_t *peer, int type)
 	struct pollfd p = { .fd = mgmt, .events = POLLIN };
 	uint8_t ev[512];
 	ssize_t n;
-	int st;
+	int st, tries;
 
-	memset(&pair, 0, sizeof(pair));
-	memcpy(pair.peer, peer->b, 6);
-	pair.le_type = type == BDADDR_LE_RANDOM ? type : BDADDR_LE_PUBLIC;
-	pair.on = 1;
-	set(0x0009, 1);		/* bondable: the keys are kept */
 	memcpy(cp, peer->b, 6);
 	cp[6] = (uint8_t)type;
 	cp[7] = 3;		/* NoInputNoOutput: "just works", as the box's side */
-	st = cmd(0x0019, cp, sizeof(cp), 40000, rsp);	/* Pair Device */
+	set(0x0009, 1);		/* bondable: the keys are kept */
+	/*
+	 * A pairing takes a second or two. One that hasn't ended after PAIR_TRY_MS has most likely lost
+	 * its first packet: the box's kernel can get that packet before it knows of the link and drop it
+	 * ("ACL packet for unknown connection handle" in the box's log; seen on a 6.1 kernel, mostly when
+	 * the pairing follows a scan). The kernel here would wait 30 s to give up, so the attempt is
+	 * cancelled and made again.
+	 */
+	for (tries = 0; tries < PAIR_TRIES; tries++) {
+		memset(&pair, 0, sizeof(pair));
+		memcpy(pair.peer, peer->b, 6);
+		pair.le_type = type == BDADDR_LE_RANDOM ? type : BDADDR_LE_PUBLIC;
+		pair.on = 1;
+		st = cmd(0x0019, cp, sizeof(cp), PAIR_TRY_MS, rsp);	/* Pair Device */
+		if (st >= 0)
+			break;
+		cmd(0x001a, cp, 7, 3000, NULL);		/* Cancel Pair Device */
+		cmd(0x0014, cp, 7, 3000, NULL);		/* Disconnect */
+		while (poll(&p, 1, 500) > 0 && read(mgmt, ev, sizeof(ev)) >= 6)
+			;	/* what the cancelled attempt still says */
+	}
 	/* the rest of the keys follow the answer: an identity key, the classic key an LE pairing derives */
 	while (!st && poll(&p, 1, 1500) > 0 && (n = read(mgmt, ev, sizeof(ev))) >= 6)
 		on_event(ev, (size_t)n);
 	set(0x0009, 0);
 	pair.on = 0;
 	if (st) {
+		char code[12];
+
+		code[put_num(code, (unsigned)(st < 0 ? 0 : st))] = 0;
 		say("btclient: pairing failed: ",
-		    st < 0 ? "no answer from the controller" :
+		    st < 0 ? "no answer from the box, three times (is it in pairing mode, and in range?)" :
 		    st == 0x04 || st == 0x08 ? "no answer (is the box in pairing mode, and in range?)" :
 		    st == 0x05 || st == 0x0b || st == 0x10 ? "the box refused (is it in pairing mode? does it have an old pairing with this machine? \"btconsole devices\" on the box)" :
 		    st == 0x09 ? "paired already: remove the device's directory in the key store to pair again" :
-		    "the controller refused", "\n", NULL);
+		    "the kernel refused, with management status ", code, "\n", NULL);
 		return -1;
 	}
 	if (!pair.has_lk && !pair.n_ltk) {
@@ -512,4 +616,78 @@ int own_pair(const bdaddr_t *peer, int type)
 		return 0;
 	}
 	return store_keys();
+}
+
+static long long now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000LL + ts.tv_nsec / 1000000;
+}
+
+int own_scan(const char *name, bdaddr_t *addr, int *type)
+{
+	uint8_t types = 0x06, ev[512];	/* LE, public and random addresses */
+	struct pollfd p = { .fd = mgmt, .events = POLLIN };
+	long long end = now_ms() + SCAN_MS, left;
+	int i, match = -1, matches = 0, exact = 0;
+	ssize_t n;
+
+	memset(&scan, 0, sizeof(scan));
+	scan.on = 1;
+	if (cmd(0x0023, &types, 1, 3000, NULL)) {	/* Start Discovery */
+		scan.on = 0;
+		say("btclient: the scan didn't start (does this adapter do Bluetooth LE?)\n", NULL);
+		return -1;
+	}
+	while (!exact && (left = end - now_ms()) > 0 && poll(&p, 1, (int)left) > 0) {
+		n = read(mgmt, ev, sizeof(ev));
+		if (n < 6)
+			break;
+		on_event(ev, (size_t)n);
+		for (i = 0; name && i < scan.n; i++)	/* the name asked for: no need to go on */
+			exact |= !strcmp(scan.dev[i].name, name);
+	}
+	cmd(0x0024, &types, 1, 3000, NULL);	/* Stop Discovery */
+	scan.on = 0;
+
+	if (!name) {
+		for (i = 0; i < scan.n; i++) {
+			char line[100], *l = put_addr(line, scan.dev[i].addr);
+			int rssi = scan.dev[i].rssi;
+
+			if (rssi < 0 && rssi > -128) {
+				l = app(l, "  -");
+				l = app_u64(l, (uint64_t)-rssi);
+				l = app(l, " dBm");
+			}
+			l = app(app(l, "  "), scan.dev[i].name);
+			*l++ = '\n';
+			write_full(STDOUT_FILENO, line, (size_t)(l - line));
+		}
+		if (!scan.n)
+			say("btclient: no btconsole box found (is it switched on, in range, and serving over Bluetooth LE?)\n", NULL);
+		return 0;
+	}
+	/* the name itself, or a part of it (3 characters or more) that only one box has */
+	for (i = 0; i < scan.n; i++) {
+		if (!strcmp(scan.dev[i].name, name)) {
+			match = i;
+			matches = 1;
+			break;
+		}
+		if (strlen(name) >= 3 && strstr(scan.dev[i].name, name)) {
+			match = i;
+			matches++;
+		}
+	}
+	if (matches != 1) {
+		say("btclient: ", matches ? "more than one box found with \"" : "no box found with the name \"", name,
+		    "\" (btclient -S lists the boxes in range)\n", NULL);
+		return -1;
+	}
+	memcpy(addr->b, scan.dev[match].addr, 6);
+	*type = scan.dev[match].addr[6];
+	return 0;
 }
