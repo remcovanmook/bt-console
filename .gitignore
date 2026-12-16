@@ -25,3 +25,4 @@ release/
 /tests/tries-test.d/
 /btclient/btclient
 /btclient/obj/
+/btclient/btshare-src/

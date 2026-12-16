@@ -792,7 +792,7 @@ int main(int argc, char **argv)
 {
 	struct target t = { .channel = DEFAULT_CHANNEL, .psm = DEFAULT_PSM };
 	int modes = 1 << LE | 1 << RF, dmesg = 0, how = LE, err[2], fd, i;
-	const char *who = NULL, *channel = NULL, *store = DEFAULT_STORE;
+	const char *who = NULL, *channel = NULL, *store = NULL;
 	int adapter = -1, pairing = 0, scanning = 0, named = 0, own;
 	long v;
 #ifdef BTCLIENT_KEYS
@@ -908,18 +908,21 @@ int main(int argc, char **argv)
 	if (scanning && own != OWN_OURS) {
 		say("btclient: -S: ", own == OWN_THEIRS ?
 		    "bluetoothd or btconsole serve looks after this adapter: scan with it (bluetoothctl: scan le)\n" :
-		    "scanning needs root (sudo btclient -S)\n", NULL);
+		    "scanning needs root (sudo btclient -S), or btshare's helper for your group\n", NULL);
 		return 1;
 	}
 	if (pairing && own != OWN_OURS) {
 		say("btclient: -P: ", own == OWN_THEIRS ?
 		    "bluetoothd or btconsole serve looks after this adapter: pair with it (bluetoothctl: scan le, pair ADDRESS)\n" :
-		    "pairing needs root (sudo btclient -P ...)\n", NULL);
+		    "pairing needs root (sudo btclient -P ...), or btshare's helper for your group\n", NULL);
 		return 1;
 	}
 #ifndef BTCLIENT_NO_OWN
-	if (scanning)
-		return own_scan(NULL, NULL, NULL) < 0;
+	if (scanning) {
+		i = own_scan(NULL, NULL, NULL) < 0;
+		own_leave();
+		return i;
+	}
 	if (named) {	/* -P NAME: find the box's address first */
 		char address[18];
 		int type;
@@ -938,28 +941,34 @@ int main(int argc, char **argv)
 	if (pairing) {
 #ifndef BTCLIENT_NO_OWN
 		say("btclient: pairing with ", who, " (the box must be in pairing mode: btconsole pairing --now)...\n", NULL);
-		if (own_pair(&t.addr, modes == 1 << RF ? BDADDR_BREDR : t.random ? BDADDR_LE_RANDOM : BDADDR_LE_PUBLIC) < 0)
+		if (own_pair(&t.addr, modes == 1 << RF ? BDADDR_BREDR : t.random ? BDADDR_LE_RANDOM : BDADDR_LE_PUBLIC,
+			     modes == 1 << RF ? t.channel : t.psm) < 0)
 			return 1;
 		say("btclient: paired\n", NULL);
 #endif
 	}
-
 #ifndef BTCLIENT_NO_OWN
+	fd = own_channel();	/* the channel that came with a pairing */
+	how = modes == 1 << RF ? RF : LE;
 	/*
 	 * No key for this box, and the kernel would pair with whatever answers at its address, with no
 	 * word here: the box itself refuses that outside pairing mode, a device in its place doesn't.
+	 * And only over the kinds of link there is a key for: the other would be paired for the same way.
 	 */
-	if (own == OWN_OURS) {
-		int have = own_knows(&t.addr);
+	if (fd < 0 && own == OWN_OURS) {
+		int have = own_knows(&t.addr, store);
 
-		/* and only over the bearers it has a key for: the other would be paired for the same way */
-		modes &= (have & OWN_KEY_LE ? 1 << LE : 0) | (have & OWN_KEY_CLASSIC ? 1 << RF : 0);
+		if (have >= 0)
+			modes &= (have & OWN_KEY_LE ? 1 << LE : 0) | (have & OWN_KEY_CLASSIC ? 1 << RF : 0);
 		if (!modes) {
 			say("btclient: no pairing with ", who, have ? " for that kind of link" : "",
 			    " is stored here: pair first (btclient -P ", who, ", with the box in pairing mode)\n", NULL);
+			own_leave();
 			return 1;
 		}
 	}
+	own_leave();
+	if (fd < 0)
 #endif
 	fd = race(&t, modes, &how, err);
 #ifdef BTCLIENT_GATT

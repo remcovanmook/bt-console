@@ -5,6 +5,7 @@
 #   btclient/cross-build.sh [NAME ...]      default: all of them
 #   ZIG="python3 -m ziglang" btclient/cross-build.sh riscv32
 #   GATT= KEYS= OWN= ...                    without those (the Makefile says what they are)
+#   BTSHARE=/path/to/btshare ...            a checkout of btshare to use (default: fetched, btshare.sh)
 #
 # riscv32 is RV32IMAC with the soft-float ABI, which every 32-bit RISC-V Linux runs, with or
 # without an FPU. The rest are the baselines tools/cross-build.sh builds btconsole for.
@@ -51,7 +52,7 @@ while read -r name target flags; do
 	# shellcheck disable=SC2086
 	if make -s VERSION="$VERSION" CC="$ZIG cc -target $target $flags" \
 		CFLAGS="-Os -Wno-unused-command-line-argument ${WERROR:+-Werror}" \
-		${GATT+GATT=$GATT} ${KEYS+KEYS=$KEYS} ${OWN+OWN=$OWN} ${HARDEN:+HARDEN=$HARDEN} LDEXTRA="$extra" >/dev/null; then
+		${GATT+GATT=$GATT} ${KEYS+KEYS=$KEYS} ${OWN+OWN=$OWN} ${BTSHARE+BTSHARE=$BTSHARE} ${HELPER+HELPER=$HELPER} ${HARDEN:+HARDEN=$HARDEN} LDEXTRA="$extra" >/dev/null; then
 		mv btclient "$out"
 		printf '%-12s %7s bytes\n' "$name" "$(wc -c < "$out")"
 	else
