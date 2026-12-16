@@ -54,7 +54,9 @@ through the kernel, as one of the programs that share it through the btshare
 library (the
 .Em share backend ) .
 With
-.Fl -backend Cm own
+.Fl -backend Cm own ,
+in a build that has it
+.Pq Ql make OWN=1 ,
 it owns the controller alone instead (the
 .Em own backend ) :
 it pairs, keeps the keys where bluetoothd keeps them
@@ -128,7 +130,10 @@ the same adapter.
 .Cm own :
 always owning the controller alone, never looking for bluetoothd.
 It is never chosen by
-.Cm auto .
+.Cm auto ,
+and it is only in a build made with
+.Ql make OWN=1 :
+other builds refuse it.
 .It Fl -idle-timeout Ar time
 Log a session out after
 .Ar time

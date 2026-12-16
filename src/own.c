@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
- * The own backend (docs/DESIGN.md, "The two backends"): with no bluetoothd, the daemon owns one
+ * The own backend (docs/DESIGN.md, "The backends"; built only with make OWN=1): with no bluetoothd, the daemon owns one
  * controller through the kernel's management socket:
  *
  * - settings, advertising, saying yes to pairings while pairing mode is open, and the keys, kept

@@ -26,6 +26,8 @@ jobs:
       - run: make CFLAGS="-O2 -g -Werror"
       - run: make check CFLAGS="-O2 -g -Werror"
       - run: ./btconsole --version
+      # the own backend is not in a normal build: it must still compile
+      - run: make clean && make OWN=1 CFLAGS="-O2 -g -Werror" && make OWN=1 check CFLAGS="-O2 -g -Werror"
 
   # the unit tests again, with the address and undefined-behaviour sanitizers (dynamic: no -static),
   # and under them the fuzzers of what reads the other end's bytes, for a few seconds

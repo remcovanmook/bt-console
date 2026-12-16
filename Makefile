@@ -26,10 +26,20 @@ CRYPTO    := src/sshkey.c src/sha256.c src/uecc.c src/vendor/monocypher/monocyph
 CLIENTKEYS := src/sshagent.c src/clientauth.c
 # The box's logins with a key or, for forwarding, a password: auth.c, pubkey.c, passwd.c, crypt.c
 LOGIN     := src/auth.c src/pubkey.c src/passwd.c src/crypt.c
+# The own backend (--backend own: the daemon owns the controller alone, with its own GATT and SDP
+# servers) is built only with OWN=1. Without it the daemon runs through bluetoothd or, where there
+# is none, on the share backend.
+OWN       ?= 0
+ifeq ($(OWN),1)
+OWNSRC    := src/own.c src/gattd.c src/sdp.c
+override CFLAGS += -DOWN_BACKEND
+else
+OWNSRC    := src/own-none.c
+endif
 # The server (serve.c and what it runs), the client (btconsole.c: RFCOMM, and gatt.c, telnet.c,
 # blescan.c for Bluetooth LE; hosts.c) and what both use.
 SRCS      := src/btconsole.c src/serve.c src/rfcomm.c src/control.c src/ev.c src/adapter.c src/peers.c \
-	     src/links.c src/own.c src/gattd.c src/sdp.c src/ble.c src/bluez.c src/pairing.c src/devices.c \
+	     src/links.c $(OWNSRC) src/ble.c src/bluez.c src/pairing.c src/devices.c \
 	     src/forward.c src/gatt.c src/telnet.c src/blescan.c src/hosts.c \
 	     src/access.c src/console.c src/enrol.c src/kmsg.c src/link.c src/linkreport.c src/session.c \
 	     src/sha512crypt.c src/term.c src/util.c $(CRYPTO) $(LOGIN) $(CLIENTKEYS)
