@@ -43,7 +43,7 @@ Type `~.` at the start of a line to quit, and `~~` to send a tilde.
 | `-u USER` | Log in as this user with an ssh key. |
 | `-I FILE` | Offer this key file first. |
 | `-k` | Print the kernel log that the box has buffered. The box must run with `--kmsg`. |
-| `-s DIR` | The directory that holds the pairing keys. The default is `/var/lib/bluetooth`. |
+| `-s DIR` | The directory that holds btclient's pairing keys. The default is `/var/lib/btclient`. |
 | `-V` | Print the version. |
 
 ## Features
@@ -86,6 +86,10 @@ A pairing normally takes one or two seconds. If it has not finished after five s
 
 When btclient does not run as root, it cannot scan, pair, load keys or switch the controller on. It can still connect if an earlier run as root has done so, because the controller stays on and keeps its keys until it is powered off or unplugged. Running btclient as root once after boot is therefore enough.
 
+### Another program uses the adapter directly
+
+Some programs take the adapter for themselves and bypass the kernel's Bluetooth support, for example `ble-ha` on the ESP32-S31 Linux image. While such a program runs, btclient cannot use that adapter. It prints an error that says so. Stop the other program first.
+
 ### How btclient decides
 
 bluetoothd and `btconsole serve` both run an SDP server, which listens on L2CAP PSM 1. If that PSM is in use, btclient treats the controller as managed by another program.
@@ -94,7 +98,13 @@ This check does not detect a bluetoothd that runs without an SDP server, which c
 
 ### Where the keys are stored
 
-Keys are stored in `/var/lib/bluetooth/<adapter>/<device>/info`, in the same format that bluetoothd uses. Use `-s DIR` to store them elsewhere, for example on a writable flash overlay. Because the location and format are shared, bluetoothd and `btconsole serve` can use pairings made by btclient, and btclient can use theirs.
+btclient stores its keys in `/var/lib/btclient/<adapter>/<device>/info`, in the same format that bluetoothd uses. Use `-s DIR` to store them elsewhere, for example on a writable flash overlay.
+
+btclient also reads the keys in bluetoothd's directory, `/var/lib/bluetooth`, but never writes there. A pairing made with `bluetoothctl` therefore still works with btclient when bluetoothd is not running. If a device has keys in both directories, btclient uses its own.
+
+btclient keeps its keys out of bluetoothd's directory because some systems start bluetoothd when they find a pairing there. The ESP32-S31 Linux image does this at boot, and it then no longer starts its Home Assistant proxy. A pairing made with btclient should not have that effect.
+
+The other side of this is that bluetoothd does not know the pairings that btclient made. While bluetoothd runs, a connection to a box that was paired with `btclient -P` fails. To share a pairing with bluetoothd, pair with `-s /var/lib/bluetooth`, or copy the device's directory there.
 
 Pairing with `-P` replaces the existing `info` file for that device. To remove a pairing, delete the device's directory.
 
@@ -160,6 +170,8 @@ Tested on aarch64 with kernel 6.1, without bluetoothd, on a USB adapter that no 
 - finding the L2CAP channel through the GATT service when the box uses a non-default PSM
 - `-u USER` without an accepted key, which leads to the password prompt for that user
 - reloading stored keys: with an empty key directory the connection fails, and with the real one it works again
+- a pairing is stored in `/var/lib/btclient` and leaves `/var/lib/bluetooth` unchanged; keys that are only in `/var/lib/bluetooth` are still loaded
+- the error message when another program holds the adapter on an HCI user channel
 
 Tested on x86_64 with kernel 7.0 and bluetoothd running:
 

@@ -6,9 +6,10 @@
  * kernel does the pairing itself and keeps what it was given after btclient has gone, so the next
  * run finds the controller as this one left it and loads the same keys again.
  *
- * The keys are kept where bluetoothd keeps them and in its format (src/own.c has the details):
- * <store>/<adapter>/<device>/info. A bluetoothd or a btconsole serve installed later finds them
- * there, and btclient finds theirs.
+ * The keys are kept in bluetoothd's format (src/own.c has the details), in btclient's own
+ * directory: <store>/<adapter>/<device>/info. Not in bluetoothd's: a machine may start bluetoothd
+ * when it finds a pairing there (the ESP32-S31 image does at boot), and a pairing made here isn't
+ * a reason to. Bluetoothd's keys are read too, so its pairings work while it doesn't run.
  *
  * Where something else has the controller, this touches nothing: the keys are in the kernel
  * already, and pairing is that program's business. The sign of it is an SDP server, which both
@@ -150,9 +151,9 @@ static int info_key(const char *text, const char *group, uint8_t val[16])
 	return 0;
 }
 
-static char *info_path(char *path, const char *peer)
+static char *info_path(char *path, const char *in, const char *peer)
 {
-	char *p = app(path, dir);
+	char *p = app(path, in);
 
 	*p++ = '/';
 	p = app(p, peer);
@@ -160,7 +161,7 @@ static char *info_path(char *path, const char *peer)
 }
 
 /* One device's keys, as bluetoothd's load_devices() takes them from its file. */
-static void load_device(const char *peer, struct link_key *lks, int *n_lk, struct ltk *ltks, int *n_ltk,
+static void load_device(const char *in, const char *peer, struct link_key *lks, int *n_lk, struct ltk *ltks, int *n_ltk,
 			struct irk *irks, int *n_irk)
 {
 	static const char *const groups[] = { "LongTermKey", "PeripheralLongTermKey", "SlaveLongTermKey" };
@@ -173,7 +174,14 @@ static void load_device(const char *peer, struct link_key *lks, int *n_lk, struc
 
 	if (parse_addr(peer, &ba) < 0)
 		return;
-	*app(info_path(path, peer), "/info") = 0;
+	/* a device that has keys already (from the store read before this one) keeps those */
+	for (i = 0; i < *n_lk; i++)
+		if (!memcmp(lks[i].addr, ba.b, 6))
+			return;
+	for (i = 0; i < *n_ltk; i++)
+		if (!memcmp(ltks[i].addr, ba.b, 6))
+			return;
+	*app(info_path(path, in, peer), "/info") = 0;
 	fd = open(path, O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
 		return;
@@ -211,6 +219,29 @@ static void load_device(const char *peer, struct link_key *lks, int *n_lk, struc
 		memcpy(irks[(*n_irk)++].addr, addr, 7);
 }
 
+/* The keys of every device in <STORE>/<ADAPTER>. */
+static void load_store(const char *store, const char *adapter, struct link_key *lks, int *n_lk,
+		       struct ltk *ltks, int *n_ltk, struct irk *irks, int *n_irk)
+{
+	unsigned char ents[1024];
+	char in[200];
+	long n, at;
+	int fd;
+
+	*app(app(app(in, store), "/"), adapter) = 0;
+	fd = open(in, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd < 0)
+		return;
+	while ((n = getdents_(fd, ents, sizeof(ents))) > 0)
+		for (at = 0; at < n; at += ents[at + 16] | ents[at + 17] << 8) {
+			const char *name = (const char *)ents + at + 19;	/* struct linux_dirent64: d_name */
+
+			if (strlen(name) == 17 && name[2] == ':')
+				load_device(in, name, lks, n_lk, ltks, n_ltk, irks, n_irk);
+		}
+	close(fd);
+}
+
 /* The keys of the pairing just made, as a new info file for the device: what was there is replaced. */
 static int store_keys(void)
 {
@@ -220,7 +251,7 @@ static int store_keys(void)
 
 	*put_addr(peer, id) = 0;
 	/* the directories, one by one: a machine that never had bluetoothd has none of them */
-	end = info_path(path, peer);
+	end = info_path(path, dir, peer);
 	*end = 0;
 	for (p = path + 1; p <= end; p++)
 		if (*p == '/' || p == end) {
@@ -458,9 +489,9 @@ int own_setup(int index, const char *store)
 	struct ltk ltks[MAX_LTKS];
 	struct irk irks[MAX_KEYS];
 	uint8_t buf[3 + MAX_LTKS * sizeof(struct ltk)], info[20], io = 3;	/* NoInputNoOutput */
-	int n_lk = 0, n_ltk = 0, n_irk = 0, fd, st;
+	int n_lk = 0, n_ltk = 0, n_irk = 0, st;
 	bdaddr_t adapter;
-	char *p;
+	char name[18];
 
 	mgmt = socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC, BTPROTO_HCI);
 	if (mgmt < 0)
@@ -474,7 +505,12 @@ int own_setup(int index, const char *store)
 		char n[12];
 
 		n[put_num(n, (unsigned)index)] = 0;
-		say("btclient: the kernel doesn't answer for adapter hci", n, "\n", NULL);
+		/* Invalid Index for a device that exists: a program has it to itself (an HCI user channel) */
+		if (st == 0x11)
+			say("btclient: another program has adapter hci", n, " to itself (a proxy or scanner that "
+			    "uses the adapter directly, such as ble-ha): stop that program first\n", NULL);
+		else
+			say("btclient: the kernel doesn't answer for adapter hci", n, "\n", NULL);
 		close(mgmt);
 		return OWN_FAILED;
 	}
@@ -488,23 +524,12 @@ int own_setup(int index, const char *store)
 		return OWN_THEIRS;
 	}
 
-	p = app(dir, store);
-	*p++ = '/';
-	*put_addr(p, adapter.b) = 0;
-	fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-	if (fd >= 0) {
-		unsigned char ents[1024];
-		long n, at;
-
-		while ((n = getdents_(fd, ents, sizeof(ents))) > 0)
-			for (at = 0; at < n; at += ents[at + 16] | ents[at + 17] << 8) {
-				const char *name = (const char *)ents + at + 19;	/* struct linux_dirent64: d_name */
-
-				if (strlen(name) == 17 && name[2] == ':')
-					load_device(name, lks, &n_lk, ltks, &n_ltk, irks, &n_irk);
-			}
-		close(fd);
-	}
+	*put_addr(name, adapter.b) = 0;
+	*app(app(app(dir, store), "/"), name) = 0;
+	/* ours first: where both have a device, ours is the pairing made last */
+	load_store(store, name, lks, &n_lk, ltks, &n_ltk, irks, &n_irk);
+	if (strcmp(store, BLUEZ_STORE))
+		load_store(BLUEZ_STORE, name, lks, &n_lk, ltks, &n_ltk, irks, &n_irk);
 	/* keys, settings, then power: in bluetoothd's order, so the controller has them all as it comes up */
 	buf[0] = 0;	/* no debug keys */
 	buf[1] = (uint8_t)n_lk;

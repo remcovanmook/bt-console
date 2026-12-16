@@ -32,7 +32,8 @@ int own_adapter(int index, bdaddr_t *addr);
 
 /* ---- own.c: the controller, where nothing else on this machine looks after it ---- */
 
-#define DEFAULT_STORE	"/var/lib/bluetooth"
+#define DEFAULT_STORE	"/var/lib/btclient"
+#define BLUEZ_STORE	"/var/lib/bluetooth"	/* bluetoothd's keys: read, never written */
 
 enum {
 	OWN_OURS,	/* set up here: the stored keys loaded, powered on */

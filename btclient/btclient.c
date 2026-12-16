@@ -213,7 +213,7 @@ static const char usage[] =
 	"  -I FILE   offer this key file first\n"
 #endif
 	"  -k        print the kernel log that the box has buffered (a box run with --kmsg)\n"
-	"  -s DIR    the directory that holds the pairing keys (default " DEFAULT_STORE ")\n"
+	"  -s DIR    the directory that holds btclient's pairing keys (default " DEFAULT_STORE ")\n"
 	"  -V        print the version\n"
 	"\n"
 	"-P and -S need root, and work where no bluetoothd and no btconsole serve manages\n"
