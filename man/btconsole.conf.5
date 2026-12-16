@@ -52,6 +52,11 @@ which says more.
 .It Cm adapter Ar hciN Ns | Ns Ar address
 Only this adapter.
 Default: every adapter.
+.It Cm backend Cm auto Ns | Ns Cm bluetoothd Ns | Ns Cm share Ns | Ns Cm own
+How the daemon uses the adapter.
+Default
+.Cm auto :
+through bluetoothd when it runs, else the share backend.
 .It Cm max-sessions Ar n
 Sessions open at once, on every transport together, 1 to 1000.
 Default 8.
