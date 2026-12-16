@@ -108,7 +108,7 @@ This check does not detect a bluetoothd that runs without an SDP server, which c
 
 The keys are in btshare's directory, `/var/lib/btshare/<adapter>/<device>/info`, in the same format that bluetoothd uses. Every program that uses btshare uses the same directory. Use `-s DIR` for another one, for example on a writable flash overlay; this needs root.
 
-btshare also reads the keys in bluetoothd's directory, `/var/lib/bluetooth`, but never writes there. A pairing made with `bluetoothctl`, or with btclient 0.1, therefore still works when bluetoothd is not running. If a device has keys in both directories, the ones in btshare's directory are used.
+btshare also reads the keys in bluetoothd's directory, `/var/lib/bluetooth`. btclient never writes there. A pairing made with `bluetoothctl`, or with btclient 0.1, therefore still works when bluetoothd is not running. If a device has keys in both directories, the ones in btshare's directory are used.
 
 The keys are kept out of bluetoothd's directory because some systems start bluetoothd when they find a pairing there. The ESP32-S31 Linux image does this at boot, and it then no longer starts its Home Assistant proxy.
 
@@ -139,7 +139,7 @@ ZIG="python3 -m ziglang" ./cross-build.sh riscv32 aarch64
 
 The default build needs the sources of btshare. `btshare.sh` fetches them with git, at a fixed commit, into `btshare-src` the first time. To use a checkout of your own: `make BTSHARE=/path/to/btshare`. Only the parts of the library that btclient uses are compiled in. `HELPER` is the path where btshare's helper is installed, `/usr/libexec/btshare-helper` by default.
 
-A build against musl is about 110 KB. A build against glibc is about 1 MB.
+A build against musl is about 115 KB. A build against glibc is about 1 MB.
 
 The release binaries are built without `HARDEN`: no stack protector and not position-independent, unlike btconsole's own releases. That is a choice for size and for machines without an MMU, where a static position-independent binary may not load. Where neither matters, build with `HARDEN=1` (`HARDEN=1 ./cross-build.sh aarch64`).
 
@@ -168,13 +168,13 @@ These are stripped static musl builds, made with zig 0.17.1 at `-Os`.
 
 | Build | x86_64 | riscv32 |
 |---|---|---|
-| Default | 112 KB | 108 KB |
-| `GATT= KEYS=` | 56 KB | 52 KB |
+| Default | 116 KB | 112 KB |
+| `GATT= KEYS=` | 61 KB | 57 KB |
 | `OWN=` | 81 KB | 79 KB |
 | `GATT= KEYS= OWN=` | 14 KB | 13 KB |
 | btconsole | 645 KB | 609 KB (riscv64) |
 
-Joining, scanning and pairing through btshare take about 30 KB. That is 20 KB more than btclient's own code for it took, up to version 0.1. For that it follows btshare's rules, shares the adapter and the keys with other programs, and works without root where the helper is installed.
+Joining, scanning and pairing through btshare take about 35 KB. That is 25 KB more than btclient's own code for it took, up to version 0.1. For that it follows btshare's rules, shares the adapter and the keys with other programs, and works without root where the helper is installed.
 
 The default build also uses 34 KB of zero-initialised memory at run time. The allocator takes 16 KB, the GATT client's packet queue 8 KB and the key login's state 7 KB.
 

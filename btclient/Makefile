@@ -29,7 +29,7 @@ SRCS    += own.c
 BTS     := claim mgmt addr keys join item scan channel pairing helper
 # Where btshare's helper is installed: it lets the members of its group scan and pair without being root.
 HELPER  ?= /usr/libexec/btshare-helper
-override CFLAGS += -I$(BTSHARE)/include -DBTS_NO_ADVERT -DBTS_NO_LISTEN -DBTS_NO_GATT -DBTS_HELPER='"$(HELPER)"'
+override CFLAGS += -I$(BTSHARE)/include -DBTS_NO_ADVERT -DBTS_NO_LISTEN -DBTS_NO_GATT -DBTS_NO_GATT_CLIENT -DBTS_HELPER='"$(HELPER)"'
 else
 override CFLAGS += -DBTCLIENT_NO_OWN
 endif
