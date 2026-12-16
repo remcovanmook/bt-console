@@ -36,7 +36,7 @@ int fwd_listen(struct fwd_listener *ls, int n);
  * given, not just that name), with IDENTITY's key first (NULL: none), at the box CLASSIC. Before fwd_start
  * or fwd_main: they log in first, a password asked on the console if no key works. */
 void fwd_login(const char *user, int explicit, const char *identity, const char *classic);
-/* The token the box gave the login (a box from 0.8), for this client's console to present; or NULL. */
+/* The token the box gave the login (a box from 0.7.2), for this client's console to present; or NULL. */
 const char *fwd_token(void);
 
 /* The control channel to the box at ADDRESS, RFCOMM CHANNEL, and the listeners' threads. CONSOLE: beside a

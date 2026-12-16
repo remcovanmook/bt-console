@@ -34,7 +34,7 @@ struct Host {
 
     var line: String {
         name.padding(toLength: max(16, name.count), withPad: " ", startingAt: 0) + " "
-            + fields.map { "\($0.key)=\($0.value)" }.joined(separator: " ") + (comment.isEmpty ? "" : "    # \(comment)")
+            + fields.map { "\($0.key)=\($0.value)" }.joined(separator: " ") + (comment.isEmpty ? "" : "    # \(plainName(comment))")
     }
 }
 

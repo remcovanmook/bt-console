@@ -30,6 +30,13 @@
 #endif
 
 int wincon_debug, wincon_verbose;
+
+void plain_name(char *s)
+{
+	for (; *s; s++)
+		if ((unsigned char)*s < 0x20 || *s == 0x7f)
+			*s = '?';
+}
 void (*wincon_auth)(const char *msg);
 void (*wincon_report)(void);
 static UINT first_out_cp;		/* the console's own, before wincon_utf8 */

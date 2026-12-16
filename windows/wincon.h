@@ -9,7 +9,10 @@
 #include <windows.h>
 #include <stddef.h>
 
-extern int wincon_debug;		/* trace key events and what is typed (passwords too) */
+extern int wincon_debug;		/* trace key events and what is typed (passwords too): BTCONSOLE_DEBUG_KEYS, never -vv */
+/* A device's name as it may be printed and saved: its control characters are '?' (they'd write to the
+ * terminal, or add a line to the hosts file) */
+void plain_name(char *s);
 extern int wincon_verbose;		/* -v: "[btconsole] closed" on ~. */
 /* First thing: the console shows UTF-8 (names, Windows' messages) until the process ends, and ARGV is
  * UTF-8 too (it comes in the ANSI code page) */

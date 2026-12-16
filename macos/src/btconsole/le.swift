@@ -157,7 +157,7 @@ final class Central: NSObject, CBCentralManagerDelegate {
     }
 
     func centralManager(_ c: CBCentralManager, didDiscover p: CBPeripheral, advertisementData ad: [String: Any], rssi: NSNumber) {
-        let name = (ad[CBAdvertisementDataLocalNameKey] as? String) ?? p.name ?? ""
+        let name = plainName((ad[CBAdvertisementDataLocalNameKey] as? String) ?? p.name ?? "")
         discovered?(p, name, (ad[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID]) ?? [], rssi.intValue)
     }
 

@@ -11,6 +11,14 @@ func fail(_ msg: String, _ code: Int32 = 2) -> Never { restoreTerminal(); err(ms
 var verbose = ProcessInfo.processInfo.environment["BTCONSOLE_DEBUG"] != nil
     || ProcessInfo.processInfo.environment["BLECONSOLE_DEBUG"] != nil ? 2 : 0
 func info(_ s: String) { if verbose >= 1 { err(s) } }
+
+// A device's name, as it may be printed and saved: what it calls itself is its own choice, and a
+// control character in it would write to the terminal (an escape sequence) or add a line to the hosts file.
+func plainName(_ s: String) -> String {
+    String(String.UnicodeScalarView(s.unicodeScalars.map { u in
+        u.value < 0x20 || (0x7f...0x9f).contains(u.value) || u.value == 0x2028 || u.value == 0x2029 ? "?" : u
+    }))
+}
 func dbg(_ m: @autoclosure () -> String) { if verbose >= 2 { err("[btconsole] \(m())\r\n") } }
 
 // ---- CSI sequences in the server's output (as src/term.c) ----
@@ -208,7 +216,7 @@ final class LinkWatch {
     }
 }
 
-// The box's own address in its report (addr=, a box from 0.8), as Linux writes one; nil: none
+// The box's own address in its report (addr=, a box from 0.7.2), as Linux writes one; nil: none
 func reportAddress(_ report: String) -> String? {
     for f in report.split(separator: " ") where f.hasPrefix("addr=") {
         let a = String(f.dropFirst(5))

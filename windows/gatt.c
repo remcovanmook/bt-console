@@ -214,6 +214,8 @@ int gatt_devices(struct ledev *out, int max)
 		d->name[0] = 0;
 		if (SetupDiGetDeviceRegistryPropertyW(set, &info, SPDRP_FRIENDLYNAME, NULL, (BYTE *)wname, sizeof(wname), NULL))
 			WideCharToMultiByte(CP_UTF8, 0, wname, -1, d->name, sizeof(d->name), NULL, NULL);
+		d->name[sizeof(d->name) - 1] = 0;
+		plain_name(d->name);
 		snprintf(d->path, sizeof(d->path), "%s", detail.d.DevicePath);
 		d->inst = info.DevInst;
 		n++;

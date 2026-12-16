@@ -380,7 +380,7 @@ static DWORD WINAPI ctl_reader(void *ud)
 			continue;
 		}
 		if (fl_state == FL_SENT) {	/* logging in: its answers to the main thread, nothing else counts */
-			/* its "link" and "token" lines (a box from 0.8, to our rev=2) go the same way, in order,
+			/* its "link" and "token" lines (a box from 0.7.2, to our rev=2) go the same way, in order,
 			 * marked: they aren't answers to a key or a password */
 			int auth = !strncmp(line, "auth ", 5);
 
@@ -1100,7 +1100,7 @@ const char *fwd_token(void)
 
 /*
  * How the control channel's link is protected, before anything is signed or a password typed: the
- * box's report (NULL: a box from before 0.8 sent none; Windows tells a program nothing of its own).
+ * box's report (NULL: a box from before 0.7.2 sent none; Windows tells a program nothing of its own).
  * Beside a console only a warning: the console says the rest for its own link.
  */
 static void link_told(const char *report)

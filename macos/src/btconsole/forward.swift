@@ -287,7 +287,7 @@ final class Forwarder: NSObject {
     var login: KeyLogin?
     // Logged in, or no login, or none to be had: beside a console, it may have the terminal now. Once.
     var onLogin: (() -> Void)?
-    private(set) var token: String?     // what the box gave this login, for the console beside it (a box from 0.8)
+    private(set) var token: String?     // what the box gave this login, for the console beside it (a box from 0.7.2)
     private var linkTold = false
     private enum LoginState { case none, sent, done, failed }
     private var loginState = LoginState.none, loginHeard = false, legacy = false
@@ -490,13 +490,18 @@ final class Forwarder: NSObject {
     }
 
     // How the control channel's link is protected, before anything is signed or a password typed: the box's
-    // report (nil: a box from before 0.8 sent none), which over LE also says which box this is (boxAddress()).
+    // report (nil: a box from before 0.7.2 sent none), which over LE also says which box this is (boxAddress()).
     // Beside a console only a warning: the console says the rest for its own link.
     private func linkNews(_ report: String?) {
         guard !linkTold else { return }
         linkTold = true
         if let r = report, let a = boxAddress(r, overLE: opener?.what == "LE") { login?.box(a) }
-        guard let r = report else { return }   // none: nothing of our own to go by on a control channel
+        guard let r = report else {
+            // none: a box from before 0.7.2, or not a box. Nothing of our own to go by on a control channel,
+            // so say that much before the password is asked or a challenge signed.
+            linkWarn(.unsure, "The box didn't say how the forwarding channel is protected: it runs an older btconsole, or it isn't a btconsole box.")
+            return
+        }
         let (v, what, why) = linkVerdict(parseLink(r))
         if v != .good { linkWarn(v, why) } else if !withConsole { info("[btconsole] link \(what)\(eol)") }
     }

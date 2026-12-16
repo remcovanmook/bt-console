@@ -106,7 +106,7 @@ func resolve(_ who: String, leOnly: Bool) -> Target {
         t.box = h["box"] == "btconsole"
         for tr in [Transport.rfcomm, .l2cap] { if let v = h["\(tr.rawValue)_ms"].flatMap({ Int($0) }), v > 0 { t.ms[tr] = v } }
     }
-    var known = t.classic.map { device($0).name } ?? nil
+    var known = (t.classic.map { device($0).name } ?? nil).map(plainName)
     if t.classic == nil && t.profile == nil && !leOnly {
         let paired = pairedDevices()
         var matches = paired.filter { ($0.name ?? "").lowercased() == who.lowercased() }
@@ -114,13 +114,13 @@ func resolve(_ who: String, leOnly: Bool) -> Target {
             matches = paired.filter { ($0.name ?? "").lowercased().contains(who.lowercased()) }
         }
         if matches.count > 1 && h == nil {
-            fail("btconsole: \"\(who)\" matches several paired devices: " + matches.map { $0.name ?? "?" }.joined(separator: ", "))
+            fail("btconsole: \"\(who)\" matches several paired devices: " + matches.map { plainName($0.name ?? "?") }.joined(separator: ", "))
         }
         if matches.count == 1, let d = matches.first, let a = d.addressString {
             t.classic = linuxAddress(a)
-            known = d.name
-            info("[btconsole] \(who): \(d.name ?? "?") (\(t.classic!))\n")
-            saveHost(t.entry!, comment: d.name ?? "") { $0["classic"] = t.classic }
+            known = d.name.map(plainName)
+            info("[btconsole] \(who): \(known ?? "?") (\(t.classic!))\n")
+            saveHost(t.entry!, comment: known ?? "") { $0["classic"] = t.classic }
         }
     }
     if t.le == nil { t.scanNames = [who] + (known.map { [$0] } ?? []) }
@@ -287,7 +287,7 @@ func newRace(only: Transport? = nil, announce: Bool) -> Race {
 
 // Over Bluetooth LE, macOS tells a program no address: which device answered is known by its name or by
 // an ID that means something on this Mac only. The box says its own address in its report (addr=, from
-// 0.8), and that is compared with what this Mac has paired: the address the hosts file or the paired
+// 0.7.2), and that is compared with what this Mac has paired: the address the hosts file or the paired
 // devices give for this box, if there is one. Another address is another device: a second box of the same
 // name, or one that pretends, and btconsole stops before anything is signed or a password typed. Returns
 // the address to hold a key login to (the box's challenge names it), or nil where there is none to go by.
@@ -424,7 +424,7 @@ final class Session {
         }
     }
 
-    // The token of the forwards' login (nil: none, a box before 0.8): theirs is this console's login too
+    // The token of the forwards' login (nil: none, a box before 0.7.2): theirs is this console's login too
     func via(_ token: String?) {
         viaToken = token
         guard let t = token, let l = login, l.done, !loggedIn, !viaSent else { return }
@@ -620,8 +620,9 @@ func printScan(_ seen: [UUID: (name: String, rssi: Int, services: [CBUUID])]) ->
         let h = hosts.first { $0["classic"].map(linuxAddress) == a }
         let serial = d.services == nil || (d.services ?? []).isEmpty || d.getServiceRecord(for: IOBluetoothSDPUUID(uuid16: 0x1101)) != nil
         guard scanAll || serial || h != nil else { continue }
-        let k = key(h, d.name ?? "", a)
-        rows[k, default: Row()].name = d.name ?? h?.name ?? "?"
+        let dn = d.name.map(plainName)
+        let k = key(h, dn ?? "", a)
+        rows[k, default: Row()].name = dn ?? h?.name ?? "?"
         rows[k]!.address = a
         rows[k]!.known = rows[k]!.known || h != nil
     }
@@ -657,7 +658,7 @@ func list() -> Never {
     let paired = pairedDevices()
     if paired.isEmpty { print("  (none)") }
     for d in paired {
-        let name = d.name ?? "?"
+        let name = d.name.map(plainName) ?? "?"
         print("  \(name.padding(toLength: max(24, name.count), withPad: " ", startingAt: 0)) \(linuxAddress(d.addressString ?? "?"))")
     }
     exit(0)
