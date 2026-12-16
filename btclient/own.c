@@ -42,6 +42,31 @@ static int mgmt = -1;
 static unsigned hci_index;
 static char dir[200];		/* <store>/<adapter> */
 
+/* The devices whose keys the kernel got from us (own_setup(), own_pair()): own_knows(). */
+static uint8_t known[MAX_KEYS + MAX_LTKS][6];
+static int n_known;
+
+static void know(const uint8_t addr[6])
+{
+	int i;
+
+	for (i = 0; i < n_known; i++)
+		if (!memcmp(known[i], addr, 6))
+			return;
+	if (n_known < (int)(sizeof(known) / sizeof(known[0])))
+		memcpy(known[n_known++], addr, 6);
+}
+
+int own_knows(const bdaddr_t *peer)
+{
+	int i;
+
+	for (i = 0; i < n_known; i++)
+		if (!memcmp(known[i], peer->b, 6))
+			return 1;
+	return 0;
+}
+
 /* A pairing under way: the device, and the keys the kernel has announced for it. */
 static struct {
 	int on;
@@ -245,7 +270,7 @@ static void load_store(const char *store, const char *adapter, struct link_key *
 /* The keys of the pairing just made, as a new info file for the device: what was there is replaced. */
 static int store_keys(void)
 {
-	char text[1024], path[260], peer[18], *p = text, *end;
+	char text[1024], path[260], tmp[270], peer[18], *p = text, *end;
 	const uint8_t *id = pair.n_ltk ? pair.ltk[0].addr : pair.has_lk ? pair.lk.addr : pair.peer;
 	int fd, i, ok;
 
@@ -291,14 +316,20 @@ static int store_keys(void)
 		p = app_key(app(p, "\n[IdentityResolvingKey]\nKey="), pair.irk.val);
 		*p++ = '\n';
 	}
-	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-	if (fd < 0) {
+	/* a new file beside it, then in its place: a write cut short leaves the old pairing, not half a key */
+	*app(app(tmp, path), ".new") = 0;
+	unlink(tmp);
+	fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+	ok = fd >= 0 && write_full(fd, text, (size_t)(p - text)) == 0 && fsync(fd) == 0;
+	if (fd >= 0)
+		close(fd);
+	if (!ok || rename(tmp, path) < 0) {
+		unlink(tmp);
 		say("btclient: ", path, ": can't write it: the pairing won't outlast this controller's power\n", NULL);
 		return -1;
 	}
-	ok = write_full(fd, text, (size_t)(p - text)) == 0;
-	close(fd);
-	return ok ? 0 : -1;
+	know(id);
+	return 0;
 }
 
 /* ---- scanning ---- */
@@ -369,6 +400,12 @@ static void found(const uint8_t *p, size_t n)
 /* ---- the management socket ---- */
 
 /* An event that isn't the answer waited for: the keys of the pairing, and its question. */
+/* Is ADDR the device being paired: the address asked for, or the identity it then gave for itself? */
+static int pairing_with(const uint8_t *addr)
+{
+	return !memcmp(addr, pair.peer, 6) || (pair.has_irk && !memcmp(addr, pair.irk.addr, 6));
+}
+
 static void on_event(const uint8_t *buf, size_t n)
 {
 	unsigned ev = buf[0] | buf[1] << 8;
@@ -392,19 +429,19 @@ static void on_event(const uint8_t *buf, size_t n)
 		write_full(mgmt, hdr_and_addr, sizeof(hdr_and_addr));	/* User Confirmation Reply */
 		break;
 	case 0x0009:	/* New Link Key: store hint, then the key */
-		if (n >= 1 + sizeof(pair.lk) && p[0]) {
+		if (n >= 1 + sizeof(pair.lk) && p[0] && pairing_with(p + 1)) {
 			memcpy(&pair.lk, p + 1, sizeof(pair.lk));
 			pair.has_lk = 1;
 		}
 		break;
 	case 0x000a:	/* New Long Term Key: store hint, then the key; one for each role at most */
-		if (n >= 1 + sizeof(pair.ltk[0]) && p[0] && pair.n_ltk < 2) {
+		if (n >= 1 + sizeof(pair.ltk[0]) && p[0] && pair.n_ltk < 2 && pairing_with(p + 1)) {
 			memcpy(&pair.ltk[pair.n_ltk], p + 1, sizeof(pair.ltk[0]));
 			pair.le_type = pair.ltk[pair.n_ltk++].addr[6];
 		}
 		break;
 	case 0x0018:	/* New IRK: store hint, the private address it used, then identity address and key */
-		if (n >= 7 + sizeof(pair.irk) && p[0]) {
+		if (n >= 7 + sizeof(pair.irk) && p[0] && (!memcmp(p + 1, pair.peer, 6) || !memcmp(p + 7, pair.peer, 6))) {
 			memcpy(&pair.irk, p + 7, sizeof(pair.irk));
 			pair.has_irk = 1;
 		}
@@ -543,6 +580,10 @@ int own_setup(int index, const char *store)
 	buf[0] = (uint8_t)n_irk;
 	memcpy(buf + 2, irks, (size_t)n_irk * sizeof(irks[0]));
 	cmd(0x0030, buf, 2 + (size_t)n_irk * sizeof(irks[0]), 3000, NULL);
+	for (st = 0; st < n_lk; st++)
+		know(lks[st].addr);
+	for (st = 0; st < n_ltk; st++)
+		know(ltks[st].addr);
 	/* what the controller hasn't got is refused, and then it isn't needed: an LE-only one has no simple pairing */
 	set(0x000b, 1);		/* simple pairing */
 	set(0x000d, 1);		/* low energy */
@@ -611,6 +652,7 @@ int own_pair(const bdaddr_t *peer, int type)
 		    "the kernel refused, with management status ", code, "\n", NULL);
 		return -1;
 	}
+	know(peer->b);	/* the kernel has its key now, kept or not */
 	if (!pair.has_lk && !pair.n_ltk) {
 		say("btclient: paired, but the kernel gave no key to keep: it lasts until this controller is switched off\n", NULL);
 		return 0;

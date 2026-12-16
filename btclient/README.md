@@ -108,6 +108,12 @@ The other side of this is that bluetoothd does not know the pairings that btclie
 
 Pairing with `-P` replaces the existing `info` file for that device. To remove a pairing, delete the device's directory.
 
+### What btclient checks before it connects
+
+- **Every link is encrypted.** btclient asks the kernel for an encrypted link on all three ways in: the L2CAP channel, RFCOMM and the GATT service. If the kernel refuses the request, btclient does not connect.
+- **A stored key, where btclient manages the controller.** It connects only to a box whose key it loaded or just made with `-P`, and otherwise says to pair first. Without this check the kernel would pair silently with whatever device answers at the box's address. Where bluetoothd or `btconsole serve` manages the controller, or btclient does not run as root, it cannot see the keys and relies on the kernel.
+- **The box's link report.** A box says how the link is protected before it sends anything else. btclient warns when that report says the link is weak, and also when output arrives with no report at all.
+
 ### Limitations
 
 - btclient only manages the controller while it runs. Between runs, the machine does not respond to pairing requests from other devices.
@@ -119,10 +125,13 @@ Pairing with `-P` replaces the existing `info` file for that device. To remove a
 make                 # static build with the system's C library
 make GATT= KEYS=     # leave out the GATT service and ssh-key logins
 make OWN=            # leave out controller management (own.c)
+make HARDEN=1        # position-independent, with the stack protector
 ZIG="python3 -m ziglang" ./cross-build.sh riscv32 aarch64
 ```
 
 A build against musl is about 90 KB. A build against glibc is about 1 MB.
+
+The release binaries are built without `HARDEN`: no stack protector and not position-independent, unlike btconsole's own releases. That is a choice for size and for machines without an MMU, where a static position-independent binary may not load. Where neither matters, build with `HARDEN=1` (`HARDEN=1 ./cross-build.sh aarch64`).
 
 `cross-build.sh` uses zig to build static musl binaries into `dist/`. Without arguments it builds every architecture that `tools/cross-build.sh` builds `btconsole` for, and also riscv32. The riscv32 build targets RV32IMAC with the soft-float ABI. This matches the Buildroot musl userland of the ESP32-S31 Linux port.
 
