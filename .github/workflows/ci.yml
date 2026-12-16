@@ -68,6 +68,18 @@ jobs:
       - if: matrix.target == 'x86_64'
         run: dist/btconsole-linux-x86_64 --version
 
+  # btclient, the small client (btclient/): a 64-bit, a 32-bit and a big-endian target, armv5 for
+  # its atomics, and without what can be left out; warnings are errors. Seconds.
+  btclient:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install ziglang==0.17.1
+      - run: WERROR=1 ZIG="python3 -m ziglang" btclient/cross-build.sh x86_64 riscv32 armv5 mips
+      - run: ls -l btclient/dist && btclient/dist/btclient-linux-x86_64 -V
+      - run: WERROR=1 ZIG="python3 -m ziglang" GATT= KEYS= OWN= btclient/cross-build.sh x86_64 riscv32
+
   # the shell scripts: errors only (the scripts use "VAR= command" and "mkdir -m -p" on purpose)
   shellcheck:
     runs-on: ubuntu-24.04
@@ -75,7 +87,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: >
-          shellcheck -s sh -S error tools/*.sh packaging/*.sh
+          shellcheck -s sh -S error tools/*.sh packaging/*.sh btclient/*.sh
           init/openrc/btconsole init/sysvinit/btconsole init/runit/btconsole/run init/runit/btconsole/log/run
           init/openwrt/btconsole.init init/openwrt/btconsole.button
           packaging/homeassistant/btconsole/rootfs/etc/services.d/btconsole/finish
