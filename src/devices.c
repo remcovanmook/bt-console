@@ -546,8 +546,20 @@ static int access_main(const char *cmd, int argc, char **argv, const char *adapt
 			printf("%s: %s%s may reach %s on localhost%s%s\n", name, !strcmp(users, "*") ? "anyone" : users,
 			       key ? " (with a key)" : "", forward, sc || mitm ? ", only with " : "",
 			       sc || mitm ? (sc && mitm ? "sc mitm" : sc ? "sc" : "mitm") : "");
-		if (!allow || !strcmp(users, "-"))
-			printf("%s: no console, no forwards\n", name);
+		if (!allow || !strcmp(users, "-")) {
+			char line[40], answer[128] = "";
+			int fd;
+
+			/* and not only from now on: what it has open ends, as for a device that is removed */
+			snprintf(line, sizeof(line), "drop %s\n", addr);
+			fd = control_request ? control_request(NULL, line, answer, sizeof(answer)) : -1;
+			if (fd >= 0) {
+				if (control_read_line && control_read_line(fd, answer, sizeof(answer)) > 0) { }
+				close(fd);
+			}
+			printf("%s: no console, no forwards%s\n", name,
+			       !strncmp(answer, "dropped", 7) ? "; its open sessions and forwards are ended" : "");
+		}
 		else if (noconsole)
 			printf("%s: no console for %s\n", name, users);
 		else if (command)
@@ -809,6 +821,29 @@ int dbus_print_paired(void)
 	for (i = 0; i < n; i++)
 		printf("  %-24s %s\n", devs[i].name, devs[i].address);
 	return n;
+}
+
+/* Bonded devices and the adapter (its object path) each is bonded with: the same list, for the daemon. */
+int bonded_on(char addrs[][18], char adapters[][64], int max)
+{
+	struct bt_device devs[MAX_DEVICES];
+	sd_bus *bus = NULL;
+	int n, i, k = 0;
+
+	if (sd_bus_open_system(&bus) < 0)
+		return -1;
+	n = list_paired(bus, NULL, devs, MAX_DEVICES);
+	sd_bus_unref(bus);
+	if (n < 0)
+		return -1;
+	for (i = 0; i < n && k < max; i++) {
+		if (devs[i].bonded == 0)
+			continue;
+		snprintf(addrs[k], 18, "%s", devs[i].address);
+		snprintf(adapters[k], 64, "%s", devs[i].adapter);
+		k++;
+	}
+	return k;
 }
 
 /* Bonded devices on any adapter, for "btconsole passkey set". */

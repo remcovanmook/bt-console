@@ -176,7 +176,7 @@ final class RFCOMMLink: NSObject, IOBluetoothRFCOMMChannelDelegate, Link {
     func send(_ bytes: [UInt8]) {
         guard let ch = channel, !over else { return }
         var buf = bytes
-        let mtu = Int(ch.getMTU())
+        let mtu = max(48, Int(ch.getMTU()))   // never 0: the loop below would not end
         var off = 0
         while off < buf.count {
             let n = min(mtu, buf.count - off)

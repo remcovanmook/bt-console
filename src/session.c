@@ -162,10 +162,20 @@ static void __attribute__((noreturn)) password_login(const char *peer, const cha
 		if (read_hidden("Password: ", pw, sizeof(pw)) < 0)
 			_exit(0);
 		why[0] = 0;
+		/* again, now that there is one to check: another session of the device may have used
+		 * up the tries while this one sat at its prompt */
+		if (tries_wait("password", peer)) {
+			explicit_bzero(pw, sizeof(pw));
+			dprintf(logfd, "%s: too many wrong passwords meanwhile: this one isn't looked at\n", peer);
+			printf("Too many wrong passwords from this device: try again later.\n");
+			fflush(stdout);
+			sleep(1);
+			_exit(0);
+		}
 		r = name ? passwd_check(name, pw, why, sizeof(why)) : 0;
 		explicit_bzero(pw, sizeof(pw));
 		if (r == 1) {
-			tries_right("password", peer);
+			tries_right("password", peer, name);
 			dprintf(logfd, "%s: logged in as %s with the password\n", peer, name);
 			login_env();
 			execl(login, "login", "-p", "-f", name, (char *)NULL);
@@ -180,12 +190,14 @@ static void __attribute__((noreturn)) password_login(const char *peer, const cha
 			sleep(1);
 			_exit(0);
 		}
-		tries_wrong("password", peer);	/* before the delay: hanging up early doesn't save the count */
+		/* before the delay: hanging up early doesn't save the count */
+		if (tries_wrong("password", peer, name ? name : "-") < 0)
+			dprintf(logfd, "%s: the count of wrong passwords can't be kept (%s): no limit on them\n", peer, strerror(errno));
 		sleep(3);
 		printf("Login incorrect\n");
 		fflush(stdout);
-		if (!name || tries_wait("password", peer))
-			break;
+		if (tries_wait("password", peer))
+			break;	/* a name that isn't allowed goes round as an allowed one does: three prompts */
 	}
 	_exit(0);
 }
@@ -516,8 +528,8 @@ pong:
 	if (enrol_required() && !enrol_check(peer)) {
 		/* paired, but hasn't entered the enrolment passkey: no more than its name */
 		len = snprintf(msg, sizeof(msg), "\r\nbtconsole-pong host=%s enrolled=no %s\r\n", host, link ? link : "");
-	} else if (!access_lookup(ACCESS_FILE, peer, NULL, &refused) && (refused.deny || refused.line < 0)) {
-		/* nor a device the access list refuses, or doesn't have */
+	} else if (!access_lookup(ACCESS_FILE, peer, NULL, &refused) && !refused.noconsole) {
+		/* nor a device the access list refuses or doesn't have, or when the list can't be read */
 		len = snprintf(msg, sizeof(msg), "\r\nbtconsole-pong host=%s access=no %s\r\n", host, link ? link : "");
 	} else {
 		if (sysinfo(&si) < 0)
@@ -854,7 +866,7 @@ static int link_write(const struct out *o, const void *buf, size_t n)
 {
 	const char *p = buf;
 
-	long long stalled = 0;
+	long long stalled = 0;	/* when the wait for room began; 0: not waiting */
 
 	if (o->dead)
 		return -1;
@@ -875,28 +887,28 @@ static int link_write(const struct out *o, const void *buf, size_t n)
 		if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
 			goto dead;
 		/*
-		 * No room: the client isn't reading as fast as the session writes. Wait for it, but
-		 * not blind, and not for good: a signal for this process (the daemon stopping, the
-		 * command ending) is seen, and a client that takes nothing for LINK_STALL_MS has a
-		 * session nobody is at, which the idle timeout would never reach from in here.
+		 * No room: the client isn't reading as fast as the session writes. Wait for it, but not
+		 * for good: a client that takes nothing for LINK_STALL_MS has a session nobody is at,
+		 * which neither the idle timeout nor a signal would reach from in here. A signal waits
+		 * that long at most (the command ending is one too, with its last output still to go:
+		 * so it doesn't end the wait).
 		 */
 		{
-			struct pollfd q[2] = { { .fd = o->sk, .events = POLLOUT }, { .fd = sess_sfd, .events = POLLIN } };
-			long long t0 = now_ms();
-			int r = poll(q, sess_sfd >= 0 ? 2 : 1, 1000);
+			struct pollfd q = { .fd = o->sk, .events = POLLOUT };
+			int r;
 
-			stalled += now_ms() - t0;
+			if (!stalled)
+				stalled = now_ms();	/* since when nothing has gone out */
+			r = poll(&q, 1, 250);
 			if (r < 0 && errno != EINTR)
 				goto dead;
-			if (r > 0 && (q[0].revents & (POLLERR | POLLHUP | POLLNVAL))) {
+			if (r > 0 && (q.revents & (POLLERR | POLLHUP | POLLNVAL))) {
 				errno = ECONNRESET;
 				goto dead;
 			}
-			if (r > 0 && sess_sfd >= 0 && q[1].revents && !(q[0].revents & POLLOUT)) {
-				errno = ECANCELED;	/* told to end, with output that can't go out */
-				goto dead;
-			}
-			if (stalled >= LINK_STALL_MS) {
+			if (r > 0)
+				usleep(10 * 1000);	/* "room" and then none after all (some links say so): not a spin */
+			if (now_ms() - stalled >= LINK_STALL_MS) {
 				logmsg("%s: the client has taken no output for %d s: hung up", o->peer, LINK_STALL_MS / 1000);
 				errno = ETIMEDOUT;
 				goto dead;
@@ -967,7 +979,7 @@ static int kmsg_flush(struct out *o)
 		memcpy(buf, "\r\n", 2);
 		memcpy(buf + 2, k->q + k->off, len);
 		n = send(o->sk, buf, len + 2, MSG_DONTWAIT | MSG_NOSIGNAL);
-		if (n == 1 && write_all(o->sk, "\n", 1) < 0)
+		if (n == 1 && link_write(o, "\n", 1) < 0)
 			return 0;
 		if (n > 0) {
 			o->col0 = 1;
@@ -1320,12 +1332,14 @@ void session(int sk, const char *peer, const char *box, const char *link, char *
 				if (!n)
 					continue;
 			}
-			last_input = now_ms();
-			warned = 0;
 			if (winsize_enabled)
 				n = csi_feed(&in_scan, (uint8_t *)buf, n, fbuf, input_csi, &st);
 			else
 				memcpy(fbuf, buf, n);
+			if (n) {	/* what someone typed: a terminal's own reports (its size) aren't that */
+				last_input = now_ms();
+				warned = 0;
+			}
 			/*
 			 * The clients send a CR on connecting, to wake a getty that's already waiting
 			 * (rfcomm watch, a serial getty). The command here has only just started: a
@@ -1387,7 +1401,7 @@ void session(int sk, const char *peer, const char *box, const char *link, char *
 
 	/* Link gone or told to stop: hang up the session. */
 	if (winsize_enabled)
-		write_all(sk, "\033[?2048l", 8);	/* fails harmlessly if the link is gone */
+		if (send(sk, "\033[?2048l", 8, MSG_DONTWAIT | MSG_NOSIGNAL) < 0) { }	/* if it takes it: the link may be full or gone */
 	kill(-pid, SIGHUP);
 	kill(pid, SIGHUP);
 	_exit(0);

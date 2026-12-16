@@ -291,7 +291,7 @@ int own_knows(const bdaddr_t *peer, const char *store)
 	theirs = keys_in("/var/lib/bluetooth", address);	/* btshare loads bluetoothd's too */
 	if (ours < 0 || theirs < 0)
 		return ours > 0 ? ours : theirs > 0 ? theirs : -1;
-	return ours | theirs;
+	return ours ? ours : theirs;	/* as btshare loads them: a device's keys from the first directory that has it */
 }
 
 int own_channel(void)

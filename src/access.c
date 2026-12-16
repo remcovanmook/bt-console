@@ -738,6 +738,13 @@ static int rewrite(const char *file, const char *peer, const char *users, const 
 			fputc('\n', out);
 	}
 	fchmod(fileno(out), 0644);
+	/* whole and on the disk before it takes the list's place: a list cut short still reads as one,
+	 * and a device whose "-" was in the lost part would be let in by the "*" line */
+	if (fflush(out) != 0 || ferror(out) || fsync(fileno(out)) != 0) {
+		fclose(out);
+		unlink(tmp);
+		goto out;
+	}
 	if (fclose(out) != 0 || rename(tmp, file) < 0) {
 		unlink(tmp);
 		goto out;

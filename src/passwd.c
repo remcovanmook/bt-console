@@ -78,6 +78,7 @@ int passwd_account(const char *shadow, const char *user, int for_password, char 
 	/* 0 name, 1 hash, 2 last change, 3 min, 4 max, 5 warn, 6 inactive, 7 expires, 8 reserved */
 	if (f[1][0] == '!' || !strncmp(f[1], "*LK*", 4)) {
 		snprintf(why, len, "the account of %s is locked", user);
+		explicit_bzero(line, sizeof(line));
 		return 0;
 	}
 	v = field_num(f[7]);

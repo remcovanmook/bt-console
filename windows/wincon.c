@@ -33,9 +33,14 @@ int wincon_debug, wincon_verbose;
 
 void plain_name(char *s)
 {
-	for (; *s; s++)
-		if ((unsigned char)*s < 0x20 || *s == 0x7f)
+	for (; *s; s++) {
+		unsigned char c = (unsigned char)*s, d = (unsigned char)s[1];
+
+		if (c < 0x20 || c == 0x7f)
 			*s = '?';
+		else if (c == 0xc2 && d >= 0x80 && d <= 0x9f)	/* the C1 controls, as UTF-8: 0x9b is CSI */
+			s[0] = s[1] = '?';
+	}
 }
 void (*wincon_auth)(const char *msg);
 void (*wincon_report)(void);

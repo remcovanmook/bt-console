@@ -194,6 +194,9 @@ static void auth_messages(const struct console_io *io, struct link_scan *ls)
 				io->send(io->ud, osc, (size_t)n);
 			via_send(io);	/* after "none": the forwards' token, if they are logged in already */
 			break;
+		case CA_OFF:
+			via_send(io);	/* a box that takes no keys still takes the forwards' token */
+			break;
 		case CA_OK:
 			logged_in_here = 1;
 			if (client_verbose)

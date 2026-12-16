@@ -357,20 +357,40 @@ static int key_unwanted(const char *who, const uint8_t *addr, int quiet)
  * enrolment, for whoever used its address. Not kept; unpaired on that bearer, which takes the
  * new key from the kernel and leaves the device's own.
  */
-static int key_beside(const char *who, const uint8_t *addr)
+static void undo_claim(const char *who, const uint8_t *addr, const char *what)
 {
 	uint8_t cp[8];
 
-	if (!strcmp(who, pair_who) || (!has_keys(who, 0) && !has_keys(who, 1)))
-		return 0;
-	logmsg("pairing: a new key for %s, which is paired here already: not kept, and that pairing is undone "
-	       "(\"btconsole devices remove\" it first to pair it again)", who);
+	logmsg("pairing: %s for %s, which is paired here already: not kept. That pairing is undone and the device's "
+	       "links are dropped (\"btconsole devices remove\" it first to pair it again)", what, who);
+	/*
+	 * Until the kernel has the stored keys again, and nothing else: the pairing that used this
+	 * address may have left a key, or an identity, of its own there, and a link that goes by the
+	 * address. So nothing starts as this device meanwhile, what it has open ends, and every link
+	 * to the address goes: the device's own too, which comes back with its own key.
+	 */
+	bond_block(who, 5000);
+	peers_drop(who);
 	memcpy(cp, addr, 7);
 	cp[7] = 1;	/* and disconnected */
 	mgmt_send(0x001b, cp, 8);
+	mgmt_send(0x0014, addr, 7);	/* a second link to the address, if there is one */
 	if (!again_timer)
 		again_timer = ev_after(1000, keys_again, NULL);
 	control_pair_event(0, "refused %s", who);
+}
+
+/* Is WHO a device with keys here that this pairing mode didn't let in: one whose address somebody uses? */
+static int claimed(const char *who)
+{
+	return strcmp(who, pair_who) && (has_keys(who, 0) || has_keys(who, 1));
+}
+
+static int key_beside(const char *who, const uint8_t *addr)
+{
+	if (!claimed(who))
+		return 0;
+	undo_claim(who, addr, "a new key");
 	return 1;
 }
 
@@ -485,12 +505,11 @@ static void mgmt_event(const uint8_t *buf, ssize_t n)
 		addr_str(p + 1, who);
 		keep = p[0] && !key_beside(who, p + 1) && !key_unwanted(who, p + 1, 0);
 		logmsg("pairing: link key for %s (type %u)%s", who, p[8], keep ? ": stored" : "");
-		if (!p[0] && has_keys(who, 0)) {
-			/* a key that isn't the stored one, on a link sessions would take for the bonded device's
-			 * (kernels before 5.7 pair again with a known address without asking) */
-			logmsg("%s: a new link key that isn't kept, for a device with a stored one: disconnected", who);
-			mgmt_send(0x0014, p + 1, 7);
-		}
+		/* a key that isn't to be kept, for a device that has keys: the kernel uses it all the same,
+		 * on a link sessions would take for the bonded device's (kernels before 5.7 pair again
+		 * with a known address without asking; a pairing without bonding is another way) */
+		if (!p[0] && claimed(who))
+			undo_claim(who, p + 1, "a link key that isn't kept");
 		if (keep) {
 			info_set_key(who, "LinkKey", p + 9);
 			info_set_num(who, "LinkKey", "Type", p[8]);
@@ -511,10 +530,8 @@ static void mgmt_event(const uint8_t *buf, ssize_t n)
 		keep = keep && !key_beside(who, k->addr) && !key_unwanted(who, k->addr, 0);
 		logmsg("pairing: long-term key for %s (type %u, %s)%s", who, k->type, k->central ? "central" : "peripheral",
 		       keep ? ": stored" : "");
-		if (!p[0] && has_keys(who, 1)) {	/* as for a link key, above */
-			logmsg("%s: a new long-term key that isn't kept, for a device with a stored one: disconnected", who);
-			mgmt_send(0x0014, k->addr, 7);
-		}
+		if (!p[0] && claimed(who))	/* as for a link key, above */
+			undo_claim(who, k->addr, "a long-term key that isn't kept");
 		for (i = 0; keep && i < 2 && groups[i]; i++) {
 			info_set_key(who, groups[i], k->val);
 			info_set_num(who, groups[i], "Authenticated", k->type);
@@ -534,10 +551,24 @@ static void mgmt_event(const uint8_t *buf, ssize_t n)
 	{
 		/* an identity that is a paired device's, claimed in another pairing: its key and address
 		 * type stay as they are (the long-term key that follows says so, and undoes it) */
-		int theirs = strcmp(who, pair_who) && (has_keys(who, 0) || has_keys(who, 1));
+		int theirs = claimed(who);
 		int keep = p[0] && !theirs && !key_unwanted(who, p + 7, 1);
 
 		logmsg("pairing: identity key for %s%s", who, keep ? ": stored" : "");
+		if (theirs) {
+			/*
+			 * A pairing that names a paired device's address as its own identity. The kernel
+			 * takes its word: the link now goes by that address, whether a key follows or not,
+			 * and whether anything is to be kept or not. Undone here and now, and the link that
+			 * came from the private address too.
+			 */
+			uint8_t used[7];
+
+			memcpy(used, p + 1, 6);
+			used[6] = BDADDR_LE_RANDOM;
+			mgmt_send(0x0014, used, 7);
+			undo_claim(who, p + 7, "an identity");
+		}
 		if (keep) {
 			info_set_key(who, "IdentityResolvingKey", p + 14);
 			info_set_type(who, p[13]);
@@ -721,7 +752,8 @@ static void adapter_setup(void)
 		mgmt_cmd(0x002d, &on, 1, "secure connections");
 	mgmt_cmd(0x0007, opt.rfcomm && opt.connectable ? &on : &off, 1, opt.rfcomm && opt.connectable ? "connectable" : "connectable off");
 	/* not pairable but in pairing mode: bluetoothd's Pairable=false, which leaves bondable off */
-	mgmt_cmd(0x0009, &off, 1, "bondable off");
+	/* bondable only in pairing mode: which may be open, when this is a controller that came back */
+	mgmt_cmd(0x0009, pair_until ? &on : &off, 1, pair_until ? "bondable" : "bondable off");
 	mgmt_cmd(0x0006, (uint8_t[3]){ 0 }, 3, "discoverable off");
 	mgmt_cmd(0x0018, &io, 1, "io capability");
 	memset(name, 0, sizeof(name));
@@ -1198,7 +1230,7 @@ void own_info_set_num(const char *peer, const char *group, const char *key, unsi
 
 int own_has_keys(const char *peer, int type)
 {
-	return has_keys(peer, type);
+	return !bond_blocked(peer) && has_keys(peer, type);
 }
 
 /*
@@ -1266,7 +1298,8 @@ static void adapter_back(void *ud)
 	memset(links, 0, sizeof(links));
 	if (adapter_wait(5000) < 0) {
 		adapter_added = 0;
-		back_timer = ev_after(2000, adapter_back, &back_timer);
+		if (!gone)	/* gone again: its next Index Added starts this anew */
+			back_timer = ev_after(2000, adapter_back, &back_timer);
 		return;
 	}
 	load_keys();

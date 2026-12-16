@@ -1935,6 +1935,19 @@ static void on_ctl_server(int fd, short revents, void *ud)
 	}
 }
 
+/*
+ * A channel that gets no slot here: said, in the protocol's words, before it is closed. A close
+ * without a word is what a box from before 0.7 does, and a client takes it for one. Not waited on.
+ */
+static void refuse_at_once(int sk, const char *why)
+{
+	char line[200];
+	int n = snprintf(line, sizeof(line), "auth refused %.150s\n", why);
+
+	if (n > 0 && send(sk, line, (size_t)n, MSG_DONTWAIT | MSG_NOSIGNAL) < 0) { }
+	close(sk);
+}
+
 static void on_accept(int fd, short revents, void *ud)
 {
 	int rfcomm = fd == lsk_rc, le = fd == lsk_le, i;
@@ -1962,7 +1975,7 @@ static void on_accept(int fd, short revents, void *ud)
 	if (waiting >= CTL_WAITING) {
 		/* its channels that haven't logged in yet: a few at once, so one device can't hold them all */
 		logmsg("%s: forward: refused: %d control channels of this device are still logging in", peer, waiting);
-		close(sk);
+		refuse_at_once(sk, "too many of this device's channels are logging in: try again in a moment");
 		return;
 	}
 	for (i = 0; i < CTL_MAX && !k; i++)
@@ -1970,7 +1983,7 @@ static void on_accept(int fd, short revents, void *ud)
 			k = &ctls[i];
 	if (!k || peers_forward_open(peer, le, why, sizeof(why)) < 0) {
 		logmsg("%s: forward: refused: %s", peer, k ? why : "too many control channels");
-		close(sk);
+		refuse_at_once(sk, k ? why : "the box has too many control channels open");
 		return;
 	}
 	memset(k, 0, sizeof(*k));
@@ -2696,6 +2709,11 @@ static void on_cc(int fd, short revents, void *ud)
 		if (fl_wanted && !fl_legacy) {
 			char msg[1100];
 
+			if (!fca.user[0]) {	/* the box asks nobody's name here: it has to be given */
+				fl_state = FL_SENT;
+				login_failed("not logged in: this account's name isn't one a box takes: name the box's user with -l USER");
+				return;
+			}
 			ca_first(&fca, msg, sizeof(msg));
 			/* rev=2: the box says how the link is protected first, and gives the login a token
 			 * for the console of this same btconsole */

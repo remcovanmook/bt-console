@@ -17,8 +17,10 @@ int passkey_main(int argc, char **argv);
  * hour without a wrong one, and the count is gone.
  */
 long tries_wait(const char *kind, const char *peer);	/* seconds still to wait; 0: none */
-void tries_wrong(const char *kind, const char *peer);
-void tries_right(const char *kind, const char *peer);
+/* A wrong one, for USER ("-": nobody in particular). 0, or -1 with errno: the count can't be kept. */
+int tries_wrong(const char *kind, const char *peer, const char *user);
+/* A right one, by USER: the count goes if the wrong ones were all for that user. */
+void tries_right(const char *kind, const char *peer, const char *user);
 
 /* devices.c; weak, so that what links enrol.c needs no D-Bus */
 int bonded_devices(char addrs[][18], char names[][128], int max) __attribute__((weak));

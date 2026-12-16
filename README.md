@@ -380,7 +380,7 @@ AB:CD:EF:01:23:45   kim,ops
   - names: btconsole asks the user name and the password itself, and starts `login` for a user who is logged in (`login` would ask for another name after a wrong password). A name that isn't allowed is asked a password too and gets `Login incorrect`, as a wrong password does; the log says which it was. The password is the account's own, checked against the system's password file: an account that logs in only through a PAM module (a directory service) uses a key here;
   - one name: that user, with no name prompt;
   - `*,!root`: anyone but those;
-  - `-`: nothing for this device, wherever the line stands: beside other lines for it, or after a `*` line.
+  - `-`: nothing for this device, wherever its line stands: beside other lines for it, or after a `*` line. (For the device `*` it is a line like any other: the first `*` line that allows a user does.)
 - **options:**
   - `sc`: only over a link paired with Secure Connections;
   - `mitm`: only over a link whose pairing was authenticated (a passkey or a comparison, not Just Works). Both count for the users of their own line, also where the device has other lines and the name is typed at the prompt;

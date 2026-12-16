@@ -416,6 +416,8 @@ final class Session {
                 if out == "none" && !l.hint.isEmpty { err("\r\n[btconsole] \(l.hint)\r\n") }
                 link.send(Array((authOSC + out + "\u{07}").utf8))
                 if out == "none" { via(viaToken) }
+            } else if r == CA_OFF {
+                via(viaToken)   // a box that takes no keys still takes the forwards' token
             } else if r == CA_OK {
                 loggedIn = true
                 info("\r\n[btconsole] logged in as \(l.user) with \(out)\r\n")

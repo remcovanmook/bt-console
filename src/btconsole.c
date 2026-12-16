@@ -744,10 +744,11 @@ static int le_done(const struct target *t, struct le *l, int e, int probe, int m
 	 * is the end of this way in: no session in the clear where an encrypted one was meant.
 	 */
 	if ((t->encrypt || t->h.box) && gatt_encrypt(&l->g) < 0) {
-		char e[160];
+		char e[280];
 
 		snprintf(e, sizeof(e), "the link can't be encrypted (%s)%s", strerror(errno),
-			 t->encrypt ? "" : ": is this still paired with the box?");
+			 t->encrypt ? "" : ": is this still paired with the box? (a serial adapter, not a btconsole box: "
+					   "take box=btconsole out of its line in the hosts file)");
 		le_fail(t, l, EPROTO, e);
 		return -1;
 	}

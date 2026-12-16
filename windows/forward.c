@@ -1160,6 +1160,8 @@ static int login(void)
 	fl_n = fl_closed = 0;
 	LeaveCriticalSection(&ctl_lock);
 	fl_state = FL_SENT;
+	if (!fca.user[0])	/* a Windows name with a space in it, say: the box asks nobody's name here */
+		return login_failed("not logged in: this account's name isn't one a box takes: name the box's user with -l USER");
 	ca_first(&fca, first, sizeof(first));
 	/* rev=2: the box says how the link is protected first, and gives the login a token for the
 	 * console of this same btconsole */

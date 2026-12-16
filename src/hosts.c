@@ -285,18 +285,35 @@ int hosts_save(const char *path, const struct host *h)
 	}
 	/* a file of this process's own, made new: two clients saving at once don't write the same
 	 * one, and a link somebody left under that name isn't followed (a client run with sudo) */
+	/*
+	 * The file as it is first: one that is there and can't be read (a run with sudo left it
+	 * root's) is not "no file", and isn't written over with the one entry this run knows.
+	 */
+	in = fopen(path, "re");
+	if (!in && errno != ENOENT)
+		return -1;
 	snprintf(tmp, sizeof(tmp), "%s.new.%d", path, (int)getpid());
 	unlink(tmp);
 	{
 		int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+		struct stat st;
 
+		/* whose the file was, and how open: it stays that (a new one: the user's, 0644 as before) */
+		if (fd >= 0 && in && fstat(fileno(in), &st) == 0) {
+			if (fchown(fd, st.st_uid, st.st_gid) < 0) { }
+			fchmod(fd, st.st_mode & 0777);
+		} else if (fd >= 0) {
+			fchmod(fd, 0644);
+		}
 		out = fd >= 0 ? fdopen(fd, "w") : NULL;
 		if (!out && fd >= 0)
 			close(fd);
 	}
-	if (!out)
+	if (!out) {
+		if (in)
+			fclose(in);
 		return -1;
-	in = fopen(path, "re");
+	}
 	if (!in)
 		fputs("# btconsole hosts: name  key=value ...\n"
 		      "#   classic=ADDRESS channel=N   RFCOMM;  le=ADDRESS/public|random   Bluetooth LE\n"

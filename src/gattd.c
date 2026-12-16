@@ -716,7 +716,7 @@ static void on_att_accept(int lfd, short revents, void *ud)
 	for (k = 0, same = 0; k < MAX_CONNS; k++) {
 		struct pollfd q = { .fd = conns[k].fd };
 
-		if (conns[k].fd < 0 || strcmp(conns[k].peer, who))
+		if (conns[k].fd < 0 || strcmp(conns[k].peer, who) || conns[k].bredr != bredr)
 			continue;
 		/* one of its that has hung up, and whose turn in this round hasn't come: gone first */
 		if (poll(&q, 1, 0) > 0 && (q.revents & (POLLHUP | POLLERR))) {
@@ -727,8 +727,9 @@ static void on_att_accept(int lfd, short revents, void *ud)
 		}
 		same++;
 	}
-	/* one on LE and one over classic is what a device has: no more, so one can't take every slot */
-	if (i == MAX_CONNS || same >= 2) {
+	/* one on LE and one over classic is what a device has: no more, so one can't take every slot,
+	 * and each counted by itself, so that classic ones (which any device may open) don't take LE's */
+	if (i == MAX_CONNS || same >= 1) {
 		close(s);
 		return;
 	}

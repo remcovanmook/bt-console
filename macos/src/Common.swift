@@ -310,7 +310,7 @@ let pendingCursor = PendingCursor()
 // Killed (kill, the terminal closing): the terminal back as it was first, then the signal's own end.
 // Raw mode makes ^C a key for the far end, so these come from outside. tcsetattr is safe in a handler.
 func restoreTerminalOnSignals() {
-    for sig in [SIGTERM, SIGHUP, SIGINT, SIGQUIT] {
+    for sig in [SIGTERM, SIGHUP, SIGINT, SIGQUIT, SIGPIPE] {   // SIGPIPE: btconsole box | head
         signal(sig) { s in
             if termiosSaved { tcsetattr(STDIN_FILENO, TCSANOW, &savedTermios) }
             signal(s, SIG_DFL)
