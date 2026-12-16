@@ -69,22 +69,30 @@ The kernel needs the key from a pairing before it can encrypt the link. How it g
 
 ### bluetoothd or `btconsole serve` is running
 
-btclient connects and changes nothing on the controller. Scan and pair with the tools of the program that manages the controller, for example `bluetoothctl`. `btclient -S` and `btclient -P` print an error in this case.
+btclient connects and changes nothing on the adapter. Scan and pair with the tools of the program that manages the adapter, for example `bluetoothctl`. `btclient -S` and `btclient -P` print an error in this case.
 
-### Nothing else manages the controller
+### Nothing else manages the adapter
 
-When btclient runs as root, it does the following before it connects:
+btclient then uses [btshare](https://github.com/remcovanmook/btshare), a library that lets several programs use one Bluetooth adapter with no daemon in charge. Before it connects, btclient joins the adapter through btshare, which does the following:
 
 1. It loads the keys from earlier pairings into the kernel.
-2. It switches the controller on.
+2. It switches the adapter on.
 
 `btclient -S` scans for boxes. It lists the devices that advertise the service of `btconsole serve`, so other Bluetooth devices are not shown.
 
-`btclient -P ADDRESS` also pairs with the box and stores the new keys. `btclient -P NAME` scans first to find the address of the box with that name, and prints it. Put the box in pairing mode first, with `btconsole pairing --now` or its pairing button. Pairing uses "just works" and runs over LE, or over classic Bluetooth with `-c`. If both controllers support Secure Connections, an LE pairing also produces the key for RFCOMM.
+`btclient -P ADDRESS` also pairs with the box and stores the new keys. `btclient -P NAME` scans first to find the address of the box with that name, and prints it. Put the box in pairing mode first, with `btconsole pairing --now` or its pairing button. Pairing uses "just works" and runs over LE, or over classic Bluetooth with `-c`. If both adapters support Secure Connections, an LE pairing also produces the key for RFCOMM.
 
-A pairing normally takes one or two seconds. If it has not finished after five seconds, btclient cancels it and tries again, up to three times. This works around boxes that drop the first packet of a pairing. Without the retry the kernel would wait 30 seconds before reporting the failure.
+A pairing normally takes one or two seconds. If it has not finished after five seconds, btshare cancels it and tries again, up to three times.
 
-When btclient does not run as root, it cannot scan, pair, load keys or switch the controller on. It can still connect if an earlier run as root has done so, because the controller stays on and keeps its keys until it is powered off or unplugged. Running btclient as root once after boot is therefore enough.
+Other programs that use btshare can use the adapter at the same time, for example to advertise or to scan.
+
+### Who may do this
+
+Joining an adapter, scanning and pairing need root, because the kernel asks for a capability that covers the whole network.
+
+btshare has a helper that lifts this for the members of one group. If `btshare-helper` is installed (see btshare's README), the members of its group can run `btclient -S` and `btclient -P` without `sudo`. The key files stay readable by root only.
+
+Without root and without the helper, btclient can still connect if the keys are in the kernel already, because an earlier run with rights has loaded them. The adapter stays on and keeps its keys until it is unplugged. Running btclient with rights once after boot is therefore enough.
 
 ### Another program uses the adapter directly
 
@@ -92,43 +100,45 @@ Some programs take the adapter for themselves and bypass the kernel's Bluetooth 
 
 ### How btclient decides
 
-bluetoothd and `btconsole serve` both run an SDP server, which listens on L2CAP PSM 1. If that PSM is in use, btclient treats the controller as managed by another program.
+bluetoothd and `btconsole serve` both run an SDP server, which listens on L2CAP PSM 1. If that PSM is in use, and no program that uses btshare accounts for it, the adapter is managed by another program and btclient leaves it alone.
 
 This check does not detect a bluetoothd that runs without an SDP server, which can be the case with `ControllerMode = le`. On such a machine, build btclient with `OWN=`.
 
 ### Where the keys are stored
 
-btclient stores its keys in `/var/lib/btclient/<adapter>/<device>/info`, in the same format that bluetoothd uses. Use `-s DIR` to store them elsewhere, for example on a writable flash overlay.
+The keys are in btshare's directory, `/var/lib/btshare/<adapter>/<device>/info`, in the same format that bluetoothd uses. Every program that uses btshare uses the same directory. Use `-s DIR` for another one, for example on a writable flash overlay; this needs root.
 
-btclient also reads the keys in bluetoothd's directory, `/var/lib/bluetooth`, but never writes there. A pairing made with `bluetoothctl` therefore still works with btclient when bluetoothd is not running. If a device has keys in both directories, btclient uses its own.
+btshare also reads the keys in bluetoothd's directory, `/var/lib/bluetooth`, but never writes there. A pairing made with `bluetoothctl`, or with btclient 0.1, therefore still works when bluetoothd is not running. If a device has keys in both directories, the ones in btshare's directory are used.
 
-btclient keeps its keys out of bluetoothd's directory because some systems start bluetoothd when they find a pairing there. The ESP32-S31 Linux image does this at boot, and it then no longer starts its Home Assistant proxy. A pairing made with btclient should not have that effect.
+The keys are kept out of bluetoothd's directory because some systems start bluetoothd when they find a pairing there. The ESP32-S31 Linux image does this at boot, and it then no longer starts its Home Assistant proxy.
 
 The other side of this is that bluetoothd does not know the pairings that btclient made. While bluetoothd runs, a connection to a box that was paired with `btclient -P` fails. To share a pairing with bluetoothd, pair with `-s /var/lib/bluetooth`, or copy the device's directory there.
 
-Pairing with `-P` replaces the existing `info` file for that device. To remove a pairing, delete the device's directory.
+To remove a pairing, delete the device's directory.
 
 ### Limitations
 
-- btclient only manages the controller while it runs. Between runs, the machine does not respond to pairing requests from other devices.
-- If the kernel replaces a key during a session, btclient does not store the new key.
+- Between runs of btclient, the machine does not respond to pairing requests from other devices.
+- If the kernel replaces a key during a session, the new key is not stored.
 
 ## Building
 
 ```bash
 make                 # static build with the system's C library
 make GATT= KEYS=     # leave out the GATT service and ssh-key logins
-make OWN=            # leave out controller management (own.c)
+make OWN=            # leave out joining, scanning and pairing (own.c and btshare)
 ZIG="python3 -m ziglang" ./cross-build.sh riscv32 aarch64
 ```
 
-A build against musl is about 90 KB. A build against glibc is about 1 MB.
+The default build needs the sources of btshare. They are taken from `BTSHARE`, which defaults to a `btshare` directory next to the bt-console checkout: `make BTSHARE=/path/to/btshare`. Only the parts of the library that btclient uses are compiled in. `HELPER` is the path where btshare's helper is installed, `/usr/libexec/btshare-helper` by default.
+
+A build against musl is about 110 KB. A build against glibc is about 1 MB.
 
 `cross-build.sh` uses zig to build static musl binaries into `dist/`. Without arguments it builds every architecture that `tools/cross-build.sh` builds `btconsole` for, and also riscv32. The riscv32 build targets RV32IMAC with the soft-float ABI. This matches the Buildroot musl userland of the ESP32-S31 Linux port.
 
 ### printf without floating point
 
-The GATT client and the key login come from the btconsole sources (`src/gatt.c`, `src/clientauth.c` and the files they depend on). These sources use `printf`. The C library's `printf` supports long doubles, and on a 32-bit machine without an FPU this links in 128-bit soft-float arithmetic. `sscanf` links in the matching parser.
+The GATT client and the key login come from the btconsole sources (`src/gatt.c`, `src/clientauth.c` and the files they depend on). These sources use `printf`, and so does btshare. The C library's `printf` supports long doubles, and on a 32-bit machine without an FPU this links in 128-bit soft-float arithmetic. `sscanf` links in the matching parser.
 
 To avoid this, btclient links its own `printf.c`, which supports strings and integers only. The three `sscanf` calls in the shared sources were replaced with hex parsers. Together this reduced the riscv32 binary by 40 KB and the x86_64 binary by 22 KB.
 
@@ -149,34 +159,32 @@ These are stripped static musl builds, made with zig 0.17.1 at `-Os`.
 
 | Build | x86_64 | riscv32 |
 |---|---|---|
-| Default | 91 KB | 88 KB |
-| `KEYS=` | 46 KB | 42 KB |
-| `GATT=` | 76 KB | 74 KB |
-| `GATT= KEYS=` | 27 KB | 24 KB |
+| Default | 112 KB | 108 KB |
+| `GATT= KEYS=` | 56 KB | 52 KB |
+| `OWN=` | 81 KB | 79 KB |
 | `GATT= KEYS= OWN=` | 14 KB | 13 KB |
 | btconsole | 645 KB | 609 KB (riscv64) |
 
-On riscv32, the key login accounts for 46 KB, the GATT client for 14 KB and controller management (keys, pairing and scanning) for 10 KB. The remaining 13 KB is the console and the C library's startup code. The key login is the only part that uses the C library's file I/O and `malloc`, so its figure includes those.
+Joining, scanning and pairing through btshare take about 30 KB. That is 20 KB more than btclient's own code for it took, up to version 0.1. For that it follows btshare's rules, shares the adapter and the keys with other programs, and works without root where the helper is installed.
 
 The default build also uses 34 KB of zero-initialised memory at run time. The allocator takes 16 KB, the GATT client's packet queue 8 KB and the key login's state 7 KB.
 
 ## Testing
 
-Tested on aarch64 with kernel 6.1, without bluetoothd, on a USB adapter that no other program used:
+Tested on aarch64 with kernel 6.1, without bluetoothd, on a USB adapter, against a `btconsole serve` on a second adapter:
 
-- pairing with `-P` against a `btconsole serve` in pairing mode, by address and by name
 - scanning with `-S`, which listed the four `btconsole serve` boxes in range
-- sessions over the L2CAP channel, over RFCOMM and over the GATT service, as root and as a normal user
-- finding the L2CAP channel through the GATT service when the box uses a non-default PSM
-- `-u USER` without an accepted key, which leads to the password prompt for that user
-- reloading stored keys: with an empty key directory the connection fails, and with the real one it works again
-- a pairing is stored in `/var/lib/btclient` and leaves `/var/lib/bluetooth` unchanged; keys that are only in `/var/lib/bluetooth` are still loaded
-- the error message when another program holds the adapter on an HCI user channel
+- pairing with `-P` by address and by name, with the box in pairing mode; the key file is in `/var/lib/btshare`
+- pairing with a box that is not in pairing mode: refused, with a message, in about four seconds
+- pairing again with a box that is paired already
+- sessions over the L2CAP channel, over RFCOMM and with `-l`, as root and as a normal user, each up to the box's login prompt
+- a connection with no key in the kernel: the join loads it from the key file
+- scanning and connecting while another program that uses btshare advertises on the same adapter
+- with btshare's helper installed: scanning and pairing as a normal user; the key file belongs to root
 
 Tested on x86_64 with kernel 7.0 and bluetoothd running:
 
-- connecting with the keys that bluetoothd manages
-- `-P` is refused
+- `-S` and `-P` are refused, and nothing is created or changed
 
 Not tested yet:
 

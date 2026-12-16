@@ -3,7 +3,8 @@
 #
 #   make                 static, with the C library CC brings (small with musl, large with glibc)
 #   make GATT= KEYS=     without the GATT service as a fallback, without logins with an ssh key
-#   make OWN=            without own.c: only for machines where bluetoothd always runs
+#   make OWN=            without own.c and btshare: only for machines where bluetoothd always runs
+#   make BTSHARE=DIR     where btshare's sources are (default: next to this checkout)
 #   make HARDEN=1        the stack protector, as btconsole's release builds have
 #   ./cross-build.sh     for a list of targets, with zig
 # btclient's own version, from its own tags: btclient-vX.Y.Z (release.sh)
@@ -17,11 +18,17 @@ override CFLAGS += -Wall -Wextra -Wno-unused-parameter -DVERSION='"$(VERSION)"' 
 SRCS    := btclient.c ../src/term.c
 HDRS    := btclient.h $(wildcard ../src/*.h)
 
-# The controller itself, where no bluetoothd and no btconsole serve has it (own.c): keys, power,
-# pairing.
+# The adapter itself, where no bluetoothd and no btconsole serve has it (own.c): keys, power,
+# scanning and pairing, through btshare, the library for programs that share an adapter. Its
+# sources are taken from BTSHARE, and only the parts btclient uses.
 OWN     ?= 1
+BTSHARE ?= ../../btshare
 ifneq ($(OWN),)
 SRCS    += own.c
+BTS     := claim mgmt addr keys join item scan channel pairing helper
+# Where btshare's helper is installed: it lets the members of its group scan and pair without being root.
+HELPER  ?= /usr/libexec/btshare-helper
+override CFLAGS += -I$(BTSHARE)/include -DBTS_NO_ADVERT -DBTS_NO_LISTEN -DBTS_NO_GATT -DBTS_HELPER='"$(HELPER)"'
 else
 override CFLAGS += -DBTCLIENT_NO_OWN
 endif
@@ -41,7 +48,7 @@ endif
 
 # printf without floating point, in place of the C library's (printf.c says why): for what the
 # sources above use of it. Without them nothing calls printf at all.
-ifneq ($(GATT)$(KEYS),)
+ifneq ($(GATT)$(KEYS)$(OWN),)
 SRCS    += printf.c
 endif
 
@@ -60,6 +67,7 @@ override LDFLAGS += -Wl,--gc-sections -Wl,--build-id=none -Wl,-z,norelro -Wl,-z,
 all: btclient
 
 OBJS    := $(patsubst %.c,obj/%.o,$(notdir $(SRCS)))
+OBJS    += $(patsubst %,obj/bts_%.o,$(BTS))
 vpath %.c . ../src ../src/vendor/monocypher
 
 obj/%.o: %.c $(HDRS) Makefile
@@ -70,6 +78,11 @@ obj/%.o: %.c $(HDRS) Makefile
 obj/printf.o: printf.c Makefile
 	@mkdir -p obj
 	$(CC) $(CPPFLAGS) $(CFLAGS) -fno-builtin -U_FORTIFY_SOURCE -c -o $@ $<
+
+# btshare's sources, under names of their own: btconsole has a pairing.c too
+obj/bts_%.o: $(BTSHARE)/src/%.c $(wildcard $(BTSHARE)/src/*.h $(BTSHARE)/include/*.h) Makefile
+	@mkdir -p obj
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
 
 btclient: $(OBJS)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(OBJS)

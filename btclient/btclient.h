@@ -32,20 +32,26 @@ int own_adapter(int index, bdaddr_t *addr);
 
 /* ---- own.c: the controller, where nothing else on this machine looks after it ---- */
 
-#define DEFAULT_STORE	"/var/lib/btclient"
-#define BLUEZ_STORE	"/var/lib/bluetooth"	/* bluetoothd's keys: read, never written */
+#define DEFAULT_STORE	"/var/lib/btshare"	/* btshare's, for every program that uses it */
 
 enum {
-	OWN_OURS,	/* set up here: the stored keys loaded, powered on */
+	OWN_OURS,	/* joined, through btshare: the stored keys loaded, powered on */
 	OWN_THEIRS,	/* bluetoothd or btconsole serve has it: nothing was touched */
-	OWN_NOT_ROOT,	/* no access to the management socket: nothing was touched */
+	OWN_NOT_ROOT,	/* not root, and not in the group that may use btshare's helper: nothing was touched */
 	OWN_FAILED,	/* said why */
 };
 
-/* Take adapter hciINDEX in hand if nobody has it; the keys are under STORE, as bluetoothd keeps them. */
+/* Join adapter hciINDEX if no program that does not share has it; STORE: the key directory, NULL for btshare's. */
 int own_setup(int index, const char *store);
-/* After own_setup() said OWN_OURS: pair with PEER (TYPE: BDADDR_*) and keep the keys. 0, or -1 (said why). */
-int own_pair(const bdaddr_t *peer, int type);
+/* Leave it again: the adapter stays on and the kernel keeps the keys. */
+void own_leave(void);
+/*
+ * After own_setup() said OWN_OURS: pair with PEER (TYPE: BDADDR_*), keep the keys, and open its
+ * console channel NUMBER while at it (an LE PSM, or for BDADDR_BREDR an RFCOMM channel). 0 when
+ * paired, or -1 (said why). own_channel() gives the channel if it opened, once; else -1.
+ */
+int own_pair(const bdaddr_t *peer, int type, int number);
+int own_channel(void);
 /*
  * After own_setup() said OWN_OURS: scan for btconsole boxes for a few seconds. With NAME NULL,
  * list them on stdout (0). Else find the box with that name, or with a part of it that only one
