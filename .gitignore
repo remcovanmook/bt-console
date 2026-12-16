@@ -22,5 +22,6 @@ release/
 /tests/fuzz-ctl
 /tests/ctl-test
 /tests/ctl-test.etc/
+/tests/tries-test.d/
 /btclient/btclient
 /btclient/obj/

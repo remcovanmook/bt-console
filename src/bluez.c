@@ -502,7 +502,7 @@ static void on_notify(int fd, short revents, void *ud)
 }
 
 /* "a{sv}": the device and MTU bluetoothd passes with a call. */
-static void read_options(sd_bus_message *m, const char **dev, uint16_t *mtu)
+static void read_options(sd_bus_message *m, const char **dev, uint16_t *mtu, const char **bearer)
 {
 	const char *key;
 
@@ -515,6 +515,8 @@ static void read_options(sd_bus_message *m, const char **dev, uint16_t *mtu)
 			sd_bus_message_read(m, "v", "o", dev);
 		else if (!strcmp(key, "mtu"))
 			sd_bus_message_read(m, "v", "q", mtu);
+		else if (!strcmp(key, "link") && bearer)
+			sd_bus_message_read(m, "v", "s", bearer);	/* "LE" or "BR/EDR" */
 		else
 			sd_bus_message_skip(m, "v");
 		sd_bus_message_exit_container(m);
@@ -525,22 +527,29 @@ static void read_options(sd_bus_message *m, const char **dev, uint16_t *mtu)
 /* A central turned notifications on: bluetoothd asks for a socket to read them from. A session. */
 static int tx_acquire_notify(sd_bus_message *m, void *ud, sd_bus_error *err)
 {
-	const char *dev = NULL;
+	const char *dev = NULL, *bearer = NULL;
 	struct badapter *a;
 	char *address = NULL, peer[18], why[128], link[128];
 	uint16_t mtu = 23;
-	int out[2], sp[2], r, st;
+	int out[2], sp[2], r, st, le;
 	bdaddr_t la, pa;
 	pid_t pid;
 
 	if (!from_bluez(m))
 		return sd_bus_reply_method_errorf(m, "org.bluez.Error.NotPermitted", "not bluetoothd");
-	read_options(m, &dev, &mtu);
+	read_options(m, &dev, &mtu, &bearer);
 	a = dev ? adapter_of(dev) : NULL;
 	if (!a || sd_bus_get_property_string(bus, "org.bluez", dev, "org.bluez.Device1", "Address", NULL, &address) < 0)
 		return sd_bus_reply_method_errorf(m, "org.bluez.Error.Failed", "no device");
 	snprintf(peer, sizeof(peer), "%s", address);
 	free(address);
+	/*
+	 * bluetoothd serves GATT over classic too (a Mac with a classic link up runs it there), and
+	 * says which link subscribed. The bond that counts is the one for that link: a classic link
+	 * is encrypted for any device that asks, with a key nobody stored, so the LE key of the
+	 * device whose address it uses says nothing about it.
+	 */
+	le = !bearer || !strcmp(bearer, "LE");
 
 	if (busy() && !strcmp(dev, ss.dev)) {
 		/* the same central again (it resubscribed): its old session goes */
@@ -551,9 +560,9 @@ static int tx_acquire_notify(sd_bus_message *m, void *ud, sd_bus_error *err)
 	}
 	if (str2ba(a->address, &la) < 0 || str2ba(peer, &pa) < 0)
 		return sd_bus_reply_method_errorf(m, "org.bluez.Error.Failed", "no address");
-	if (!opt.insecure && !bonded_key(&la, peer, 1)) {
-		logmsg("%s: refused on the service: not paired with this adapter (no stored key)", peer);
-		links_disconnect(a->index, peer, BEARER_LE);
+	if (!opt.insecure && !bonded_key(&la, peer, le)) {
+		logmsg("%s: refused on the service: not paired with this adapter (no stored %s key)", peer, le ? "LE" : "link");
+		links_disconnect(a->index, peer, le ? BEARER_LE : BEARER_CLASSIC);
 		return sd_bus_reply_method_errorf(m, "org.bluez.Error.NotAuthorized", "not paired");
 	}
 	if (busy() || peers_may_start(peer, T_SERVICE, why, sizeof(why)) < 0) {
@@ -562,7 +571,7 @@ static int tx_acquire_notify(sd_bus_message *m, void *ud, sd_bus_error *err)
 		logmsg("%s: refused on the service: %s", peer, why);
 		/* subscribed, it would see the other session's output: out, unless it has a session of its own */
 		if (!peers_sessions_of(peer))
-			links_disconnect(a->index, peer, BEARER_LE);
+			links_disconnect(a->index, peer, le ? BEARER_LE : BEARER_CLASSIC);
 		return sd_bus_reply_method_errorf(m, "org.bluez.Error.NotPermitted", "%s", why);
 	}
 	if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, out) < 0)
@@ -572,7 +581,7 @@ static int tx_acquire_notify(sd_bus_message *m, void *ud, sd_bus_error *err)
 		close(out[1]);
 		return sd_bus_reply_method_errorf(m, "org.bluez.Error.Failed", "no sockets");
 	}
-	link_describe(link, sizeof(link), opt.storage, a->index, &la, &pa, -1, -1);
+	link_describe(link, sizeof(link), opt.storage, a->index, &la, &pa, le, -1);
 	pid = session_start(sp[0], peer, &la, link, T_SERVICE);
 	close(sp[0]);
 	if (pid < 0) {
@@ -615,7 +624,7 @@ static int rx_write_value(sd_bus_message *m, void *ud, sd_bus_error *err)
 		return sd_bus_reply_method_errorf(m, "org.bluez.Error.NotPermitted", "not bluetoothd");
 	if (sd_bus_message_read_array(m, 'y', &data, &len) < 0)
 		return sd_bus_reply_method_errorf(m, "org.bluez.Error.InvalidValueLength", "no value");
-	read_options(m, &dev, &mtu);
+	read_options(m, &dev, &mtu, NULL);
 	if (ss.sess < 0 || !dev || strcmp(dev, ss.dev))
 		return sd_bus_reply_method_errorf(m, "org.bluez.Error.NotPermitted", "no session");
 	if (len && send(ss.sess, data, len, MSG_DONTWAIT | MSG_NOSIGNAL) < 0)
@@ -984,6 +993,11 @@ static void pair_timeout(void *ud)
 	pair_close("timeout", NULL);
 }
 
+/* the devices paired when pairing mode opened, and one to remove (bluez_new_key()) */
+static char paired_before[64][18], undo_addr[18];
+static int n_before;
+static unsigned undo_timer;
+
 int bluez_pair_open(unsigned secs, int ble, char *why, size_t len)
 {
 	int i, n = 0;
@@ -1013,6 +1027,13 @@ int bluez_pair_open(unsigned secs, int ble, char *why, size_t len)
 		return snprintf(why, len, "bluetoothd refused the agent"), -1;
 	agent = 1;
 	call("/org/bluez", "org.bluez.AgentManager1", "RequestDefaultAgent", "o", AGENT_PATH);
+	{	/* who is paired now: a new key for one of these isn't a new device (bluez_new_key()) */
+		static char names[64][128];
+
+		n_before = bonded_devices ? bonded_devices(paired_before, names, 64) : 0;
+		if (n_before < 0)
+			n_before = 0;
+	}
 	pair_until = now_ms() + secs * 1000L;
 	for (i = 0; i < n_ad; i++) {
 		set_prop(ad[i].path, "PairableTimeout", "u", secs);
@@ -1077,6 +1098,46 @@ void bluez_auth_failed(int index, const char *addr, int status)
 	} else {
 		logmsg("%s: pairing failed (status 0x%02x)", addr, status);
 	}
+}
+
+/*
+ * A new key for a device that was paired before pairing mode opened. bluetoothd's agent is asked
+ * about a pairing only where the kernel asks, and with "just works" on a bearer the device has no
+ * key for it doesn't: the key is simply stored, beside the device's own, under its address. An LE
+ * pairing can also end by naming a paired device's address as its identity. Either way whoever
+ * holds the new key would be that device here, with its access list line and its enrolment, and no
+ * property says so (it was Paired already). bluetoothd has no way to take one key back, so the
+ * device is removed whole, a moment later (bluetoothd is still storing): it pairs again, in a
+ * pairing mode of its own.
+ */
+
+static void undo_pairing(void *ud)
+{
+	char addr[18];
+
+	undo_timer = 0;
+	snprintf(addr, sizeof(addr), "%s", undo_addr);
+	undo_addr[0] = 0;
+	logmsg("%s: removed, with the pairing that used its address: pair it again (btconsole pairing)", addr);
+	bluez_remove(addr);
+}
+
+void bluez_new_key(const char *addr, int le)
+{
+	int i;
+
+	if (!pair_until || undo_timer)
+		return;
+	for (i = 0; i < n_before && strcasecmp(paired_before[i], addr); i++)
+		;
+	if (i == n_before)
+		return;		/* a device that is pairing for the first time: what pairing mode is for */
+	logmsg("pairing: a new %s key for %s, which was paired here already: someone paired as that device. "
+	       "Pairing mode is closed and the device is removed", le ? "LE" : "classic", addr);
+	snprintf(undo_addr, sizeof(undo_addr), "%s", addr);
+	control_pair_event(0, "refused %s", addr);
+	pair_close("a paired device's address was used", NULL);
+	undo_timer = ev_after(1500, undo_pairing, NULL);
 }
 
 /* A device's Paired (or Bonded) turned true while the window is open: done. */

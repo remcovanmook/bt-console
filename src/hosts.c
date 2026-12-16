@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -282,8 +283,17 @@ int hosts_save(const char *path, const struct host *h)
 		*slash = 0;
 		mkdir(dir, 0700);
 	}
-	snprintf(tmp, sizeof(tmp), "%s.new", path);
-	out = fopen(tmp, "we");
+	/* a file of this process's own, made new: two clients saving at once don't write the same
+	 * one, and a link somebody left under that name isn't followed (a client run with sudo) */
+	snprintf(tmp, sizeof(tmp), "%s.new.%d", path, (int)getpid());
+	unlink(tmp);
+	{
+		int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+
+		out = fd >= 0 ? fdopen(fd, "w") : NULL;
+		if (!out && fd >= 0)
+			close(fd);
+	}
 	if (!out)
 		return -1;
 	in = fopen(path, "re");

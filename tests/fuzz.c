@@ -369,7 +369,7 @@ const char *control_path(const char *given)
 
 #ifdef CTL_TEST
 /* ctl-test (below) sets what the fuzzer leaves to chance: the passkey, the link, the password's answer */
-static int t_enrol, t_enrolled, t_sc = 1, t_mitm, t_pw_right, t_pw_checks;
+static int t_enrol, t_enrolled, t_sc = 1, t_mitm, t_pw_right, t_pw_checks, t_pw_hold;
 #endif
 
 int enrol_required(void)
@@ -461,7 +461,13 @@ pid_t passwd_check_async(const char *user, const char *pw, int *fd)
 		if (write(p[1], t_pw_right ? "1" : "0wrong password", t_pw_right ? 1 : 15) < 0) { }
 		close(p[1]);
 		*fd = p[0];
-		return 1;
+		{	/* a pid of our own for the checker: the channel may kill it when it closes */
+			pid_t c = fork();
+
+			if (c == 0)
+				_exit(0);
+			return c;
+		}
 	}
 #endif
 	errno = ENOSYS;
@@ -600,6 +606,8 @@ static struct ctl *channel(const char *peer)
 	int sp[2];
 
 	if (k->fd > 0) {
+		if (k->pw_fd >= 0)
+			close(k->pw_fd);
 		close(k->fd);
 		close(far);
 	}
@@ -621,7 +629,7 @@ static const char *tell(struct ctl *k, const char *line)
 	size_t have = 0;
 
 	ctl_request(k, line);
-	if (k->login == LG_CHECKING && k->pw_fd >= 0)
+	if (k->login == LG_CHECKING && k->pw_fd >= 0 && !t_pw_hold)
 		on_pw(k->pw_fd, POLLIN, k);	/* the password check's answer is there already */
 	while (have < sizeof(heard) - 1 && (n = read(far, heard + have, sizeof(heard) - 1 - have)) > 0)
 		have += (size_t)n;
@@ -631,6 +639,7 @@ static const char *tell(struct ctl *k, const char *line)
 
 #define MAC	"AA:BB:CC:DD:EE:01"
 #define OTHER	"AA:BB:CC:DD:EE:02"
+#define THIRD	"AA:BB:CC:DD:EE:03"
 #define PW	"auth password=aHVudGVyMg=="
 
 int main(void)
@@ -742,20 +751,79 @@ int main(void)
 		CHECK(strstr(heard, "auth no wrong password") && k->login == LG_PASSWORD, "wrong password %d: asked again", i + 1);
 	}
 	CHECK(t_pw_checks == 3, "three passwords were checked");
-	k = channel(OTHER);
-	tell(k, "auth want=R rev=2 user=kim");
-	tell(k, PW);
-	CHECK(strstr(heard, "auth no wrong password") && t_pw_checks == 4, "the fourth wrong one is still checked");
 	t_pw_right = 1;
 	k = channel(OTHER);
 	tell(k, "auth want=R rev=2 user=kim");
 	tell(k, PW);
-	CHECK(strstr(heard, "auth refused too many wrong passwords") && t_pw_checks == 4 && k->login != LG_IN,
-	      "after four wrong ones even the right password isn't looked at");
+	CHECK(strstr(heard, "auth refused too many wrong passwords") && t_pw_checks == 3 && k->login != LG_IN,
+	      "after three wrong ones even the right password isn't looked at");
 	k = channel(MAC);
 	tell(k, "auth want=R rev=2 user=ops");
 	tell(k, PW);
 	CHECK(k->login == LG_IN, "another device isn't held up by it");
+
+	/* another user's right password doesn't clear the count of the wrong ones for this user */
+	t_pw_right = 0;
+	for (i = 0; i < 2; i++) {
+		k = channel(MAC);
+		tell(k, "auth want=L rev=2 user=remco");
+		tell(k, PW);
+	}
+	t_pw_right = 1;
+	k = channel(MAC);
+	tell(k, "auth want=R rev=2 user=ops");
+	tell(k, PW);
+	CHECK(k->login == LG_IN, "ops, with the right password, between remco's wrong ones");
+	t_pw_right = 0;
+	k = channel(MAC);
+	tell(k, "auth want=L rev=2 user=remco");
+	tell(k, PW);
+	CHECK(strstr(heard, "auth no wrong password"), "remco's third wrong one");
+	t_pw_right = 1;
+	t_pw_checks = 0;
+	k = channel(MAC);
+	tell(k, "auth want=L rev=2 user=remco");
+	tell(k, PW);
+	CHECK(strstr(heard, "auth refused too many wrong passwords") && !t_pw_checks,
+	      "ops' login in between didn't buy remco's guesser three more");
+
+	/* a check the client doesn't wait for (it hangs up before the answer) is a wrong one */
+	access_file(MAC "   remco   forward=22/tcp\n" THIRD "   kim\n");
+	t_pw_hold = 1;
+	for (i = 0; i < 3; i++) {
+		k = channel(THIRD);
+		tell(k, "auth want=R rev=2 user=kim");
+		tell(k, PW);
+		CHECK(k->login == LG_CHECKING, "a password being checked");
+		if (i == 0) {	/* and meanwhile no second one from the device, on another channel */
+			struct ctl *k2 = &ctls[1];
+			int sp[2];
+
+			if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sp) < 0)
+				exit(2);
+			memset(k2, 0, sizeof(*k2));
+			k2->used = 1;
+			k2->fd = sp[0];
+			k2->pw_fd = -1;
+			snprintf(k2->peer, sizeof(k2->peer), THIRD);
+			ctl_request(k2, "auth want=R rev=2 user=kim");
+			ctl_request(k2, PW);
+			CHECK(k2->login == LG_REFUSED && t_pw_checks == 1, "one password of a device at a time");
+			close(sp[0]);
+			close(sp[1]);
+			k2->used = 0;
+		}
+		ctl_close(k);
+		k->fd = -1;
+		close(far);
+		far = -1;
+	}
+	t_pw_hold = 0;
+	k = channel(THIRD);
+	tell(k, "auth want=R rev=2 user=kim");
+	tell(k, PW);
+	CHECK(strstr(heard, "auth refused too many wrong passwords") && k->login != LG_IN,
+	      "three checks abandoned count as three wrong passwords");
 
 	if (system("rm -rf '" SYSCONFDIR "'") != 0) { }
 	if (fails) {

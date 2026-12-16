@@ -181,6 +181,45 @@ int main(void)
 		     "*                   *,!root\n");
 	}
 
+	/* a "-" for the device refuses it, beside other lines of its own and after a "*" line too */
+	{
+		struct link_info any = { 0, 1, 1, 1, 16 };
+
+		file("*                   *\n"
+		     "AA:BB:CC:DD:EE:30   remco\n"
+		     "AA:BB:CC:DD:EE:30   -\n"
+		     "AA:BB:CC:DD:EE:31   -\n");
+		CHECK(lookup("AA:BB:CC:DD:EE:30", NULL, &r) == 0 && r.deny, "30: a - beside a line that lets remco in");
+		CHECK(access_console(path, "AA:BB:CC:DD:EE:30", "remco", &any, &r) == 0, "30: remco too");
+		CHECK(access_forwarder(path, "AA:BB:CC:DD:EE:30", "remco", &any, &r) == 0, "30: and no forwards");
+		CHECK(lookup("AA:BB:CC:DD:EE:31", NULL, &r) == 0 && r.deny && r.line == 4, "31: a - after the * line");
+		CHECK(lookup("AA:BB:CC:DD:EE:32", "kim", &r) == 1, "32: the * line, for a device with no line");
+		/* a line for everyone beside a user's own: that user's line is the user's */
+		file("AA:BB:CC:DD:EE:40   backup       noconsole forward=873/tcp\n"
+		     "AA:BB:CC:DD:EE:40   *\n"
+		     "AA:BB:CC:DD:EE:41   root         sc mitm\n"
+		     "AA:BB:CC:DD:EE:41   admin        mitm\n");
+		CHECK(lookup("AA:BB:CC:DD:EE:40", NULL, &r) == 1 && !r.prompt && r.nlines == 2, "40: the * line, and there are others");
+		CHECK(access_console(path, "AA:BB:CC:DD:EE:40", "backup", &any, &r) == 0, "40: backup has forwards only");
+		CHECK(access_console(path, "AA:BB:CC:DD:EE:40", "kim", &any, &r) == 1, "40: kim, by the * line");
+		/* before a name: is there anyone its lines would let in over this link? */
+		{
+			struct link_info jw = { 0, 1, 1, 0, 16 };
+			char why[160];
+
+			CHECK(!access_console_any(path, "AA:BB:CC:DD:EE:41", &jw, why, sizeof(why)) && strstr(why, "authenticated"),
+			      "41: no line takes a Just Works link (%s)", why);
+			CHECK(access_console_any(path, "AA:BB:CC:DD:EE:41", &any, why, sizeof(why)), "41: an authenticated link");
+			CHECK(access_console_any(path, "AA:BB:CC:DD:EE:40", &jw, why, sizeof(why)), "40: the * line takes any");
+		}
+		file("AA:BB:CC:DD:EE:10   remco        sc key forward=22/tcp\n"
+		     "AA:BB:CC:DD:EE:10   ops,backup   forward=873/tcp\n"
+		     "AA:BB:CC:DD:EE:11   remco        noconsole forward=22/tcp\n"
+		     "AA:BB:CC:DD:EE:11   ops\n"
+		     "AA:BB:CC:DD:EE:12   -\n"
+		     "*                   *,!root\n");
+	}
+
 	/* before any login: is there anything to forward? */
 	CHECK(access_forward_wanted(path, "AA:BB:CC:DD:EE:10", 1, buf, sizeof(buf)), "10: -L, there's a forward=");
 	CHECK(!access_forward_wanted(path, "AA:BB:CC:DD:EE:99", 1, buf, sizeof(buf)) && strstr(buf, "no forward="),

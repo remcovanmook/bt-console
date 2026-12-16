@@ -306,8 +306,26 @@ static int select_device(const struct bt_device *devs, int n, const char *who, i
 	if (*who && !*end)
 		return (num >= 1 && num <= n) ? (int)num - 1 : -1;
 	for (i = 0; i < n; i++)
-		if ((is_address(who) && same_address(who, devs[i].address)) || !strcasecmp(who, devs[i].name))
+		if (is_address(who) && same_address(who, devs[i].address))
 			return i;
+	/* a name is the device's own word: two may have the same, and then it takes the address */
+	for (i = 0; i < n; i++)
+		if (!strcasecmp(who, devs[i].name)) {
+			found = i;
+			count++;
+		}
+	if (count == 1)
+		return found;
+	if (count > 1) {
+		if (!quiet) {
+			fprintf(stderr, "btconsole: %d devices are called \"%s\": say which by its address or number:\n", count, who);
+			for (i = 0; i < n; i++)
+				if (!strcasecmp(who, devs[i].name))
+					fprintf(stderr, "  %d  %s  %s\n", i + 1, devs[i].name, devs[i].address);
+		}
+		return -2;
+	}
+	found = -1;
 	if (strlen(who) < 3)
 		return -1;	/* too short to pick a device by part of its name */
 	for (i = 0; i < n; i++)

@@ -390,7 +390,7 @@ static void start_session(struct conn *c)
 	if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) < 0)
 		return;
 	str2ba(c->peer, &pa);
-	link_describe(link, sizeof(link), opt.storage, own_index, &own_addr, &pa, -1, c->fd);
+	link_describe(link, sizeof(link), opt.storage, own_index, &own_addr, &pa, 1, c->fd);
 	pid = session_start(sp[0], c->peer, &own_addr, link, T_SERVICE);
 	close(sp[0]);
 	if (pid < 0) {
@@ -713,8 +713,20 @@ static void on_att_accept(int lfd, short revents, void *ud)
 	for (i = 0; i < MAX_CONNS && conns[i].fd >= 0; i++)
 		;
 	ba2str(&peer.l2_bdaddr, who);
-	for (k = 0, same = 0; k < MAX_CONNS; k++)
-		same += conns[k].fd >= 0 && !strcmp(conns[k].peer, who);
+	for (k = 0, same = 0; k < MAX_CONNS; k++) {
+		struct pollfd q = { .fd = conns[k].fd };
+
+		if (conns[k].fd < 0 || strcmp(conns[k].peer, who))
+			continue;
+		/* one of its that has hung up, and whose turn in this round hasn't come: gone first */
+		if (poll(&q, 1, 0) > 0 && (q.revents & (POLLHUP | POLLERR))) {
+			drop(&conns[k], "disconnected");
+			if (i == MAX_CONNS)
+				i = k;
+			continue;
+		}
+		same++;
+	}
 	/* one on LE and one over classic is what a device has: no more, so one can't take every slot */
 	if (i == MAX_CONNS || same >= 2) {
 		close(s);

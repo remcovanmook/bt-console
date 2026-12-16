@@ -121,6 +121,8 @@ int bluez_remove(const char *peer);
 void bluez_link_up(int index, const char *addr, enum bearer b, int central);
 void bluez_link_down(const char *addr, enum bearer b);
 void bluez_auth_failed(int index, const char *addr, int status);
+/* links.c saw the kernel announce a new key to keep for ADDR, on LE or classic: a pairing. */
+void bluez_new_key(const char *addr, int le);
 
 /* ---- the own backend (own.c; the rest is in own.h) ---- */
 

@@ -215,7 +215,7 @@ int console_prefetch(const struct console_io *io)
 	if (pre.gone)
 		return -1;
 	if (room == 0)
-		return 0;	/* it waits in the link until console_loop() */
+		return 1;	/* it waits in the link until console_loop(): nothing more to read here */
 	n = io->recv(io->ud, pre.buf + pre.len, room);
 	if (n < 0) {
 		pre.gone = 1;
@@ -450,6 +450,10 @@ void describe_pong(const char *line, char *out, size_t len)
 		enrolled = 0;
 	if (!enrolled) {
 		snprintf(out, len, "host %s (this device isn't enrolled: it gets a passkey prompt first)", host);
+		return;
+	}
+	if (strstr(line, "access=no")) {
+		snprintf(out, len, "host %s (its access list gives this device no console)", host);
 		return;
 	}
 	fmt_uptime(uptime, up, sizeof(up));

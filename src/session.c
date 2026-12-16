@@ -6,6 +6,7 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <limits.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
@@ -26,6 +27,7 @@
 #include "auth.h"
 #include "forward.h"
 #include "enrol.h"
+#include "passwd.h"
 #include "kmsg.h"
 #include "link.h"
 #include "session.h"
@@ -80,6 +82,7 @@ enum login_how { LOGIN_AS_BEFORE, LOGIN_PASSWORD, LOGIN_NO_PASSWORD };
 struct login_plan {
 	enum login_how how;
 	char user[33];
+	int own;	/* LOGIN_PASSWORD: the password is checked here, not by login(1) (password_login()) */
 };
 
 /* The pty as a getty leaves it: login(1) and its password prompt read lines. */
@@ -110,9 +113,89 @@ static void login_env(void)
 	setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
 }
 
-/* login(1) for one user, as LP says: doesn't return. */
-static void __attribute__((noreturn)) login_plan_exec(const struct login_plan *lp, const char *login, int logfd)
+/* A line from the terminal that isn't shown, as login(1) reads a password. 0, or -1 (hung up). */
+static int read_hidden(const char *prompt, char *out, size_t len)
 {
+	struct termios t, quiet;
+	int have = tcgetattr(STDIN_FILENO, &t) == 0, ok;
+
+	printf("%s", prompt);
+	fflush(stdout);
+	if (have) {
+		quiet = t;
+		quiet.c_lflag &= ~(tcflag_t)ECHO;
+		tcsetattr(STDIN_FILENO, TCSAFLUSH, &quiet);
+	}
+	ok = fgets(out, (int)len, stdin) != NULL;
+	if (have)
+		tcsetattr(STDIN_FILENO, TCSANOW, &t);
+	printf("\n");
+	fflush(stdout);
+	if (!ok)
+		return -1;
+	out[strcspn(out, "\r\n")] = 0;
+	return 0;
+}
+
+/*
+ * NAME's password, asked and checked here, and then login(1) for a user who is logged in already
+ * (-f), as after a key. Where the access list says who may log in, login(1) can't be left to ask:
+ * after a wrong password it asks for a user name again, any name, and the list never hears of it.
+ * So the name stays the one the list allowed. The check is the forwarding login's (passwd.c:
+ * unix_chkpwd, or the shadow file); login -f still runs PAM's account and session rules. Wrong
+ * ones are counted by device over its sessions (enrol.h). Doesn't return.
+ */
+static void __attribute__((noreturn)) password_login(const char *peer, const char *name, const char *login, int logfd)
+{
+	char pw[256], why[300];
+	int tries, r;
+
+	cooked();
+	if (tries_wait("password", peer)) {
+		dprintf(logfd, "%s: too many wrong passwords: none is looked at for %ld s\n", peer, tries_wait("password", peer));
+		printf("\nToo many wrong passwords from this device: try again later.\n");
+		fflush(stdout);
+		sleep(1);
+		_exit(0);
+	}
+	for (tries = 0; tries < 3; tries++) {
+		if (read_hidden("Password: ", pw, sizeof(pw)) < 0)
+			_exit(0);
+		why[0] = 0;
+		r = name ? passwd_check(name, pw, why, sizeof(why)) : 0;
+		explicit_bzero(pw, sizeof(pw));
+		if (r == 1) {
+			tries_right("password", peer);
+			dprintf(logfd, "%s: logged in as %s with the password\n", peer, name);
+			login_env();
+			execl(login, "login", "-p", "-f", name, (char *)NULL);
+			dprintf(logfd, "exec %s: %s\n", login, strerror(errno));
+			_exit(127);
+		}
+		if (name)
+			dprintf(logfd, "%s: %s\n", peer, why[0] ? why : "the password check failed");
+		if (r < 0) {
+			printf("\nPasswords can't be checked on this console.\n");
+			fflush(stdout);
+			sleep(1);
+			_exit(0);
+		}
+		tries_wrong("password", peer);	/* before the delay: hanging up early doesn't save the count */
+		sleep(3);
+		printf("Login incorrect\n");
+		fflush(stdout);
+		if (!name || tries_wait("password", peer))
+			break;
+	}
+	_exit(0);
+}
+
+/* login(1) for one user, as LP says: doesn't return. */
+static void __attribute__((noreturn)) login_plan_exec(const struct login_plan *lp, const char *peer, const char *login,
+						      int logfd)
+{
+	if (lp->how == LOGIN_PASSWORD && lp->own)
+		password_login(peer, lp->user, login, logfd);
 	cooked();
 	login_env();
 	if (lp->how == LOGIN_NO_PASSWORD)
@@ -133,7 +216,6 @@ static void login_as(const struct access_rule *r, const char *peer, const struct
 {
 	char host[256] = "", name[128];
 	struct access_rule ur;
-	int tries = 0;
 
 	cooked();
 	gethostname(host, sizeof(host) - 1);
@@ -174,10 +256,9 @@ static void login_as(const struct access_rule *r, const char *peer, const struct
 			else
 				dprintf(logfd, "%s: user %s %s (access list line %d)\n", peer, name,
 					ur.key ? "logs in with a key only" : "has a line that runs a command", ur.line);
-			sleep(3);
-			printf("\nLogin incorrect\n");
-			if (++tries >= 3)
-				_exit(0);
+			/* a name that doesn't get in is asked a password all the same, and told what a wrong
+			 * one is told: which names the list allows isn't for the prompt to give away */
+			password_login(peer, NULL, login, logfd);
 		}
 	}
 	login_env();
@@ -187,7 +268,7 @@ static void login_as(const struct access_rule *r, const char *peer, const struct
 		execl(login, "login", "-p", "-f", name, (char *)NULL);
 	} else {
 		dprintf(logfd, "%s: login as %s\n", peer, name);
-		execl(login, "login", "-p", name, (char *)NULL);
+		password_login(peer, name, login, logfd);
 	}
 	dprintf(logfd, "exec %s: %s\n", login, strerror(errno));
 	_exit(127);
@@ -225,7 +306,7 @@ static void exec_command(char **command, const char *pty_path, const struct acce
 			close(i);
 	}
 	if (lp->how != LOGIN_AS_BEFORE)
-		login_plan_exec(lp, find_login(), logfd);
+		login_plan_exec(lp, peer, find_login(), logfd);
 	if (users)
 		login_as(users, peer, li, find_login(), logfd);
 	execv(argv[0], argv);
@@ -335,6 +416,7 @@ static int output_csi(void *ud, const struct csi *c)
 #define PING_WAIT_MS	1000
 #define AUTH_WAIT_MS	2000	/* for the rest of an auth message once it has begun (LE: in pieces) */
 #define AUTH_MSG_MAX	1024
+#define AUTH_MSGS_MAX	32	/* a login's messages: six keys, their answers, a token; not a stream of them */
 #define FIRST_BYTES_MAX_MS	10000	/* and no longer than this in all, however the bytes trickle in */
 
 static const char marker[] = PING_MARKER, replay_marker[] = KMSG_REPLAY_MARKER;
@@ -364,6 +446,7 @@ static int ping_check(int sk, const char *peer, const char *link, int sessions, 
 		      int *replay, char *auth, size_t authlen)
 {
 	char host[256] = "?", msg[512];
+	struct access_rule refused;
 	long long end = now_ms() + PING_WAIT_MS, last = now_ms() + FIRST_BYTES_MAX_MS;
 	struct sysinfo si;
 	size_t have = 0;
@@ -433,6 +516,9 @@ pong:
 	if (enrol_required() && !enrol_check(peer)) {
 		/* paired, but hasn't entered the enrolment passkey: no more than its name */
 		len = snprintf(msg, sizeof(msg), "\r\nbtconsole-pong host=%s enrolled=no %s\r\n", host, link ? link : "");
+	} else if (!access_lookup(ACCESS_FILE, peer, NULL, &refused) && (refused.deny || refused.line < 0)) {
+		/* nor a device the access list refuses, or doesn't have */
+		len = snprintf(msg, sizeof(msg), "\r\nbtconsole-pong host=%s access=no %s\r\n", host, link ? link : "");
 	} else {
 		if (sysinfo(&si) < 0)
 			si.uptime = -1;
@@ -543,7 +629,7 @@ static void key_login(int sk, const char *peer, const char *box, const char *fir
 	struct access_rule ur;
 	struct auth a;
 	char msg[AUTH_MSG_MAX], why[400], reply[200], desc[120], via[40] = "";
-	int r, ok, got, fwd;
+	int r, ok, got, fwd, msgs = 0;
 
 	memset(&a, 0, sizeof(a));
 	lp->how = LOGIN_AS_BEFORE;
@@ -585,6 +671,11 @@ static void key_login(int sk, const char *peer, const char *box, const char *fir
 				logmsg("%s: key login: no answer from the client%s", peer, a.challenged ? " to the challenge" : "");
 				goto fallback;
 			}
+			if (++msgs > AUTH_MSGS_MAX) {
+				logmsg("%s: key login: more messages than a login takes: closed", peer);
+				shutdown(sk, SHUT_RDWR);
+				_exit(0);
+			}
 			if (auth_field(msg, "via", via, sizeof(via)))
 				continue;	/* its forwards' token, early: it counts once the keys are through */
 			if (strncmp(msg, "sig=", 4))
@@ -623,8 +714,8 @@ fallback:
 			int st = forward_login_state(peer, a.user);
 			long long now = now_ms();
 
-			if (st == FWD_IN || (st == FWD_NONE && now - start >= (fwd ? FORWARD_EXPECT_MS : 0)))
-				break;		/* none, or one that has no token for us */
+			if (st == FWD_IN || st == FWD_REFUSED || (st == FWD_NONE && now - start >= (fwd ? FORWARD_EXPECT_MS : 0)))
+				break;		/* none, one that was refused, or one that has no token for us */
 			if (st == FWD_TOKEN && !token_since)
 				token_since = now;
 			if ((token_since && now - token_since >= FORWARD_TOKEN_MS) || now - start >= FORWARD_LOGIN_WAIT_MS)
@@ -672,6 +763,8 @@ fallback:
 	} else {
 		logmsg("%s: login as %s", peer, a.user);
 		lp->how = LOGIN_PASSWORD;
+		/* where the list says who logs in (names, or lines beside this one), the name is held here */
+		lp->own = ur.prompt || ur.nlines > 1;
 	}
 }
 
@@ -718,7 +811,10 @@ struct out {
 	struct esc_track esc;	/* inside an escape sequence ... */
 	int utf8;		/* ... or a UTF-8 character: no line goes in there */
 	long long last_ms;		/* the session's last output */
+	int dead;		/* the link takes nothing more: said once, and nothing more is tried */
 };
+
+static int sess_sfd = -1;	/* the session loop's signalfd: a write that waits looks at it too */
 
 static long long link_backlog(const struct out *o)
 {
@@ -751,20 +847,66 @@ static void track(struct out *o, const uint8_t *b, size_t n)
 		o->col0 = b[n - 1] == '\n';
 }
 
-/* Write all of BUF, blocking, in pieces the link takes. */
+#define LINK_STALL_MS	30000
+
+/* Write all of BUF in pieces the link takes, waiting for room (but see below). */
 static int link_write(const struct out *o, const void *buf, size_t n)
 {
 	const char *p = buf;
 
+	long long stalled = 0;
+
+	if (o->dead)
+		return -1;
 	while (n) {
 		size_t len = o->mtu && n > o->mtu ? o->mtu : n;
+		ssize_t w = send(o->sk, p, len, MSG_DONTWAIT | MSG_NOSIGNAL);
 
-		if (write_all(o->sk, p, len) < 0)
-			return -1;
-		p += len;
-		n -= len;
+		if (w < 0 && errno == ENOTSOCK)
+			w = write(o->sk, p, len);
+		if (w > 0) {
+			p += w;
+			n -= (size_t)w;
+			stalled = 0;
+			continue;
+		}
+		if (w < 0 && errno == EINTR)
+			continue;
+		if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
+			goto dead;
+		/*
+		 * No room: the client isn't reading as fast as the session writes. Wait for it, but
+		 * not blind, and not for good: a signal for this process (the daemon stopping, the
+		 * command ending) is seen, and a client that takes nothing for LINK_STALL_MS has a
+		 * session nobody is at, which the idle timeout would never reach from in here.
+		 */
+		{
+			struct pollfd q[2] = { { .fd = o->sk, .events = POLLOUT }, { .fd = sess_sfd, .events = POLLIN } };
+			long long t0 = now_ms();
+			int r = poll(q, sess_sfd >= 0 ? 2 : 1, 1000);
+
+			stalled += now_ms() - t0;
+			if (r < 0 && errno != EINTR)
+				goto dead;
+			if (r > 0 && (q[0].revents & (POLLERR | POLLHUP | POLLNVAL))) {
+				errno = ECONNRESET;
+				goto dead;
+			}
+			if (r > 0 && sess_sfd >= 0 && q[1].revents && !(q[0].revents & POLLOUT)) {
+				errno = ECANCELED;	/* told to end, with output that can't go out */
+				goto dead;
+			}
+			if (stalled >= LINK_STALL_MS) {
+				logmsg("%s: the client has taken no output for %d s: hung up", o->peer, LINK_STALL_MS / 1000);
+				errno = ETIMEDOUT;
+				goto dead;
+			}
+		}
 	}
 	return 0;
+dead:
+	((struct out *)o)->dead = 1;
+	return -1;
 }
 
 /* Finish a kmsg line that was half sent: the session's output can't go in the middle of it. */
@@ -859,9 +1001,10 @@ void session(int sk, const char *peer, const char *box, const char *link, char *
 	struct csi_scan in_scan = { .hold = 1 }, out_scan = { .hold = 0 };
 	struct sess st = { .peer = peer };
 	char buf[4096], pts[64], pre[AUTH_MSG_MAX + 64], auth[AUTH_MSG_MAX];
-	struct login_plan lp = { LOGIN_AS_BEFORE, "" };
+	struct login_plan lp = { LOGIN_AS_BEFORE, "", 0 };
 	struct link_info li = LINK_UNKNOWN;
 	struct access_rule rule;
+	int named = 0;
 	const struct access_rule *users = NULL;
 	static char *own_argv[64];
 	ssize_t npre = 0;
@@ -920,11 +1063,19 @@ void session(int sk, const char *peer, const char *box, const char *link, char *
 		 * comes later (the prompt, a key, a named user), each name's own line says it then
 		 * (access_console()): this first line is only one of them.
 		 */
-		if ((rule.nlines <= 1 || !rule.prompt || rule.command[0]) && !access_link_ok(&rule, &li, why, sizeof(why)))
+		named = rule.nlines > 1 && !rule.command[0] && command == default_command() && find_login();
+		if (!(named ? access_console_any(ACCESS_FILE, peer, &li, why, sizeof(why)) : access_link_ok(&rule, &li, why, sizeof(why))))
 			deny(sk, peer, why, "This console needs a better pairing from this device.");
 		if (rule.command[0]) {
 			split_command(rule.command, own_argv, sizeof(own_argv) / sizeof(own_argv[0]));
 			command = own_argv;
+		} else if (named && !rule.prompt) {
+			/*
+			 * A line for everyone, and other lines beside it: the name is asked here too, not by
+			 * login(1), so that a user with a line of their own gets that line, with what it
+			 * says (noconsole, key, sc), and not the one for everyone else.
+			 */
+			users = &rule;
 		} else if (rule.prompt) {
 			if (command != default_command())
 				deny(sk, peer, "the access list names users, but sessions run a command of their own, not a login",
@@ -963,6 +1114,9 @@ void session(int sk, const char *peer, const char *box, const char *link, char *
 			users = NULL;
 			first_end = 0;	/* someone is there: the client logged in, or named its user */
 			last_input = now_ms();
+		} else if (first_end) {
+			/* the login took its time (keys, a wait for the forwards'): the prompt's begins now */
+			first_end = now_ms() + first_input_ms;
 		}
 	}
 
@@ -1025,6 +1179,7 @@ void session(int sk, const char *peer, const char *box, const char *link, char *
 	sigaddset(&sigs, SIGHUP);
 	sigaddset(&sigs, SIGINT);
 	sfd = signalfd(-1, &sigs, SFD_CLOEXEC);
+	sess_sfd = sfd;
 
 	for (;;) {
 		/* first: the queue's room decides whether kmsg is read this time */
@@ -1053,10 +1208,10 @@ void session(int sk, const char *peer, const char *box, const char *link, char *
 			long long next = !warned && idle_ms >= 2 * IDLE_WARN_MS && warn_at > now ? warn_at : end;
 
 			if (timeout < 0 || next - now < timeout)
-				timeout = next > now ? (int)(next - now) : 0;
+				timeout = next <= now ? 0 : next - now > INT_MAX ? INT_MAX : (int)(next - now);
 		}
 		if (first_end && (timeout < 0 || first_end - now < timeout))
-			timeout = first_end > now ? (int)(first_end - now) : 0;
+			timeout = first_end <= now ? 0 : first_end - now > INT_MAX ? INT_MAX : (int)(first_end - now);
 		r = poll(p, 4, timeout);
 		if (r < 0) {
 			if (errno == EINTR)
@@ -1108,10 +1263,15 @@ void session(int sk, const char *peer, const char *box, const char *link, char *
 			if (waitpid(pid, &status, WNOHANG) == pid) {
 				/* Send what the session printed last, then end. */
 				fcntl(master, F_SETFL, O_NONBLOCK);
-				while ((n = read(master, buf, sizeof(buf))) > 0)
-					out_write(&out, buf, n);
+				{	/* what is there, not what something left running on the pty goes on writing */
+					size_t left = 256 * 1024;
+
+					while (left && (n = read(master, buf, sizeof(buf) < left ? sizeof(buf) : left)) > 0 &&
+					       out_write(&out, buf, n) == 0)
+						left -= (size_t)n;
+				}
 				if (winsize_enabled)
-					write_all(sk, "\033[?2048l", 8);
+					out_write(&out, "\033[?2048l", 8);
 				out_write(&out, END_MARKER, sizeof(END_MARKER) - 1);
 				if (WIFSIGNALED(status))
 					logmsg("%s: session ended (signal %d)", peer, WTERMSIG(status));

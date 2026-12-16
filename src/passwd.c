@@ -206,7 +206,14 @@ pid_t passwd_check_async(const char *user, const char *pw, int *fd)
 		char out[400];
 		int r;
 
+		int fd;
+
 		close(p[0]);
+		/* the daemon's listeners and channels aren't this process's to hold while it hashes and
+		 * waits: a channel the daemon closes meanwhile is to be closed */
+		for (fd = 3; fd < 1024; fd++)
+			if (fd != p[1])
+				close(fd);
 		out[0] = 0;
 		r = passwd_check(user, pw, out + 1, sizeof(out) - 1);
 		if (r != 1)

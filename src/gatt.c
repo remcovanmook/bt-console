@@ -213,14 +213,25 @@ int ble_connect_finish(int fd)
 	return fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK) < 0 ? -errno : 0;
 }
 
+int gatt_encrypted(const struct gatt *g)
+{
+	struct bt_security sec = { 0 };
+	socklen_t len = sizeof(sec);
+
+	return getsockopt(g->fd, SOL_BLUETOOTH, BT_SECURITY, &sec, &len) == 0 && sec.level >= BT_SECURITY_MEDIUM;
+}
+
 int gatt_encrypt(struct gatt *g)
 {
 	struct bt_security sec = { .level = BT_SECURITY_MEDIUM };
 	struct pollfd p = { .fd = g->fd, .events = POLLOUT };
 
 	/* The kernel encrypts with the stored key, or pairs first. */
-	if (setsockopt(g->fd, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec)) < 0)
-		return -1;
+	if (setsockopt(g->fd, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec)) < 0) {
+		/* EINVAL is also what it says when the link is encrypted already: then the link's own
+		 * level says so, and nothing else will do */
+		return errno == EINVAL && gatt_encrypted(g) ? 0 : -1;
+	}
 	/*
 	 * Until that is done the socket takes no writes: one sent now fails with ENOTCONN, which
 	 * looked like the link dropping right after a pairing. Wait for it; pairing can take a while.
@@ -390,12 +401,14 @@ static void put16(uint8_t *p, uint16_t v)
 	p[1] = v >> 8;
 }
 
+#define DISCOVER_ROUNDS	256	/* requests in one listing: no device has that many pages */
+
 /* The primary services; count, or -1. */
 static int find_services(struct gatt *g, struct svc *s, int max)
 {
 	uint8_t req[7] = { ATT_READ_BY_GROUP_REQ, 0, 0, 0xff, 0xff, 0x00, 0x28 }, rsp[ATT_MAX_MTU];
 	uint16_t start = 1;
-	int n = 0, len, i;
+	int n = 0, len, i, rounds = 0;
 
 	for (;;) {
 		put16(req + 1, start);
@@ -425,6 +438,12 @@ static int find_services(struct gatt *g, struct svc *s, int max)
 				return n;
 			start = end + 1;
 		}
+		/* a reply that names no service, or more of them than a device has: one that would
+		 * keep us asking for as long as it liked */
+		if (i == 2 || ++rounds > DISCOVER_ROUNDS) {
+			set_err(g, "listing its services failed: a reply that leads nowhere");
+			return -1;
+		}
 	}
 }
 
@@ -433,7 +452,7 @@ static int find_chars(struct gatt *g, const struct svc *s, struct chr *c, int ma
 {
 	uint8_t req[7] = { ATT_READ_BY_TYPE_REQ, 0, 0, 0, 0, 0x03, 0x28 }, rsp[ATT_MAX_MTU];
 	uint16_t start = s->start;
-	int n = 0, len, i;
+	int n = 0, len, i, rounds = 0;
 
 	put16(req + 3, s->end);
 	while (start <= s->end) {
@@ -465,6 +484,10 @@ static int find_chars(struct gatt *g, const struct svc *s, struct chr *c, int ma
 				return n;
 			start = decl + 1;
 		}
+		if (i == 2 || ++rounds > DISCOVER_ROUNDS) {
+			set_err(g, "listing the service's characteristics failed: a reply that leads nowhere");
+			return -1;
+		}
 	}
 	return n;
 }
@@ -476,7 +499,7 @@ static int find_chars(struct gatt *g, const struct svc *s, struct chr *c, int ma
 static int find_cccd(struct gatt *g, uint16_t first, uint16_t end)
 {
 	uint8_t req[5] = { ATT_FIND_INFO_REQ }, rsp[ATT_MAX_MTU];
-	int len, i, step;
+	int len, i, step, rounds = 0;
 
 	while (first && first <= end) {
 		put16(req + 1, first);
@@ -488,11 +511,15 @@ static int find_cccd(struct gatt *g, uint16_t first, uint16_t end)
 			return 0;
 		step = rsp[1] == 1 ? 4 : 18;
 		for (i = 2; i + step <= len; i += step) {
+			uint16_t h = get16(rsp + i);
+
+			if (h < first)
+				return 0;	/* handles go up: one that goes back would have us ask again */
 			if (rsp[1] == 1 && get16(rsp + i + 2) == 0x2902)
-				return get16(rsp + i);
-			first = get16(rsp + i) + 1;
+				return h;
+			first = h + 1;
 		}
-		if (i == 2)
+		if (i == 2 || ++rounds > DISCOVER_ROUNDS)
 			return 0;
 	}
 	return 0;
@@ -749,6 +776,10 @@ static int raw_send(struct gatt *g, const uint8_t *p, size_t len)
 {
 	uint8_t pdu[ATT_MAX_MTU], rsp[8];
 
+	if (!g->chunk || !g->write_handle) {
+		errno = ENOTCONN;	/* nothing was subscribed to: there is nowhere to write */
+		return -1;
+	}
 	while (len) {
 		size_t n = len < g->chunk ? len : g->chunk;
 

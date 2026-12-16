@@ -323,6 +323,8 @@ static void mgmt_send(uint16_t op, const void *data, size_t len)
 		logmsg("mgmt 0x%04x: %s", op, strerror(errno));
 }
 
+static unsigned again_timer;
+static void keys_again(void *ud);
 static long long pair_until;
 static char pair_who[18];	/* the device whose pairing closed pairing mode: the rest of its keys still come */
 
@@ -366,11 +368,14 @@ static int key_beside(const char *who, const uint8_t *addr)
 	memcpy(cp, addr, 7);
 	cp[7] = 1;	/* and disconnected */
 	mgmt_send(0x001b, cp, 8);
+	if (!again_timer)
+		again_timer = ev_after(1000, keys_again, NULL);
 	control_pair_event(0, "refused %s", who);
 	return 1;
 }
 
 static void pairing_done(const char *who);
+static void kick(void);
 
 static int adapter_added;	/* Index Added for ours: set it up (again) */
 static int gone;		/* Index Removed for ours: it may come back under another index */
@@ -428,8 +433,10 @@ static void mgmt_event(const uint8_t *buf, ssize_t n)
 	char who[18];
 
 	if (index != hci_index) {
-		if (ev == 0x0004 && gone)
+		if (ev == 0x0004 && gone) {
 			candidate = index;
+			kick();
+		}
 		return;
 	}
 	/* the kernel sends whole events; this is so a short one can't read what an earlier one left */
@@ -439,6 +446,7 @@ static void mgmt_event(const uint8_t *buf, ssize_t n)
 	case 0x0004:	/* Index Added: after its driver's setup (firmware) is done, or bound again */
 		adapter_added = 1;
 		gone = 0;
+		kick();
 		break;
 	case 0x0005:	/* Index Removed */
 		logmsg("hci%u: gone: waiting for it to come back", hci_index);
@@ -524,7 +532,10 @@ static void mgmt_event(const uint8_t *buf, ssize_t n)
 	case 0x0018:	/* New IRK: store hint, the private address it used, then identity address and key */
 		addr_str(p + 7, who);
 	{
-		int keep = p[0] && !key_unwanted(who, p + 7, 1);
+		/* an identity that is a paired device's, claimed in another pairing: its key and address
+		 * type stay as they are (the long-term key that follows says so, and undoes it) */
+		int theirs = strcmp(who, pair_who) && (has_keys(who, 0) || has_keys(who, 1));
+		int keep = p[0] && !theirs && !key_unwanted(who, p + 7, 1);
 
 		logmsg("pairing: identity key for %s%s", who, keep ? ": stored" : "");
 		if (keep) {
@@ -661,10 +672,11 @@ static int adapter_wait(int limit_ms)
  * (an RTL8822CS on UART) lose the firmware patch their driver loaded when they are, and run
  * their ROM code after.
  */
-static void adapter_setup(void)
+/* The three key lists (load_keys()) to the kernel: each command replaces what it had of that kind. */
+static void keys_to_kernel(void)
 {
 	/* the largest of the three key lists: 32 long-term keys are 1154 bytes */
-	uint8_t on = 1, off = 0, io = 3, buf[3 + MAX_KEYS * sizeof(ltks[0])], name[260];
+	uint8_t buf[3 + MAX_KEYS * sizeof(ltks[0])];
 
 	_Static_assert(sizeof(lks[0]) <= sizeof(ltks[0]) && sizeof(irks[0]) <= sizeof(ltks[0]), "buf");
 
@@ -678,6 +690,29 @@ static void adapter_setup(void)
 	buf[0] = n_irk; buf[1] = 0;
 	memcpy(buf + 2, irks, n_irk * sizeof(irks[0]));
 	mgmt_cmd(0x0030, buf, 2 + n_irk * sizeof(irks[0]), "load identity keys");
+}
+
+/*
+ * After a pairing that was undone (key_beside()): the kernel may have dropped more than the key
+ * that wasn't wanted (a key of the same kind that the new one had replaced, an identity key), and
+ * the device whose address was used would find its own gone. What is stored is what holds: given
+ * to the kernel again, a moment later, from the loop and not from inside the event.
+ */
+static void keys_again(void *ud)
+{
+	again_timer = 0;
+	if (mgmt < 0 || gone)
+		return;
+	load_keys();
+	keys_to_kernel();
+	logmsg("keys loaded again, after a pairing that was undone");
+}
+
+static void adapter_setup(void)
+{
+	uint8_t on = 1, off = 0, io = 3, buf[4], name[260];
+
+	keys_to_kernel();
 	logmsg("keys loaded: %d link keys, %d long-term keys, %d identity keys", n_lk, n_ltk, n_irk);
 
 	mgmt_cmd(0x000b, &on, 1, "simple pairing");
@@ -1236,6 +1271,33 @@ static void adapter_back(void *ud)
 	}
 	load_keys();
 	adapter_setup();
+}
+
+/*
+ * An adapter that came (back), noted in mgmt_event(): acted on from the loop. on_mgmt() does so
+ * for the events it reads itself, but one read while a command waited for its answer, or while
+ * the adapter was waited for, had nobody to act on it: an adapter that isn't set up says nothing
+ * more, so nothing would have come to wake that up.
+ */
+static unsigned kick_timer;
+
+static void on_kick(void *ud)
+{
+	kick_timer = 0;
+	if (candidate >= 0) {
+		int c = candidate;
+
+		candidate = -1;
+		adopt(c);
+	}
+	if (adapter_added)
+		adapter_back(NULL);
+}
+
+static void kick(void)
+{
+	if (!kick_timer)
+		kick_timer = ev_after(0, on_kick, NULL);
 }
 
 int own_start(void)

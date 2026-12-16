@@ -102,7 +102,13 @@ int enrol_add(const char *address, const char *name)
 	if (enrol_check(address))
 		return 0;
 	mkdir(STATE_DIR, 0700);
-	f = fopen(ENROLLED_FILE, "ae");
+	{	/* root's own: created 0600, whatever the daemon's umask */
+		int fd = open(ENROLLED_FILE, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
+
+		f = fd >= 0 ? fdopen(fd, "a") : NULL;
+		if (!f && fd >= 0)
+			close(fd);
+	}
 	if (!f)
 		return -1;
 	strftime(date, sizeof(date), "%Y-%m-%d", localtime(&now));
@@ -212,6 +218,13 @@ int enrol_session(int sk, const char *peer)
 	}
 
 	sock_write(sk, "\r\nThis device isn't enrolled on this console yet.\r\n");
+	if (tries_wait("passkey", peer)) {
+		/* counted over its sessions: a new connection isn't three new tries */
+		fprintf(stderr, "%s: too many wrong passkeys: none is looked at for %ld s\n", peer, tries_wait("passkey", peer));
+		sock_write(sk, "Too many wrong passkeys from this device: try again later.\r\n");
+		sleep(1);
+		return -1;
+	}
 	for (tries = 1; tries <= MAX_TRIES; tries++) {
 		sock_write(sk, "btconsole passkey: ");
 		if (read_line(sk, input, sizeof(input)) < 0) {
@@ -225,6 +238,7 @@ int enrol_session(int sk, const char *peer)
 		ok = sha512_crypt_check(input, hash) == 1;
 		explicit_bzero(input, sizeof(input));
 		if (ok) {
+			tries_right("passkey", peer);
 			if (enrol_add(peer, NULL) < 0)
 				fprintf(stderr, "%s: enrolled, but %s: %s\n", peer, ENROLLED_FILE, strerror(errno));
 			else
@@ -233,10 +247,99 @@ int enrol_session(int sk, const char *peer)
 			return 0;
 		}
 		fprintf(stderr, "%s: wrong passkey (attempt %d of %d)\n", peer, tries, MAX_TRIES);
+		tries_wrong("passkey", peer);	/* before the delay: hanging up early doesn't save the count */
 		sleep(FAIL_DELAY);
 		sock_write(sk, "Wrong passkey.\r\n");
+		if (tries_wait("passkey", peer))
+			break;
 	}
 	return -1;
+}
+
+/* ---- wrong secrets, by device (enrol.h) ---- */
+
+#define TRIES_DIR	STATE_DIR "/tries"
+#define TRIES_FREE	3
+#define TRIES_WAIT	30
+#define TRIES_WAIT_MAX	600
+#define TRIES_FORGET	900
+
+static void tries_path(char *out, size_t len, const char *kind, const char *peer)
+{
+	char addr[18];
+	size_t i;
+
+	/* an address, as the kernel wrote it; nothing else gets into a file name */
+	for (i = 0; i < 17 && peer[i]; i++)
+		addr[i] = isxdigit((unsigned char)peer[i]) ? peer[i] : '-';
+	addr[i] = 0;
+	snprintf(out, len, TRIES_DIR "/%s.%s", kind, addr);
+}
+
+static int tries_read(const char *path, long *wrong, long long *last, long long *until)
+{
+	FILE *f = fopen(path, "re");
+	int n;
+
+	if (!f)
+		return -1;
+	n = fscanf(f, "%ld %lld %lld", wrong, last, until);
+	fclose(f);
+	if (n != 3 || (long long)time(NULL) - *last >= TRIES_FORGET) {
+		unlink(path);
+		return -1;
+	}
+	return 0;
+}
+
+long tries_wait(const char *kind, const char *peer)
+{
+	long long last, until, now = time(NULL);
+	char path[160];
+	long wrong;
+
+	tries_path(path, sizeof(path), kind, peer);
+	if (tries_read(path, &wrong, &last, &until) < 0 || until <= now)
+		return 0;
+	return (long)(until - now);
+}
+
+void tries_wrong(const char *kind, const char *peer)
+{
+	long long last = 0, until = 0, now = time(NULL);
+	char path[160], tmp[176];
+	long wrong = 0, wait = TRIES_WAIT, i;
+	int fd;
+	FILE *f;
+
+	tries_path(path, sizeof(path), kind, peer);
+	tries_read(path, &wrong, &last, &until);
+	if (++wrong >= TRIES_FREE) {
+		for (i = TRIES_FREE; i < wrong && wait < TRIES_WAIT_MAX; i++)
+			wait *= 2;
+		until = now + (wait > TRIES_WAIT_MAX ? TRIES_WAIT_MAX : wait);
+	}
+	mkdir(STATE_DIR, 0700);
+	mkdir(TRIES_DIR, 0700);
+	snprintf(tmp, sizeof(tmp), "%s.%d", path, (int)getpid());
+	fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+	f = fd >= 0 ? fdopen(fd, "w") : NULL;
+	if (!f) {
+		if (fd >= 0)
+			close(fd);
+		return;
+	}
+	fprintf(f, "%ld %lld %lld\n", wrong, now, until);
+	if (fclose(f) != 0 || rename(tmp, path) < 0)
+		unlink(tmp);
+}
+
+void tries_right(const char *kind, const char *peer)
+{
+	char path[160];
+
+	tries_path(path, sizeof(path), kind, peer);
+	unlink(path);
 }
 
 /* ---- btconsole passkey ---- */

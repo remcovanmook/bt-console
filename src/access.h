@@ -82,6 +82,13 @@ int access_link_ok(const struct access_rule *r, const struct link_info *li, char
 int access_console(const char *file, const char *peer, const char *user, const struct link_info *li,
 		   struct access_rule *r);
 
+/*
+ * Before a name is known: is there a user at all that PEER's lines would give a console over a link
+ * as LI says? 0: none of its lines takes this link (WHY says what the first of them lacks), so there
+ * is nobody to ask a name of.
+ */
+int access_console_any(const char *file, const char *peer, const struct link_info *li, char *why, size_t len);
+
 /* The same for the forwarding login, where a line without a console counts too (access_user_line()). */
 int access_forwarder(const char *file, const char *peer, const char *user, const struct link_info *li,
 		     struct access_rule *r);

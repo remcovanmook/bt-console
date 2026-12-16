@@ -43,6 +43,21 @@ const char *ca_local_user(void)
 
 	snprintf(name, sizeof(name), "%s", u ? u : "");
 #endif
+	{
+		/*
+		 * A name the box would take (its access_valid_user()), or none: a Windows name may have
+		 * a space in it, which ends the field on the wire, and the box would log in, and check
+		 * a password for, the user that the first word names.
+		 */
+		size_t i, n = strlen(name);
+		int ok = n && n <= 32 && name[0] != '-';
+
+		for (i = 0; ok && i < n; i++)
+			ok = isalnum((unsigned char)name[i]) || name[i] == '.' || name[i] == '_' || name[i] == '-' ||
+			     (name[i] == '$' && i == n - 1);
+		if (!ok)
+			name[0] = 0;	/* the user is named with -l, or the box asks */
+	}
 	return name;
 }
 
@@ -177,7 +192,10 @@ static void put_key(const struct client_auth *ca, int i, char *out, size_t len)
 
 void ca_first(struct client_auth *ca, char *out, size_t len)
 {
-	snprintf(out, len, "user=%s explicit=%d%s", ca->user, ca->explicit, ca->nkeys ? " " : "");
+	if (ca->user[0])
+		snprintf(out, len, "user=%s explicit=%d%s", ca->user, ca->explicit, ca->nkeys ? " " : "");
+	else
+		snprintf(out, len, "explicit=0%s", ca->nkeys ? " " : "");	/* no name the box would take: it asks */
 	if (ca->nkeys) {
 		ca->cur = 0;
 		put_key(ca, 0, out, len);

@@ -162,8 +162,8 @@ tests/sshkey-test: tests/sshkey-test.c $(CRYPTO) src/sshagent.c src/clientauth.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $(LDFLAGS) -o $@ tests/sshkey-test.c $(CRYPTO) src/sshagent.c src/clientauth.c
 
 # the box's login checks: shadow formats and rules, authorized_keys, a signed login (tests/login-test.c)
-tests/login-test: tests/login-test.c $(LOGIN) $(CRYPTO) src/access.c src/util.c src/sha512crypt.c $(HDRS)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $(LDFLAGS) -o $@ tests/login-test.c $(LOGIN) $(CRYPTO) src/access.c src/util.c src/sha512crypt.c
+tests/login-test: tests/login-test.c $(LOGIN) $(CRYPTO) src/access.c src/util.c src/sha512crypt.c src/enrol.c $(HDRS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc -DSTATE_DIR='"$(CURDIR)/tests/tries-test.d"' $(LDFLAGS) -o $@ tests/login-test.c $(LOGIN) $(CRYPTO) src/access.c src/util.c src/sha512crypt.c src/enrol.c
 
 # Fuzzers for what reads the other end's bytes (tests/fuzz.c): the SDP and ATT servers, the Telnet
 # decoder, and the box's side of the forwarding control channel. They say something only under the

@@ -14,11 +14,16 @@
 
 #include "auth.h"
 #include "crypt.h"
+#include "enrol.h"
 #include "passwd.h"
 #include "pubkey.h"
 #include "sshkey.h"
 #include "util.h"
 #include "vendor/monocypher/monocypher-ed25519.h"
+
+#ifndef STATE_DIR
+#define STATE_DIR "tests/tries-test.d"
+#endif
 
 static int fails, checks;
 
@@ -219,6 +224,40 @@ static void test_auth(void)
 	CHECK(auth_check(&a, "console", "AA:BB:CC:DD:EE:FF", sig, why, sizeof(why)) == 0 && strstr(why, "after"), "too late");
 }
 
+/* Wrong secrets, counted by device over its sessions (enrol.h); the state directory is tests/tries-test.d. */
+static void test_tries(void)
+{
+	static const char dev[] = "AA:BB:CC:DD:EE:01", other[] = "AA:BB:CC:DD:EE:02";
+
+	if (system("rm -rf '" STATE_DIR "'")) { }
+	CHECK(tries_wait("password", dev) == 0, "tries: nothing counted yet");
+	tries_wrong("password", dev);
+	tries_wrong("password", dev);
+	CHECK(tries_wait("password", dev) == 0, "tries: two wrong ones, no wait");
+	tries_wrong("password", dev);
+	CHECK(tries_wait("password", dev) > 25 && tries_wait("password", dev) <= 30, "tries: the third, 30 s (%ld)",
+	      tries_wait("password", dev));
+	CHECK(tries_wait("passkey", dev) == 0 && tries_wait("password", other) == 0,
+	      "tries: by kind and by device");
+	tries_wrong("password", dev);
+	CHECK(tries_wait("password", dev) > 55 && tries_wait("password", dev) <= 60, "tries: the fourth, twice as long (%ld)",
+	      tries_wait("password", dev));
+	{
+		int i;
+
+		for (i = 0; i < 20; i++)
+			tries_wrong("password", dev);
+	}
+	CHECK(tries_wait("password", dev) > 590 && tries_wait("password", dev) <= 600, "tries: ten minutes at most (%ld)",
+	      tries_wait("password", dev));
+	tries_right("password", dev);
+	CHECK(tries_wait("password", dev) == 0, "tries: a right one, and the count is gone");
+	tries_wrong("passkey", "../../etc/x");
+	CHECK(access("tests/etc", F_OK) != 0 && access(STATE_DIR "/tries/passkey..-/..-/e", F_OK) != 0,
+	      "tries: a device's name stays inside the directory");
+	if (system("rm -rf '" STATE_DIR "'")) { }
+}
+
 int main(void)
 {
 	char cmd[128];
@@ -229,6 +268,7 @@ int main(void)
 	test_shadow();
 	test_authorized_keys();
 	test_auth();
+	test_tries();
 	snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
 	if (system(cmd)) { }
 	printf("login-test: %d checks, %d failed\n", checks, fails);
