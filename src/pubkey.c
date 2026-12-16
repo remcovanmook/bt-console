@@ -12,6 +12,7 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <pwd.h>
 #include <stdio.h>
@@ -22,6 +23,7 @@
 #include "pubkey.h"
 
 #define DROPBEAR_KEYS	"/etc/dropbear/authorized_keys"
+#define AUTHKEYS_MAX	(1024 * 1024)	/* bytes: sshd reads any size; a megabyte holds thousands of keys */
 
 /* sshd's safe_path: PATH and its directories up to HOME. 0, or -1 (WHY). */
 static int safe_path(const char *path, uid_t uid, const char *home, char *why, size_t len)
@@ -69,20 +71,36 @@ int pubkey_file(const char *path, uid_t uid, const char *home, const struct sshk
 {
 	char line[8192];
 	struct sshkey lk;
-	int ln = 0, rc, skipped = 0;
+	int ln = 0, rc, skipped = 0, fd, cut = 0;
+	struct stat st;
 	FILE *f;
 
 	if (access(path, F_OK) < 0)
 		return 0;	/* no file: nothing to say */
 	if (safe_path(path, uid, home, why, ylen) < 0)
 		return -1;
-	f = fopen(path, "re");
-	if (!f) {
-		snprintf(why, ylen, "%s: %s", path, strerror(errno));
+	/*
+	 * The file that was just looked at may be another by now, and the forwarding login reads it in
+	 * the daemon's own loop: opened without waiting (a FIFO put in its place would), a regular
+	 * file still, and not a large one, so that reading it can't hold the loop up.
+	 */
+	fd = open(path, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+	if (fd < 0 || fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size > AUTHKEYS_MAX || !(f = fdopen(fd, "r"))) {
+		snprintf(why, ylen, "%s: %s", path, fd < 0 ? strerror(errno) : !S_ISREG(st.st_mode) ? "not a regular file" :
+			 st.st_size > AUTHKEYS_MAX ? "too large to be a list of keys: skipped" : strerror(errno));
+		if (fd >= 0)
+			close(fd);
 		return -1;
 	}
 	while (fgets(line, sizeof(line), f)) {
+		int whole = strchr(line, '\n') != NULL || feof(f), was_cut = cut;
+
+		cut = !whole;
+		if (was_cut)
+			continue;	/* the rest of a line too long to be a key: not a line of its own */
 		ln++;
+		if (!whole)
+			continue;
 		line[strcspn(line, "\r\n")] = 0;
 		rc = authkeys_line(line, &lk, o);
 		if (rc != 1 || !sshkey_equal(&lk, k))

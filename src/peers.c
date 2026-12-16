@@ -272,7 +272,8 @@ int peers_may_start(const char *addr, enum transport t, char *why, size_t len)
 		return snprintf(why, len, "the service has its session"), -1;
 	if (p && p->link[transport_bearer(t)].dropping)
 		return snprintf(why, len, "its %s link is being dropped", bearer_names[transport_bearer(t)]), -1;
-	if (p && p->n >= PEER_SESSIONS)
+	/* one device never has every session: the last one is another device's to take */
+	if (p && (p->n >= PEER_SESSIONS || (opt.max_sessions > 1 && p->n >= opt.max_sessions - 1)))
 		return snprintf(why, len, "%d sessions open from it", p->n), -1;
 	return 0;
 }

@@ -219,7 +219,7 @@ Options for the server go in `/etc/btconsole/btconsole.conf`, on every init syst
 | `--first-input-timeout T` | `30s` | Drop a connection that sends no key at all within `T` of connecting, without a warning. `0` turns it off. |
 | `--kmsg` or `--kmsg=LEVEL` | off | Put the kernel log on the console, as a serial console with `console=ttyS0` would: at the login prompt, in a session, whoever is logged in. `LEVEL` and more urgent are shown: `emerg`, `alert`, `crit`, `err`, `warn`, `notice`, `info` (the default) or `debug`. A client gets new messages only; `btconsole --dmesg` asks for the buffered log first. **Any paired device sees the kernel log without logging in:** see [Security](#security). It is on every transport, BLE too. To watch without typing, set `--first-input-timeout 0` too, or press a key. |
 | `--channel N` | 22 | RFCOMM channel. |
-| `--max-sessions N` | 8 | Sessions open at once, on every transport together. |
+| `--max-sessions N` | 8 | Sessions open at once, on every transport together. One device gets all but one of them at most: the last is another device's to take. |
 | `--no-ble`, `--psm`, `--name` | on, `0xc3`, the adapter's | The console over BLE: off, the L2CAP channel's PSM, the advertised name. |
 | `--le-interval MIN-MAX` | `15-15` | The LE connection interval, in ms, the box asks of a device that connects with another one ([BLE.md](docs/BLE.md#the-connection-interval)). `0` leaves the adapter's alone. |
 | `--forward-psm PSM`, `--forward-channel N`, `--forward-le-psm PSM` | `0x1001`, `23`, `0xc5` | For [port forwarding](#port-forwarding): the classic L2CAP PSM (Linux clients), the RFCOMM channel (macOS and Windows clients) and the LE PSM (Linux and macOS clients whose console is over LE); `0` turns any of them off. Which device may reach which port is the access list's. |
@@ -383,7 +383,7 @@ AB:CD:EF:01:23:45   kim,ops
   - `-`: no console for this device.
 - **options:**
   - `sc`: only over a link paired with Secure Connections;
-  - `mitm`: only over a link whose pairing was authenticated (a passkey or a comparison, not Just Works);
+  - `mitm`: only over a link whose pairing was authenticated (a passkey or a comparison, not Just Works). Both count for the users of their own line, also where the device has other lines and the name is typed at the prompt;
   - `key`: these users log in with a [key](#keys) only, never a password, on the console and for forwarding. Not with `*` or `nopasswd`;
   - `nopasswd`: no password: the device is logged in as its one user straight away (`login -f`, as a getty's autologin). Only with a single user name. The device is then the only key, so keep it to devices you'd trust with that account unlocked, and consider `sc` with it;
   - `noconsole`: no console for these users, only their forwards;

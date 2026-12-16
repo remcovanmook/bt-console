@@ -86,6 +86,8 @@ struct conn {
 	unsigned stranger;		/* the timer that closes a link that stays unencrypted */
 	uint16_t pend_len;		/* a notification the device hasn't taken yet */
 	uint8_t pend[ATT_MTU_MAX];
+	uint16_t rsp_len;		/* and a response: a client has one request out at a time */
+	uint8_t rsp[ATT_MTU_MAX];
 	char peer[18];
 };
 
@@ -326,11 +328,32 @@ static void nus_table(void)
 	hash_table(0);
 }
 
+/*
+ * A response to the device. The socket doesn't block: with its buffer full of notifications (the
+ * session's output, faster than the device takes it) the response waits here for room (on_att),
+ * where it used to be lost, or to cost the connection. 0, or -1: the channel is gone.
+ */
+static int att_send(struct conn *c, const uint8_t *buf, size_t len)
+{
+	if (c->rsp_len)
+		return 0;	/* a second request before the first was answered: not ATT; the first stands */
+	if (write(c->fd, buf, len) >= 0)
+		return 0;
+	if (errno != EAGAIN && errno != EWOULDBLOCK)
+		return -1;
+	if (len > sizeof(c->rsp))
+		return 0;
+	memcpy(c->rsp, buf, len);
+	c->rsp_len = len;
+	ev_set_events(c->fd, POLLIN | POLLOUT);
+	return 0;
+}
+
 static void att_error(struct conn *c, uint8_t op, uint16_t h, uint8_t code)
 {
 	uint8_t e[5] = { 0x01, op, h & 0xff, h >> 8, code };
 
-	if (write(c->fd, e, 5) < 0) { }
+	att_send(c, e, 5);
 }
 
 
@@ -390,7 +413,7 @@ static void drop(struct conn *c, const char *why)
 	if (c->stranger)
 		ev_cancel(c->stranger);
 	c->stranger = 0;
-	c->pend_len = 0;
+	c->pend_len = c->rsp_len = 0;
 	if (c->pid > 0)
 		kill(c->pid, SIGTERM);
 	if (c->sess >= 0) {
@@ -444,7 +467,7 @@ static void att_pdu(struct conn *c, const uint8_t *p, ssize_t n)
 	switch (p[0]) {
 	case 0x1d:	/* an indication of the client's own (its Service Changed): confirm it */
 		rsp[0] = 0x1e;
-		if (write(c->fd, rsp, 1) < 0) { }
+		att_send(c, rsp, 1);
 		return;
 	case 0x02:	/* MTU: bluetoothd's is 517 */
 		c->mtu = start < 23 ? 23 : start > ATT_MTU_MAX ? ATT_MTU_MAX : start;
@@ -581,7 +604,7 @@ static void att_pdu(struct conn *c, const uint8_t *p, ssize_t n)
 		att_error(c, p[0], start, 0x0a);	/* nothing of the kind in that range */
 		return;
 	}
-	if (write(c->fd, rsp, len) < 0)
+	if (att_send(c, rsp, len) < 0)
 		drop(c, "ATT channel closed");
 }
 
@@ -624,16 +647,25 @@ static void on_att(int fd, short revents, void *ud)
 	uint8_t buf[ATT_MTU_MAX + 8];
 	ssize_t n;
 
-	if (c->pend_len && (revents & POLLOUT)) {	/* room again: the notification that waited */
-		if (write(fd, c->pend, c->pend_len) >= 0) {
-			c->pend_len = 0;
-			ev_set_events(fd, POLLIN);
-			if (c->sess >= 0)
-				ev_set_events(c->sess, POLLIN);
-		} else if (errno != EAGAIN && errno != EWOULDBLOCK) {
+	if (revents & POLLOUT) {	/* room again: the response that waited, then the notification */
+		if (c->rsp_len && write(fd, c->rsp, c->rsp_len) >= 0)
+			c->rsp_len = 0;
+		else if (c->rsp_len && errno != EAGAIN && errno != EWOULDBLOCK) {
 			drop(c, "disconnected");
 			return;
 		}
+		if (!c->rsp_len && c->pend_len) {
+			if (write(fd, c->pend, c->pend_len) >= 0) {
+				c->pend_len = 0;
+				if (c->sess >= 0)
+					ev_set_events(c->sess, POLLIN);
+			} else if (errno != EAGAIN && errno != EWOULDBLOCK) {
+				drop(c, "disconnected");
+				return;
+			}
+		}
+		if (!c->rsp_len && !c->pend_len)
+			ev_set_events(fd, POLLIN);
 	}
 	if (!(revents & (POLLIN | POLLHUP | POLLERR)))
 		return;
@@ -651,13 +683,18 @@ static void stranger_timeout(void *ud)
 	struct conn *c = ud;
 
 	c->stranger = 0;
-	if (c->fd < 0 || encrypted(c) || c->sess >= 0)
+	/*
+	 * Whose it is, the stored key says: a link is encrypted for any device that asks, paired
+	 * here or not (the kernel pairs without bonding outside pairing mode too).
+	 */
+	if (c->fd < 0 || c->sess >= 0 || (encrypted(c) && (opt.insecure || own_has_keys(c->peer, !c->bredr))))
 		return;
 	if (pairing_left() > 0) {	/* it may be pairing: a Mac asks its user first */
 		c->stranger = ev_after(ATT_STRANGER_MS, stranger_timeout, c);
 		return;
 	}
-	drop(c, "not encrypted after 30 s: ATT channel closed");
+	drop(c, encrypted(c) ? "not a paired device, after 30 s: ATT channel closed" :
+				  "not encrypted after 30 s: ATT channel closed");
 }
 
 /* A device opened ATT, on LE or over classic (ud non-NULL): with the MTU over classic from L2CAP. */
@@ -668,12 +705,18 @@ static void on_att_accept(int lfd, short revents, void *ud)
 	socklen_t len = sizeof(peer), ol = sizeof(o);
 	/* non-blocking: a device that takes nothing must not stop the loop in write() */
 	int s = accept4(lfd, (struct sockaddr *)&peer, &len, SOCK_CLOEXEC | SOCK_NONBLOCK), i, bredr = ud != NULL;
+	char who[18];
+	int k, same;
 
 	if (s < 0)
 		return;
 	for (i = 0; i < MAX_CONNS && conns[i].fd >= 0; i++)
 		;
-	if (i == MAX_CONNS) {
+	ba2str(&peer.l2_bdaddr, who);
+	for (k = 0, same = 0; k < MAX_CONNS; k++)
+		same += conns[k].fd >= 0 && !strcmp(conns[k].peer, who);
+	/* one on LE and one over classic is what a device has: no more, so one can't take every slot */
+	if (i == MAX_CONNS || same >= 2) {
 		close(s);
 		return;
 	}
@@ -683,8 +726,8 @@ static void on_att_accept(int lfd, short revents, void *ud)
 	ba2str(&peer.l2_bdaddr, conns[i].peer);
 	logmsg("%s: ATT channel open%s", conns[i].peer, bredr ? " (classic)" : "");
 	ev_add(s, POLLIN, on_att, &conns[i]);
-	if (!bredr)	/* PSM 31 is behind encryption already */
-		conns[i].stranger = ev_after(ATT_STRANGER_MS, stranger_timeout, &conns[i]);
+	/* over classic too: PSM 31 is behind encryption, which any device gets (stranger_timeout()) */
+	conns[i].stranger = ev_after(ATT_STRANGER_MS, stranger_timeout, &conns[i]);
 	att_connected(&conns[i]);
 }
 

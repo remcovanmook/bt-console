@@ -543,7 +543,19 @@ pid_t session_start(int sk, const char *peer, const bdaddr_t *local, const char 
 
 		logmsg("%s: refused on %s: %s", peer, transport_name(t), why);
 		snprintf(msg, sizeof(msg), "\r\nbtconsole: refused: %s\r\n", why);
-		write_all(sk, msg, strlen(msg));
+		/*
+		 * Said if it can be said at once, and never waited for: this is the daemon's loop, and
+		 * the socket is a blocking one (the session's). A peer that gives its LE channel no
+		 * credits, or doesn't read, would hold up everything else here.
+		 */
+		if (send(sk, msg, strlen(msg), MSG_DONTWAIT | MSG_NOSIGNAL) < 0 && errno == ENOTSOCK) {
+			int fl = fcntl(sk, F_GETFL);
+
+			if (fl >= 0 && fcntl(sk, F_SETFL, fl | O_NONBLOCK) == 0) {
+				if (write(sk, msg, strlen(msg)) < 0) { }	/* not said, then */
+				fcntl(sk, F_SETFL, fl);
+			}
+		}
 		return -1;
 	}
 	pid = fork();

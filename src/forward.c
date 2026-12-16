@@ -102,6 +102,7 @@ struct l2cap_options {
 #endif
 #define FWD_MAX		128		/* data channels at once, at either end */
 #define CTL_MAX		16		/* the box: control channels at once */
+#define CTL_WAITING	4		/* and of one device, those not logged in yet */
 #define Q_MAX		(256 * 1024)	/* a queue's bytes, before reading stops (or UDP drops) */
 #define Q_HARD		(4 << 20)	/* from a basic-mode channel: the most we hold */
 #define LINE_MAX	1024		/* an auth line with a key or a signature is the longest */
@@ -1428,8 +1429,8 @@ static int notes_scan(const char *peer, const char *user, const char *token)
 	FILE *f;
 
 	notes_dir(dir, sizeof(dir));
-	if (stat(dir, &st) < 0 || st.st_uid != 0 || (st.st_mode & 077))
-		return FWD_NONE;	/* not the daemon's own */
+	if (stat(dir, &st) < 0 || st.st_uid != geteuid() || (st.st_mode & 077))
+		return FWD_NONE;	/* not the daemon's own (it and its sessions are root) */
 	d = opendir(dir);
 	while (d && (e = readdir(d))) {
 		if (strncmp(e->d_name, peer, plen) || e->d_name[plen] != '.' || strstr(e->d_name, ".new"))
@@ -1500,19 +1501,17 @@ static void login_password(struct ctl *k)
 	struct access_rule ur;
 	struct link_info li;
 	char why[400];
+	int ok;
 
 	if (!k->a.user[0]) {
 		login_refuse(k, "no user", "no user");
 		return;
 	}
-	if (!access_user_line(ACCESS_FILE, k->peer, k->a.user, &ur)) {
-		login_refuse(k, ur.why, "not allowed");
-		return;
-	}
-	/* sc and mitm, before a password crosses a link the user's line doesn't take */
+	/* the user's line, with its sc and mitm: before a password crosses a link the line doesn't take */
 	ctl_link(k, &li);
-	if (!access_link_ok(&ur, &li, why, sizeof(why))) {
-		login_refuse(k, why, "this user needs a better pairing from this device");
+	ok = access_forwarder(ACCESS_FILE, k->peer, k->a.user, &li, &ur);
+	if (ok <= 0) {
+		login_refuse(k, ur.why, ok ? "this user needs a better pairing from this device" : "not allowed");
 		return;
 	}
 	if (ur.key) {
@@ -1549,6 +1548,78 @@ static void logged_in(struct ctl *k, const char *how)
 	ctl_send(k, "auth ok");
 }
 
+/*
+ * Wrong passwords on the control channel, by device: a channel has PW_TRIES, but a device may open
+ * one channel after another, and several at once, and none of it passes through PAM, whose
+ * lockout would count them. So they are counted here: after PW_FREE wrong ones the device waits,
+ * longer each time, before a password of its is looked at again. A right one, or a quarter of an
+ * hour without a wrong one, and the count is gone. A key login is never held up by this.
+ */
+#define PW_FREE		3
+#define PW_WAIT_MS	30000		/* doubled for each wrong one past PW_FREE, to PW_WAIT_MAX_MS */
+#define PW_WAIT_MAX_MS	600000
+#define PW_FORGET_MS	900000
+
+static struct pw_count {
+	char peer[18];
+	int wrong;
+	long long last, until;
+} pw_counts[16];
+
+static struct pw_count *pw_count(const char *peer, int make)
+{
+	struct pw_count *c, *spare = &pw_counts[0];
+	long long now = now_ms();
+
+	for (c = pw_counts; c < pw_counts + sizeof(pw_counts) / sizeof(pw_counts[0]); c++) {
+		if (c->peer[0] && now - c->last >= PW_FORGET_MS)
+			c->peer[0] = 0;
+		if (c->peer[0] && !strcmp(c->peer, peer))
+			return c;
+		if (!c->peer[0] || (spare->peer[0] && c->last < spare->last))
+			spare = c;	/* a free one, or the one that has been quiet longest */
+	}
+	if (!make)
+		return NULL;
+	memset(spare, 0, sizeof(*spare));
+	snprintf(spare->peer, sizeof(spare->peer), "%s", peer);
+	return spare;
+}
+
+/* How long PEER still waits before a password of its is checked, in ms; 0: not at all. */
+static long long pw_wait(const char *peer)
+{
+	struct pw_count *c = pw_count(peer, 0);
+	long long left = c ? c->until - now_ms() : 0;
+
+	return left > 0 ? left : 0;
+}
+
+static void pw_wrong(const char *peer)
+{
+	struct pw_count *c = pw_count(peer, 1);
+	long long wait = PW_WAIT_MS;
+	int i;
+
+	c->last = now_ms();
+	if (++c->wrong <= PW_FREE)
+		return;
+	for (i = PW_FREE + 1; i < c->wrong && wait < PW_WAIT_MAX_MS; i++)
+		wait *= 2;
+	if (wait > PW_WAIT_MAX_MS)
+		wait = PW_WAIT_MAX_MS;
+	c->until = c->last + wait;
+	logmsg("%s: forward: %d wrong passwords from this device: none is checked for %lld s", peer, c->wrong, wait / 1000);
+}
+
+static void pw_right(const char *peer)
+{
+	struct pw_count *c = pw_count(peer, 0);
+
+	if (c)
+		c->peer[0] = 0;
+}
+
 /* The password check's answer (passwd.c): one byte, and why. */
 static void on_pw(int fd, short revents, void *ud)
 {
@@ -1564,10 +1635,13 @@ static void on_pw(int fd, short revents, void *ud)
 	k->pw_pid = 0;
 	buf[n > 0 ? n : 0] = 0;
 	if (n > 0 && buf[0] == '1') {
+		pw_right(k->peer);
 		logged_in(k, "with a password");
 		return;
 	}
 	logmsg("%s: forward: %s", k->peer, n > 1 ? buf + 1 : "the password check failed");
+	if (n > 0 && buf[0] == '0')
+		pw_wrong(k->peer);
 	if (++k->pw_tries >= PW_TRIES || (n > 0 && buf[0] == '-')) {
 		login_refuse(k, k->pw_tries >= PW_TRIES ? "3 wrong passwords" : "the password can't be checked",
 			     "wrong password");
@@ -1587,11 +1661,11 @@ static void login_key(struct ctl *k)
 
 	if (!ok)
 		snprintf(why, sizeof(why), "keys are off (--no-pubkey)");
-	else if (!(ok = access_user_line(ACCESS_FILE, k->peer, k->a.user, &ur)))
-		snprintf(why, sizeof(why), "%s", ur.why);
-	if (ok) {
+	else {
 		ctl_link(k, &li);
-		ok = access_link_ok(&ur, &li, why, sizeof(why));
+		ok = access_forwarder(ACCESS_FILE, k->peer, k->a.user, &li, &ur) > 0;
+		if (!ok)
+			snprintf(why, sizeof(why), "%s", ur.why);
 	}
 	if (ok)
 		ok = auth_key_allowed(&k->a, why, sizeof(why));
@@ -1700,6 +1774,15 @@ static void ctl_login(struct ctl *k, const char *line)
 				return;
 			}
 			pw[n] = 0;
+			if (pw_wait(k->peer)) {
+				char why[80];
+
+				explicit_bzero(pw, sizeof(pw));
+				snprintf(why, sizeof(why), "too many wrong passwords from this device: try again in %lld s",
+					 (pw_wait(k->peer) + 999) / 1000);
+				login_refuse(k, why, why);
+				return;
+			}
 			k->pw_pid = passwd_check_async(k->a.user, pw, &k->pw_fd);
 			explicit_bzero(pw, sizeof(pw));
 			if (k->pw_pid < 0) {
@@ -1827,7 +1910,7 @@ static void on_accept(int fd, short revents, void *ud)
 	bdaddr_t la, ra;
 	struct ctl *k = NULL;
 	char peer[18] = "?";
-	int sk;
+	int sk, waiting;
 
 	sk = accept4(fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
 	if (sk < 0) {
@@ -1839,6 +1922,14 @@ static void on_accept(int fd, short revents, void *ud)
 		ba2str(&ra, peer);
 	if (!strcmp(peer, "?") || !bonded_key(&la, peer, le)) {
 		logmsg("%s: forward: refused: not paired with this adapter (no stored %s key)", peer, le ? "LE" : "link");
+		close(sk);
+		return;
+	}
+	for (i = 0, waiting = 0; i < CTL_MAX; i++)
+		waiting += ctls[i].used && ctls[i].login != LG_IN && !strcmp(ctls[i].peer, peer);
+	if (waiting >= CTL_WAITING) {
+		/* its channels that haven't logged in yet: a few at once, so one device can't hold them all */
+		logmsg("%s: forward: refused: %d control channels of this device are still logging in", peer, waiting);
 		close(sk);
 		return;
 	}
@@ -2714,7 +2805,7 @@ static void login_failed(const char *why)
 /* The box's answer during the login. */
 /*
  * How the control channel's link is protected, before anything is signed or a password typed:
- * the box's report (NULL: a box from before 0.8 sent none) with what this end sees itself. Beside
+ * the box's report (NULL: a box from before 0.7.2 sent none) with what this end sees itself. Beside
  * a console only a warning: the console says the rest for its own link.
  */
 static void link_told(const char *report)

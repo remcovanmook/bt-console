@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include "access.h"
+#include "link.h"
 
 static int fails, checks;
 static char path[] = "/tmp/access-test.XXXXXX";
@@ -141,6 +142,44 @@ int main(void)
 	CHECK(lookup("AA:BB:CC:DD:EE:99", "root", &r) == 0, "99: not root");
 	CHECK(access_describe(path, "AA:BB:CC:DD:EE:10", buf, sizeof(buf)) &&
 	      !strcmp(buf, "remco sc key forward=22/tcp; ops,backup forward=873/tcp"), "describe 10 (%s)", buf);
+
+	/*
+	 * One question for every way into a console, and one for the forwards: the user's own line,
+	 * with what it asks of the link. A device's first line doesn't speak for its other users.
+	 */
+	{
+		struct link_info legacy = { 0, 1, 0, 0, 16 }, sc = { 0, 1, 1, 0, 16 }, best = { 1, 1, 1, 1, 16 };
+
+		CHECK(access_console(path, "AA:BB:CC:DD:EE:10", "remco", &legacy, &r) == -1 && strstr(r.why, "Secure Connections"),
+		      "10: remco's line has sc: not over a legacy link (%s)", r.why);
+		CHECK(access_console(path, "AA:BB:CC:DD:EE:10", "remco", &sc, &r) == 1 && r.line == 1, "10: remco over sc");
+		CHECK(access_console(path, "AA:BB:CC:DD:EE:10", "ops", &legacy, &r) == 1 && r.line == 2,
+		      "10: ops' line asks nothing of the link, whatever the first line says");
+		CHECK(access_console(path, "AA:BB:CC:DD:EE:10", "kim", &best, &r) == 0, "10: kim has no line");
+		CHECK(access_console(path, "AA:BB:CC:DD:EE:11", "remco", &best, &r) == 0, "11: remco: forwards only, no console");
+		CHECK(access_forwarder(path, "AA:BB:CC:DD:EE:11", "remco", &best, &r) == 1 && r.noconsole, "11: remco may forward");
+		CHECK(access_forwarder(path, "AA:BB:CC:DD:EE:10", "remco", &legacy, &r) == -1, "10: remco's forwards: sc too");
+
+		/* the pattern SECURITY.md gives: everyone but root, and root over a better pairing */
+		file("AA:BB:CC:DD:EE:20   *,!root\n"
+		     "AA:BB:CC:DD:EE:20   root         sc\n"
+		     "AA:BB:CC:DD:EE:21   kim\n"
+		     "AA:BB:CC:DD:EE:21   admin        nopasswd mitm\n");
+		CHECK(lookup("AA:BB:CC:DD:EE:20", NULL, &r) == 1 && r.line == 1 && r.nlines == 2 && !r.sc,
+		      "20: the first line asks nothing of the link");
+		CHECK(access_console(path, "AA:BB:CC:DD:EE:20", "root", &legacy, &r) == -1, "20: root, typed at the prompt, legacy link");
+		CHECK(access_console(path, "AA:BB:CC:DD:EE:20", "root", &sc, &r) == 1 && r.line == 2, "20: root over sc");
+		CHECK(access_console(path, "AA:BB:CC:DD:EE:20", "kim", &legacy, &r) == 1 && r.line == 1, "20: kim over anything");
+		CHECK(access_console(path, "AA:BB:CC:DD:EE:21", "admin", &sc, &r) == -1 && strstr(r.why, "authenticated"),
+		      "21: admin has nopasswd and mitm: not over Just Works (%s)", r.why);
+		CHECK(access_console(path, "AA:BB:CC:DD:EE:21", "admin", &best, &r) == 1 && r.nopasswd, "21: admin, authenticated");
+		file("AA:BB:CC:DD:EE:10   remco        sc key forward=22/tcp\n"
+		     "AA:BB:CC:DD:EE:10   ops,backup   forward=873/tcp\n"
+		     "AA:BB:CC:DD:EE:11   remco        noconsole forward=22/tcp\n"
+		     "AA:BB:CC:DD:EE:11   ops\n"
+		     "AA:BB:CC:DD:EE:12   -\n"
+		     "*                   *,!root\n");
+	}
 
 	/* before any login: is there anything to forward? */
 	CHECK(access_forward_wanted(path, "AA:BB:CC:DD:EE:10", 1, buf, sizeof(buf)), "10: -L, there's a forward=");

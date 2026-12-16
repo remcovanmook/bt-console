@@ -128,7 +128,8 @@ static void __attribute__((noreturn)) login_plan_exec(const struct login_plan *l
  * only an allowed one to login(1), which asks the password. A name that isn't allowed gets the
  * same "Login incorrect" as a wrong password; the log says which it was. LOGFD: the server's log.
  */
-static void login_as(const struct access_rule *r, const char *peer, const char *login, int logfd)
+static void login_as(const struct access_rule *r, const char *peer, const struct link_info *li, const char *login,
+		     int logfd)
 {
 	char host[256] = "", name[128];
 	struct access_rule ur;
@@ -160,16 +161,19 @@ static void login_as(const struct access_rule *r, const char *peer, const char *
 				*nl = 0;
 			if (!name[0])
 				continue;	/* Enter on its own: ask again, as a getty does */
-			/* the name's own line: the device may have one per user (access.c) */
-			if (access_valid_user(name) && access_lookup(ACCESS_FILE, peer, name, &ur)) {
-				if (!ur.key && !ur.command[0])
-					break;
+			/*
+			 * The name's own line: the device may have one per user (access.c), and that
+			 * line's sc and mitm count for this name, as for a key or a named user.
+			 */
+			if (!access_valid_user(name))
+				dprintf(logfd, "%s: not a user name: refused\n", peer);
+			else if (access_console(ACCESS_FILE, peer, name, li, &ur) <= 0)
+				dprintf(logfd, "%s: user %s: %s\n", peer, name, ur.why);
+			else if (!ur.key && !ur.command[0])
+				break;
+			else
 				dprintf(logfd, "%s: user %s %s (access list line %d)\n", peer, name,
 					ur.key ? "logs in with a key only" : "has a line that runs a command", ur.line);
-			} else if (access_valid_user(name))
-				dprintf(logfd, "%s: %s\n", peer, ur.why);
-			else
-				dprintf(logfd, "%s: not a user name: refused\n", peer);
 			sleep(3);
 			printf("\nLogin incorrect\n");
 			if (++tries >= 3)
@@ -190,7 +194,7 @@ static void login_as(const struct access_rule *r, const char *peer, const char *
 }
 
 static void exec_command(char **command, const char *pty_path, const struct access_rule *users,
-			 const struct login_plan *lp, const char *peer)
+			 const struct login_plan *lp, const char *peer, const struct link_info *li)
 {
 	const char *pty_name = pty_path + strlen("/dev/");
 	char *argv[64];
@@ -223,7 +227,7 @@ static void exec_command(char **command, const char *pty_path, const struct acce
 	if (lp->how != LOGIN_AS_BEFORE)
 		login_plan_exec(lp, find_login(), logfd);
 	if (users)
-		login_as(users, peer, find_login(), logfd);
+		login_as(users, peer, li, find_login(), logfd);
 	execv(argv[0], argv);
 	logmsg("exec %s: %s", argv[0], strerror(errno));
 	_exit(127);
@@ -331,6 +335,7 @@ static int output_csi(void *ud, const struct csi *c)
 #define PING_WAIT_MS	1000
 #define AUTH_WAIT_MS	2000	/* for the rest of an auth message once it has begun (LE: in pieces) */
 #define AUTH_MSG_MAX	1024
+#define FIRST_BYTES_MAX_MS	10000	/* and no longer than this in all, however the bytes trickle in */
 
 static const char marker[] = PING_MARKER, replay_marker[] = KMSG_REPLAY_MARKER;
 #define MLEN	(sizeof(marker) - 1)
@@ -359,7 +364,7 @@ static int ping_check(int sk, const char *peer, const char *link, int sessions, 
 		      int *replay, char *auth, size_t authlen)
 {
 	char host[256] = "?", msg[512];
-	long long end = now_ms() + PING_WAIT_MS;
+	long long end = now_ms() + PING_WAIT_MS, last = now_ms() + FIRST_BYTES_MAX_MS;
 	struct sysinfo si;
 	size_t have = 0;
 	int len, c, scrubbed = 0;
@@ -401,6 +406,8 @@ static int ping_check(int sk, const char *peer, const char *link, int sessions, 
 		}
 		if (c == 0 && have >= ALEN && end - now_ms() < AUTH_WAIT_MS)
 			end = now_ms() + AUTH_WAIT_MS;	/* an auth message on its way */
+		if (end > last)
+			end = last;	/* a byte now and then doesn't keep a session waiting, and its slot taken */
 		if (c == 1)
 			goto pong;
 		if (c < 0 && auth[0]) {
@@ -553,11 +560,9 @@ static void key_login(int sk, const char *peer, const char *box, const char *fir
 		r = 0;
 	}
 	while (r == 1) {
-		ok = access_lookup(ACCESS_FILE, peer, a.user, &ur);
+		ok = access_console(ACCESS_FILE, peer, a.user, li, &ur) > 0;
 		if (!ok)
 			snprintf(why, sizeof(why), "%s", ur.why);
-		else if (!access_link_ok(&ur, li, why, sizeof(why)))
-			ok = 0;
 		else if (ur.command[0] && !(ok = 0))
 			snprintf(why, sizeof(why), "access list line %d runs a command", ur.line);
 		if (ok)
@@ -608,11 +613,10 @@ fallback:
 	 * being asked now, beside this console): that login counts here too, as ssh's shared
 	 * connections do, so the password isn't asked twice. Which console is that client's, the
 	 * token says that its channel was given ("auth via=TOKEN"): the device's address would let
-	 * in anyone on a computer with several users. A client from before 0.8 has no token, and
+	 * in anyone on a computer with several users. A client from before 0.7.2 has no token, and
 	 * logs in here as if it forwarded nothing.
 	 */
-	if (a.user[0] && access_lookup(ACCESS_FILE, peer, a.user, &ur) && access_link_ok(&ur, li, why, sizeof(why)) &&
-	    !ur.command[0]) {
+	if (a.user[0] && access_console(ACCESS_FILE, peer, a.user, li, &ur) > 0 && !ur.command[0]) {
 		long long start = now_ms(), token_since = 0;
 
 		for (;;) {
@@ -651,10 +655,9 @@ fallback:
 	}
 	if (!a.explicit)
 		return;		/* no user named: the name prompt, as before */
-	if (!access_lookup(ACCESS_FILE, peer, a.user, &ur))
-		deny(sk, peer, ur.why, "Login incorrect.");
-	if (!access_link_ok(&ur, li, why, sizeof(why)))
-		deny(sk, peer, why, "This console needs a better pairing from this device.");
+	ok = access_console(ACCESS_FILE, peer, a.user, li, &ur);
+	if (ok <= 0)
+		deny(sk, peer, ur.why, ok ? "This console needs a better pairing from this device." : "Login incorrect.");
 	if (ur.key) {
 		snprintf(why, sizeof(why), "user %s logs in with a key only (access list line %d), and no key of the client's did",
 			 a.user, ur.line);
@@ -912,7 +915,12 @@ void session(int sk, const char *peer, const char *box, const char *link, char *
 	if (access_lookup(ACCESS_FILE, peer, NULL, &rule)) {
 		char why[160];
 
-		if (!access_link_ok(&rule, &li, why, sizeof(why)))
+		/*
+		 * What the line asks of the link. Where the device has a line per user and the name
+		 * comes later (the prompt, a key, a named user), each name's own line says it then
+		 * (access_console()): this first line is only one of them.
+		 */
+		if ((rule.nlines <= 1 || !rule.prompt || rule.command[0]) && !access_link_ok(&rule, &li, why, sizeof(why)))
 			deny(sk, peer, why, "This console needs a better pairing from this device.");
 		if (rule.command[0]) {
 			split_command(rule.command, own_argv, sizeof(own_argv) / sizeof(own_argv[0]));
@@ -1007,7 +1015,7 @@ void session(int sk, const char *peer, const char *box, const char *link, char *
 	}
 	if (pid == 0) {
 		close(sk);
-		exec_command(command, pts, users, &lp, peer);
+		exec_command(command, pts, users, &lp, peer, &li);
 	}
 	logmsg("%s: session started on %s (pid %d)", peer, pts, pid);
 

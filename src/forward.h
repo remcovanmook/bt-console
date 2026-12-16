@@ -24,7 +24,7 @@ int forward_start(void);
  * The box, in a console's session: where a control channel from PEER stands that logs in as USER.
  * Its login counts for the console of the same client too. FWD_NONE; FWD_PENDING (one is logging in); FWD_TOKEN (one
  * is logged in, and has a token for its console that nobody used yet); FWD_IN (logged in, with no
- * token to wait for: a client from before 0.8, or the token is spent).
+ * token to wait for: a client from before 0.7.2, or the token is spent).
  */
 enum { FWD_NONE, FWD_PENDING, FWD_TOKEN, FWD_IN };
 int forward_login_state(const char *peer, const char *user);
@@ -83,7 +83,7 @@ void forward_login(const char *user, int explicit, const char *identity, const c
  */
 struct console_io;
 int forward_login_wait(long long ms, const struct console_io *io);
-/* The token the box gave the login (a box from 0.8), for this client's console to present; or NULL. */
+/* The token the box gave the login (a box from 0.7.2), for this client's console to present; or NULL. */
 const char *forward_token(void);
 /* btconsole -N, before forward_connect: where to try once if the control channel never comes up there (the
  * other transport). Arguments as forward_connect's. */

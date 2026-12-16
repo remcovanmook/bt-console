@@ -347,6 +347,29 @@ static int key_unwanted(const char *who, const uint8_t *addr, int quiet)
 	return 1;
 }
 
+/*
+ * A new key for WHO, which has keys here already and isn't the device this pairing mode let in:
+ * a pairing on the bearer it has no key for. The kernel accepts one without asking where it has
+ * no key of that kind (a "just works" pairing, with pairing mode open), and keys are kept by
+ * address: the new one would stand beside the device's own, with its access list line and its
+ * enrolment, for whoever used its address. Not kept; unpaired on that bearer, which takes the
+ * new key from the kernel and leaves the device's own.
+ */
+static int key_beside(const char *who, const uint8_t *addr)
+{
+	uint8_t cp[8];
+
+	if (!strcmp(who, pair_who) || (!has_keys(who, 0) && !has_keys(who, 1)))
+		return 0;
+	logmsg("pairing: a new key for %s, which is paired here already: not kept, and that pairing is undone "
+	       "(\"btconsole devices remove\" it first to pair it again)", who);
+	memcpy(cp, addr, 7);
+	cp[7] = 1;	/* and disconnected */
+	mgmt_send(0x001b, cp, 8);
+	control_pair_event(0, "refused %s", who);
+	return 1;
+}
+
 static void pairing_done(const char *who);
 
 static int adapter_added;	/* Index Added for ours: set it up (again) */
@@ -452,7 +475,7 @@ static void mgmt_event(const uint8_t *buf, ssize_t n)
 		int keep;
 
 		addr_str(p + 1, who);
-		keep = p[0] && !key_unwanted(who, p + 1, 0);
+		keep = p[0] && !key_beside(who, p + 1) && !key_unwanted(who, p + 1, 0);
 		logmsg("pairing: link key for %s (type %u)%s", who, p[8], keep ? ": stored" : "");
 		if (!p[0] && has_keys(who, 0)) {
 			/* a key that isn't the stored one, on a link sessions would take for the bonded device's
@@ -477,7 +500,7 @@ static void mgmt_event(const uint8_t *buf, ssize_t n)
 		int keep = p[0] && !(k->addr[6] == BDADDR_LE_RANDOM && (k->addr[5] & 0xc0) != 0xc0), i;
 
 		addr_str(k->addr, who);
-		keep = keep && !key_unwanted(who, k->addr, 0);
+		keep = keep && !key_beside(who, k->addr) && !key_unwanted(who, k->addr, 0);
 		logmsg("pairing: long-term key for %s (type %u, %s)%s", who, k->type, k->central ? "central" : "peripheral",
 		       keep ? ": stored" : "");
 		if (!p[0] && has_keys(who, 1)) {	/* as for a link key, above */
@@ -557,9 +580,11 @@ static int mgmt_cmd(uint16_t op, const void *data, size_t len, const char *what)
 	mgmt_send(op, data, len);
 	while (poll(&p, 1, 3000) > 0) {
 		n = read(mgmt, buf, sizeof(buf));
-		if (n < 9)
+		if (n < 6)
 			continue;
-		if ((buf[0] | buf[1] << 8) <= 2 && (buf[6] | buf[7] << 8) == op) {
+		/* Command Complete or Status for it; anything else is an event, the short ones too
+		 * (Index Added and Removed are six bytes, and the adapter's coming and going) */
+		if (n >= 9 && (buf[0] | buf[1] << 8) <= 2 && (buf[6] | buf[7] << 8) == op) {
 			if (buf[8] && what)	/* NULL: a failure is expected */
 				logmsg("%s: status 0x%02x", what, buf[8]);
 			memset(mgmt_rsp, 0, sizeof(mgmt_rsp));
@@ -602,9 +627,10 @@ static int sc_supported;
  * Invalid Index. bluetoothd waits for Index Added the same way. Then its address, as the kernel
  * has it (the device's own may still read 00:00:00:00:00:00 at that point).
  */
-static void adapter_wait(void)
+static int adapter_wait(int limit_ms)
 {
 	struct pollfd p = { .fd = mgmt, .events = POLLIN };
+	long long until = limit_ms ? now_ms() + limit_ms : 0;
 	uint8_t buf[1024];
 	int st, said = 0;
 	ssize_t n;
@@ -613,6 +639,8 @@ static void adapter_wait(void)
 	while ((st = mgmt_cmd(0x0004, NULL, 0, NULL)) != 0) {
 		if (!said++)
 			logmsg("hci%u: not ready (status 0x%02x): waiting for it", hci_index, st < 0 ? 0xff : st);
+		if (until && now_ms() >= until)
+			return -1;	/* the caller is the daemon's loop, which has more to do: it asks again */
 		adapter_added = 0;
 		while (!adapter_added && poll(&p, 1, 2000) > 0 && (n = read(mgmt, buf, sizeof(buf))) >= 6)
 			mgmt_event(buf, n);
@@ -624,6 +652,7 @@ static void adapter_wait(void)
 	dev_class = mgmt_rsp[17] | mgmt_rsp[18] << 8 | mgmt_rsp[19] << 16;
 	if (said)
 		logmsg("hci%u: ready", hci_index);
+	return 0;
 }
 
 /*
@@ -1141,6 +1170,8 @@ int own_has_keys(const char *peer, int type)
  * Index Added for another index while ours is gone: the same controller under another number,
  * as after a USB reset that renumbered it, if its address is ours. Then it is ours from now on.
  */
+static void adapter_back(void *ud);
+
 static void adopt(unsigned index)
 {
 	unsigned old = hci_index;
@@ -1178,13 +1209,33 @@ static void on_mgmt(int fd, short revents, void *ud)
 		candidate = -1;
 		adopt(c);
 	}
-	if (adapter_added) {	/* bound again, or out of a reset: it has forgotten everything */
+	if (adapter_added)	/* bound again, or out of a reset: it has forgotten everything */
+		adapter_back(NULL);
+}
+
+/*
+ * The adapter is back. From the daemon's loop, so it is waited for a few seconds at a time: a
+ * controller that takes its time (firmware) doesn't keep the loop from the sessions and forwards
+ * of other transports, from the control socket, or from a signal to stop.
+ */
+static unsigned back_timer;
+
+static void adapter_back(void *ud)
+{
+	if (!ud) {
 		logmsg("hci%u: back: setting it up again", hci_index);
-		memset(links, 0, sizeof(links));
-		adapter_wait();
-		load_keys();
-		adapter_setup();
+		if (back_timer)
+			ev_cancel(back_timer);
 	}
+	back_timer = 0;
+	memset(links, 0, sizeof(links));
+	if (adapter_wait(5000) < 0) {
+		adapter_added = 0;
+		back_timer = ev_after(2000, adapter_back, &back_timer);
+		return;
+	}
+	load_keys();
+	adapter_setup();
 }
 
 int own_start(void)
@@ -1198,7 +1249,7 @@ int own_start(void)
 	}
 	if (mgmt_open() < 0)
 		return -1;
-	adapter_wait();
+	adapter_wait(0);
 	ba2str(&own_addr, adapter_str);
 	/* a box that never had bluetoothd has no /var/lib/bluetooth: the keys go there all the same */
 	snprintf(path, sizeof(path), "%s", storage);

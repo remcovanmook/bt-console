@@ -514,6 +514,32 @@ int access_link_ok(const struct access_rule *r, const struct link_info *li, char
 	return 1;
 }
 
+int access_console(const char *file, const char *peer, const char *user, const struct link_info *li,
+		   struct access_rule *r)
+{
+	char why[sizeof(r->why)];
+
+	if (!access_lookup(file, peer, user, r))
+		return 0;
+	if (access_link_ok(r, li, why, sizeof(why)))
+		return 1;
+	memcpy(r->why, why, sizeof(why));
+	return -1;
+}
+
+int access_forwarder(const char *file, const char *peer, const char *user, const struct link_info *li,
+		     struct access_rule *r)
+{
+	char why[sizeof(r->why)];
+
+	if (!access_user_line(file, peer, user, r))
+		return 0;
+	if (access_link_ok(r, li, why, sizeof(why)))
+		return 1;
+	memcpy(r->why, why, sizeof(why));
+	return -1;
+}
+
 /* One line of the device's group, as btconsole devices shows it, appended to BUF. */
 static void describe_line(const struct access_rule *r, char *buf, size_t len)
 {
