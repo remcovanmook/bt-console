@@ -7,11 +7,13 @@ EAPI=8
 inherit systemd toolchain-funcs
 
 BASU=v0.2.1
+BTSHARE=ef18a64c8645
 DESCRIPTION="Login console over Bluetooth RFCOMM and Bluetooth Low Energy"
 HOMEPAGE="https://github.com/remcovanmook/bt-console"
 SRC_URI="
 	https://github.com/remcovanmook/bt-console/releases/download/v${PV}/btconsole-v${PV}-src.tar.gz
 	https://github.com/remcovanmook/bt-console/releases/download/v${PV}/basu-${BASU}-src.tar.gz
+	https://github.com/remcovanmook/bt-console/releases/download/v${PV}/btshare-${BTSHARE}-src.tar.gz
 "
 S="${WORKDIR}/btconsole-v${PV}"
 
@@ -28,11 +30,12 @@ BDEPEND="
 src_compile() {
 	# static, as the releases: the console keeps working when the box's libraries don't
 	emake CC="$(tc-getCC)" AR="$(tc-getAR)" VERSION="v${PV}" BASU_SRC="${WORKDIR}/basu-${BASU}" \
+		BTSHARE="${WORKDIR}/btshare-${BTSHARE}" \
 		CFLAGS="${CFLAGS}" LDFLAGS="${LDFLAGS} -static" btconsole
 }
 
 src_test() {
-	emake CC="$(tc-getCC)" CFLAGS="${CFLAGS}" LDFLAGS="${LDFLAGS}" check
+	emake CC="$(tc-getCC)" BTSHARE="${WORKDIR}/btshare-${BTSHARE}" CFLAGS="${CFLAGS}" LDFLAGS="${LDFLAGS}" check
 }
 
 src_install() {

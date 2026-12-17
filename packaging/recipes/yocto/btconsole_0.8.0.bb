@@ -2,8 +2,8 @@
 # (packaging/recipes/README.md). Written for Styhead (5.1) and later, which have UNPACKDIR.
 SUMMARY = "Login console over Bluetooth RFCOMM and Bluetooth Low Energy"
 DESCRIPTION = "Paired devices get a login prompt, the kernel log and port forwarding over \
-Bluetooth, for a box without a serial console; through bluetoothd where it runs, or owning \
-the controller itself. Also the client."
+Bluetooth, for a box without a serial console; through bluetoothd where it runs, or sharing \
+the adapter with other programs where it does not. Also the client."
 HOMEPAGE = "https://github.com/remcovanmook/bt-console"
 LICENSE = "GPL-2.0-or-later & LGPL-2.1-or-later & BSD-2-Clause"
 LIC_FILES_CHKSUM = "file://LICENSE;md5=570a9b3749dd0463a1778803b12a6dce \
@@ -11,14 +11,17 @@ LIC_FILES_CHKSUM = "file://LICENSE;md5=570a9b3749dd0463a1778803b12a6dce \
                     file://src/vendor/uecc/LICENSE.txt;md5=5660ea7c0fedb3e43cd1bc79497cb8a7"
 
 BASU = "v0.2.1"
+BTSHARE = "ef18a64c8645"
 SRC_URI = "https://github.com/remcovanmook/bt-console/releases/download/v${PV}/btconsole-v${PV}-src.tar.gz;name=btconsole \
-           https://github.com/remcovanmook/bt-console/releases/download/v${PV}/basu-${BASU}-src.tar.gz;name=basu"
-SRC_URI[btconsole.sha256sum] = "279c6e5b4cdb891fcda160c017feecef37ae03fe8c613ce6fe985c1151ae260a"
+           https://github.com/remcovanmook/bt-console/releases/download/v${PV}/basu-${BASU}-src.tar.gz;name=basu \
+           https://github.com/remcovanmook/bt-console/releases/download/v${PV}/btshare-${BTSHARE}-src.tar.gz;name=btshare"
+SRC_URI[btconsole.sha256sum] = "45431bdd6c8865491ebf1da7f8dede115cf84bd2113e8f1b34d8d675616800ba"
 SRC_URI[basu.sha256sum] = "b8aa2849d4622acaac812b5b67b8fc27fb70d57402d495cb861a17127475c4a4"
+SRC_URI[btshare.sha256sum] = "d81f8f990718fa854a0d43d9a59b00c76fa844ae1924d771d4b05f97850e8d68"
 S = "${UNPACKDIR}/btconsole-v${PV}"
 
 # meson, with the cross file the class writes, builds basu (sd-bus without systemd), which
-# btconsole links in. Linked dynamically, as the rest of the image is.
+# btconsole links in; btshare's sources are compiled in. Linked dynamically, as the rest of the image is.
 inherit meson systemd update-rc.d
 DEPENDS += "gperf-native"
 
@@ -32,7 +35,7 @@ python meson_do_qa_configure() {
 do_compile() {
 	cd ${S}
 	BASU_SRC=${UNPACKDIR}/basu-${BASU} tools/basu.sh ${B}/basu-prefix ${WORKDIR}/meson.cross
-	oe_runmake BASU=${B}/basu-prefix VERSION=v${PV} btconsole
+	oe_runmake BASU=${B}/basu-prefix BTSHARE=${UNPACKDIR}/btshare-${BTSHARE} VERSION=v${PV} btconsole
 }
 
 do_install() {
