@@ -14,19 +14,24 @@
 
 let
   basuVersion = "v0.2.1";
+  btshareCommit = "ef18a64c8645";
 in
 stdenv.mkDerivation (finalAttrs: {
   pname = "btconsole";
-  version = "0.7.2";
+  version = "0.8.0";
 
   srcs = [
     (fetchurl {
       url = "https://github.com/remcovanmook/bt-console/releases/download/v${finalAttrs.version}/btconsole-v${finalAttrs.version}-src.tar.gz";
-      hash = "sha256-J5xuW0zbiR/NoWDAF/7s7zeuA/6MYTzm/phcEVGuJgo=";
+      hash = "sha256-RUMb3WyIZUkevx2n+N7eEVz4S9IRPo8bNNjWdWFoALo=";
     })
     (fetchurl {
       url = "https://github.com/remcovanmook/bt-console/releases/download/v${finalAttrs.version}/basu-${basuVersion}-src.tar.gz";
       hash = "sha256-uKooSdRiKsqsgStbZ7j8J/tw1XQC1JXLhhoXEnR1xKQ=";
+    })
+    (fetchurl {
+      url = "https://github.com/remcovanmook/bt-console/releases/download/v${finalAttrs.version}/btshare-${btshareCommit}-src.tar.gz";
+      hash = "sha256-2B+PmQcY+oVKDUPZpZsAx2+oRK4ZJNdx1LBfl4UOjWg=";
     })
   ];
   sourceRoot = "btconsole-v${finalAttrs.version}";
@@ -48,6 +53,7 @@ stdenv.mkDerivation (finalAttrs: {
   makeFlags = [
     "VERSION=v${finalAttrs.version}"
     "BASU_SRC=../basu-${basuVersion}"
+    "BTSHARE=../btshare-${btshareCommit}"
     "LDFLAGS="
     "PREFIX=${placeholder "out"}"
     "UNITDIR=${placeholder "out"}/lib/systemd/system"

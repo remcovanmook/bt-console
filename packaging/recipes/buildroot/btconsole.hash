@@ -1,7 +1,9 @@
 # From the release's SHA256SUMS
-sha256  279c6e5b4cdb891fcda160c017feecef37ae03fe8c613ce6fe985c1151ae260a  btconsole-v0.7.2-src.tar.gz
+sha256  45431bdd6c8865491ebf1da7f8dede115cf84bd2113e8f1b34d8d675616800ba  btconsole-v0.8.0-src.tar.gz
 sha256  b8aa2849d4622acaac812b5b67b8fc27fb70d57402d495cb861a17127475c4a4  basu-v0.2.1-src.tar.gz
+sha256  d81f8f990718fa854a0d43d9a59b00c76fa844ae1924d771d4b05f97850e8d68  btshare-ef18a64c8645-src.tar.gz
 # Locally computed
 sha256  edaef632cbb643e4e7a221717a6c441a4c1a7c918e6e4d56debc3d8739b233f6  LICENSE
 sha256  a5781770269d2516e52ba4863f790c10a16da4089a1e81823aee19ff1e9026b0  src/vendor/monocypher/LICENCE.md
 sha256  ffd8b033d2df7568c25a98866bd92b1656f7da82d7f813c0b2eb85ec36611193  src/vendor/uecc/LICENSE.txt
+sha256  fea08ff0ffa3895326391f04051de81cbc988abe25f7b0da8d2bf0f773d3f597  btshare-ef18a64c8645/LICENSE

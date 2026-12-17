@@ -1,20 +1,23 @@
 # Template file for 'btconsole': srcpkgs/btconsole/template in void-packages
 # (packaging/recipes/README.md)
 pkgname=btconsole
-version=0.7.2
+version=0.8.0
 revision=1
 _basu=v0.2.1
+_btshare=ef18a64c8645
 hostmakedepends="make meson ninja gperf"
 short_desc="Login console over Bluetooth RFCOMM and Bluetooth Low Energy"
 maintainer="Orphaned <orphan@voidlinux.org>"
 license="GPL-2.0-or-later, LGPL-2.1-or-later, MIT, BSD-2-Clause"
 homepage="https://github.com/remcovanmook/bt-console"
 distfiles="${homepage}/releases/download/v${version}/btconsole-v${version}-src.tar.gz
- ${homepage}/releases/download/v${version}/basu-${_basu}-src.tar.gz"
-checksum="279c6e5b4cdb891fcda160c017feecef37ae03fe8c613ce6fe985c1151ae260a
- b8aa2849d4622acaac812b5b67b8fc27fb70d57402d495cb861a17127475c4a4"
+ ${homepage}/releases/download/v${version}/basu-${_basu}-src.tar.gz
+ ${homepage}/releases/download/v${version}/btshare-${_btshare}-src.tar.gz"
+checksum="45431bdd6c8865491ebf1da7f8dede115cf84bd2113e8f1b34d8d675616800ba
+ b8aa2849d4622acaac812b5b67b8fc27fb70d57402d495cb861a17127475c4a4
+ d81f8f990718fa854a0d43d9a59b00c76fa844ae1924d771d4b05f97850e8d68"
 conf_files="/etc/btconsole/btconsole.conf"
-# both tarballs unpack side by side in wrksrc
+# the tarballs unpack side by side in wrksrc
 create_wrksrc=yes
 build_wrksrc="btconsole-v${version}"
 # basu is built with meson for the machine that builds, through the Makefile
@@ -23,11 +26,12 @@ nocross="basu is built for the build machine"
 do_build() {
 	# static, as the releases: the console keeps working when the box's libraries don't
 	make CC="$CC" VERSION="v${version}" BASU_SRC="${wrksrc}/basu-${_basu}" \
+		BTSHARE="${wrksrc}/btshare-${_btshare}" \
 		LDFLAGS="${LDFLAGS} -static" btconsole
 }
 
 do_check() {
-	make CC="$CC" LDFLAGS="${LDFLAGS}" check
+	make CC="$CC" BTSHARE="${wrksrc}/btshare-${_btshare}" LDFLAGS="${LDFLAGS}" check
 }
 
 do_install() {
@@ -43,6 +47,7 @@ do_install() {
 	vdoc README.md
 	vlicense LICENSE
 	vlicense "${wrksrc}/basu-${_basu}/LICENSE.LGPL2.1"
+	vlicense "${wrksrc}/btshare-${_btshare}/LICENSE" btshare-LICENSE
 	vlicense src/vendor/monocypher/LICENCE.md
 	vlicense src/vendor/uecc/LICENSE.txt
 }

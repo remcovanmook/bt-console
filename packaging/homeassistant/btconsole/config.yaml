@@ -1,6 +1,6 @@
 # The add-on's version is btconsole's: the Dockerfile fetches that release.
 name: btconsole
-version: "0.7.2"
+version: "0.8.0"
 slug: btconsole
 description: A login console and port forwarding over Bluetooth, for when the network is gone
 url: https://github.com/remcovanmook/bt-console/tree/main/packaging/homeassistant/btconsole
