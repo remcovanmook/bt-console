@@ -19,7 +19,9 @@
 #   btconsole-windows-install.ps1  what installs it for the user
 #   btconsole_*.deb, *.rpm, *.apk  packages, and for OpenWrt *.ipk (opkg, to 24.10) and *.apk
 #                                  (apk-tools 3, 25.12 on), named for its architectures
-#   btconsole-VERSION-src.tar.gz, basu-TAG-src.tar.gz, SHA256SUMS
+#   btconsole-VERSION-src.tar.gz, basu-TAG-src.tar.gz, btshare-COMMIT-src.tar.gz (the first
+#                                  twelve characters of the commit btclient/btshare.sh names),
+#   SHA256SUMS
 #   SHA256SUMS.minisig             its signature, when MINISIGN_KEY is given
 #
 #   ZIG, BASU_SRC, BASU_TAG, BASU_URL   as for tools/cross-build.sh
@@ -117,6 +119,16 @@ have=$(git -C "$BASU_SRC" rev-parse HEAD)
 [ -z "$BASU_COMMIT" ] || [ "$have" = "$BASU_COMMIT" ] ||
 	die "basu: $BASU_SRC is at $have, not $BASU_COMMIT: remove it to fetch $BASU_TAG again, or name the commit you mean (BASU_COMMIT=, empty for any)"
 git -C "$BASU_SRC" diff --quiet HEAD || die "basu: $BASU_SRC has changes of its own: remove it to fetch it again"
+# btshare's source, compiled into the daemon (the share backend): the commit btclient/btshare.sh
+# names, which checks what it fetched against it. Its licence and its tarball go in the release too.
+BTSHARE_SRC=$TOP/btclient/btshare-src
+btclient/btshare.sh "$BTSHARE_SRC" >&2
+BTSHARE_COMMIT=$(sed -n 's/^BTSHARE_COMMIT=\${BTSHARE_COMMIT:-\([0-9a-f]\{40\}\)}$/\1/p' btclient/btshare.sh)
+[ -n "$BTSHARE_COMMIT" ] || die "btshare: no commit found in btclient/btshare.sh"
+have=$(git -C "$BTSHARE_SRC" rev-parse HEAD)
+[ "$have" = "$BTSHARE_COMMIT" ] || die "btshare: $BTSHARE_SRC is at $have, not $BTSHARE_COMMIT: remove it to fetch it again"
+git -C "$BTSHARE_SRC" diff --quiet HEAD || die "btshare: $BTSHARE_SRC has changes of its own: remove it to fetch it again"
+btshare_id=$(printf %.12s "$BTSHARE_COMMIT")
 VERSION=$VERSION WERROR=1 tools/cross-build.sh >&2
 
 # ---- what every self-installer and package holds -----------------------------------------------
@@ -132,6 +144,7 @@ for f in man/*.[158]; do
 	gzip -9nc "$f" > "$c/man/man${n##*.}/$n.gz"
 done
 cp "$BASU_SRC/LICENSE.LGPL2.1" "$c/doc/licenses/basu-LICENSE.LGPL2.1"
+cp "$BTSHARE_SRC/LICENSE" "$c/doc/licenses/btshare-LICENSE"
 # zig env: JSON from older zigs, ZON (.lib_dir = "...", relative to here) from newer ones
 zig_lib=$(${ZIG:-zig} env | sed -n -e 's/.*"lib_dir": *"\([^"]*\)".*/\1/p' -e 's/.*\.lib_dir = "\([^"]*\)".*/\1/p')
 [ -f "$zig_lib/libc/musl/COPYRIGHT" ] || die "musl's COPYRIGHT not found under zig's lib_dir ($zig_lib)"
@@ -141,10 +154,11 @@ cp src/vendor/uecc/LICENSE.txt "$c/doc/licenses/micro-ecc-LICENSE.txt"
 cat > "$c/doc/licenses/README" <<-EOF
 	btconsole is GPL-2.0-or-later (../LICENSE). The binaries are statically linked with:
 	  basu $BASU_TAG (sd-bus without systemd), LGPL-2.1: basu-LICENSE.LGPL2.1
+	  btshare $btshare_id (programs that share a Bluetooth adapter), BSD-2-Clause: btshare-LICENSE
 	  musl libc, MIT: musl-COPYRIGHT
 	  Monocypher 4.0.3 (Ed25519), BSD-2-Clause or CC0-1.0: monocypher-LICENCE.md
 	  micro-ecc 1.1 (P-256), BSD-2-Clause: micro-ecc-LICENSE.txt
-	The source of both btconsole and basu is published with each release.
+	The source of btconsole, basu and btshare is published with each release.
 EOF
 
 # A self-installer: packaging/install.sh with its three values filled in, then the files as a
@@ -278,6 +292,7 @@ sed -e "s|@VERSION@|$VERSION|g" \
 # ---- source ------------------------------------------------------------------------------------
 git archive --prefix="btconsole-$VERSION/" HEAD | gzip -9n > "$out/btconsole-$VERSION-src.tar.gz"
 git -C "$BASU_SRC" archive --prefix="basu-$BASU_TAG/" "$BASU_TAG" | gzip -9n > "$out/basu-$BASU_TAG-src.tar.gz"
+git -C "$BTSHARE_SRC" archive --prefix="btshare-$btshare_id/" HEAD | gzip -9n > "$out/btshare-$btshare_id-src.tar.gz"
 
 # ---- btconsole-install.ps1: hexec, with this release's installers pinned -----------------------
 if [ ! -d "$HEXEC_SRC" ]; then
