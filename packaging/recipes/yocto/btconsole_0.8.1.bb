@@ -15,7 +15,7 @@ BTSHARE = "ef18a64c8645"
 SRC_URI = "https://github.com/remcovanmook/bt-console/releases/download/v${PV}/btconsole-v${PV}-src.tar.gz;name=btconsole \
            https://github.com/remcovanmook/bt-console/releases/download/v${PV}/basu-${BASU}-src.tar.gz;name=basu \
            https://github.com/remcovanmook/bt-console/releases/download/v${PV}/btshare-${BTSHARE}-src.tar.gz;name=btshare"
-SRC_URI[btconsole.sha256sum] = "45431bdd6c8865491ebf1da7f8dede115cf84bd2113e8f1b34d8d675616800ba"
+SRC_URI[btconsole.sha256sum] = "e6bbf17ad035790f05f7bae5c20b2c77add299432e62de3c6547a1abbc2c2f2c"
 SRC_URI[basu.sha256sum] = "b8aa2849d4622acaac812b5b67b8fc27fb70d57402d495cb861a17127475c4a4"
 SRC_URI[btshare.sha256sum] = "d81f8f990718fa854a0d43d9a59b00c76fa844ae1924d771d4b05f97850e8d68"
 S = "${UNPACKDIR}/btconsole-v${PV}"
