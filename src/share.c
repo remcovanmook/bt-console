@@ -94,13 +94,31 @@ const char *share_storage(const char *peer)
 
 /* ---- the advertisement: the console's service, and the name in the scan response ---- */
 
+/*
+ * Whether it is on air: btshare tries again by itself, every 30 s, and says only what changes. The
+ * flag outlives the item, which pairing mode replaces: a refusal is logged once, not per window.
+ */
+static void on_advert(struct bts_item *item, enum bts_item_state state, void *user)
+{
+	static int down;
+
+	if (state == BTS_ITEM_DOWN && !down) {
+		down = 1;
+		logmsg("hci%u: not advertising: the adapter is off, or refuses it. Not found over LE until it does; "
+		       "trying again every 30 s (if it goes on: unplug the adapter, or switch it off and on)", own_index);
+	} else if (state == BTS_ITEM_UP && down) {
+		down = 0;
+		logmsg("hci%u: advertising again", own_index);
+	}
+}
+
 void share_advertise(void)
 {
 	static const uint8_t service[18] = { 17, 0x07, 0x9e, 0xca, 0xdc, 0x24, 0x0e, 0xe5, 0xa9, 0xe0, 0x93, 0xf3, 0xa3, 0xb5,
 					     0x01, 0x00, 0x40, 0x6e };
 	const char *nm = opt.name ? opt.name : own_name;
 	size_t nl = strlen(nm) > 29 ? 29 : strlen(nm);
-	struct bts_spec spec = { .kind = BTS_ADVERT };
+	struct bts_spec spec = { .kind = BTS_ADVERT, .notice = on_advert };
 	uint8_t rsp[31];
 
 	if (adv)
@@ -227,7 +245,7 @@ int share_pair_open(unsigned secs, int ble, char *why, size_t len)
 		return snprintf(why, len, "pairing mode is open already"), -1;
 	if (!bt)
 		return snprintf(why, len, "no adapter"), -1;
-	if (ble && !adv) {
+	if (ble && (!adv || bts_state(adv) == BTS_ITEM_DOWN)) {
 		logmsg("pairing mode: discoverable over classic too: hci%u isn't advertising the console", own_index);
 		ble = 0;
 	}
@@ -699,5 +717,6 @@ void share_status(say_fn say, void *ud)
 {
 	say(ud, "backend share adapter=hci%u address=%s name=%s keys=%d", own_index, own_addr_str, opt.name ? opt.name : own_name,
 	    bt ? bts_keys(bt) : 0);
-	say(ud, "gatt service=%s advertising=%s", nus ? "on" : "off", adv ? "yes" : "no");
+	say(ud, "gatt service=%s advertising=%s", nus ? "on" : "off", !adv ? "no" :
+	    bts_state(adv) == BTS_ITEM_UP ? "yes" : bts_state(adv) == BTS_ITEM_DOWN ? "no (the adapter is off, or refuses it)" : "asked");
 }
