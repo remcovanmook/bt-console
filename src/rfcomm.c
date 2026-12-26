@@ -508,14 +508,22 @@ static void on_accept(int fd, short revents, void *ud)
 	close(nsk);
 }
 
+/* This kernel has no RFCOMM: not built in, and no module for it that could be loaded. */
+static int unsupported;
+
 static int listener_open(void)
 {
 	struct sockaddr_rc addr;
 	struct bt_security sec;
 	int fd = socket(AF_BLUETOOTH, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, BTPROTO_RFCOMM);
 
+	unsupported = fd < 0 && errno == EPROTONOSUPPORT;
+	if (unsupported) {
+		logmsg("RFCOMM: the running kernel has no support for it, or its rfcomm module is missing (after a kernel upgrade: reboot)");
+		return -1;
+	}
 	if (fd < 0) {
-		logmsg("RFCOMM socket: %s (is CONFIG_BT_RFCOMM enabled?)", strerror(errno));
+		logmsg("RFCOMM socket: %s", strerror(errno));
 		return -1;
 	}
 	/* Medium = encrypted link. Encryption alone doesn't mean paired: see peer_bonded(). */
@@ -553,12 +561,21 @@ static void listener_close(void)
 	sk = -1;
 }
 
+/*
+ * A kernel without RFCOMM is no reason to stop while there is BLE: go on as with --no-rfcomm. A
+ * reload reads the option again, and so tries again.
+ */
 int rfcomm_start(void)
 {
 	if (!opt.rfcomm)
 		return 0;
-	if (listener_open() < 0)
-		return -1;
+	if (listener_open() < 0) {
+		if (!unsupported || !opt.ble)
+			return -1;
+		logmsg("RFCOMM: going on without it, over BLE only");
+		opt.rfcomm = 0;
+		return 0;
+	}
 	if (opt.connectable)
 		connectable_on();
 	if (opt.sdp)
@@ -585,6 +602,8 @@ void rfcomm_reload(const struct options *old, say_fn say, void *ud)
 	if (!old->rfcomm) {
 		if (rfcomm_start() < 0)
 			say(ud, "rfcomm: on, but channel %d: failed", opt.channel);
+		else if (!opt.rfcomm)
+			say(ud, "rfcomm: off, the kernel doesn't support it");
 		else
 			say(ud, "rfcomm: on, channel %d", opt.channel);
 		return;
@@ -614,7 +633,7 @@ void rfcomm_reload(const struct options *old, say_fn say, void *ud)
 void rfcomm_status(say_fn say, void *ud)
 {
 	if (!opt.rfcomm) {
-		say(ud, "rfcomm off");
+		say(ud, "rfcomm off%s", unsupported ? " (the kernel doesn't support it)" : "");
 		return;
 	}
 	say(ud, "rfcomm channel=%d listening=%s sdp=%s connectable=%s", listening_channel, sk >= 0 ? "yes" : "no",
