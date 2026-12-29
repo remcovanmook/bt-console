@@ -629,6 +629,41 @@ void share_disconnect(int index, const char *addr, enum bearer b)
 	bts_unuse(u);
 }
 
+/* ---- a scan, for "btconsole scan" and for connecting by name (nearby.c) ---- */
+
+struct bts_item *share_scan_start(const char *adapter, void (*found)(struct bts_item *item, const struct bts_found *f, void *ud),
+				  void *ud, char *why, size_t len)
+{
+	struct bts_spec spec = { .kind = BTS_SCAN, .scan = { .active = 1, .found = found }, .user = ud };
+	struct bts_item *it;
+	char index[16];
+
+	if (!bt) {
+		snprintf(why, len, "no adapter");
+		return NULL;
+	}
+	snprintf(index, sizeof(index), "hci%u", own_index);
+	if (adapter && strcasecmp(adapter, own_addr_str) && strcmp(adapter, index)) {
+		snprintf(why, len, "it uses %s (%s), not %s", index, own_addr_str, adapter);
+		return NULL;
+	}
+	it = bts_add(bt, &spec);
+	if (!it) {
+		snprintf(why, len, "%s", bts_why());
+	} else if (bts_state(it) == BTS_ITEM_DOWN) {
+		bts_remove(it);
+		it = NULL;
+		snprintf(why, len, "%s is off or gone", index);
+	}
+	return it;
+}
+
+void share_scan_stop(struct bts_item *scan)
+{
+	if (bt)		/* else share_stop() has taken it away */
+		bts_remove(scan);
+}
+
 /* ---- the backend ---- */
 
 static void on_adapter(struct bts *b, enum bts_adapter_state state, void *user)

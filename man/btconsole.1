@@ -376,6 +376,18 @@ How long to scan, 1 to 120; default 8.
 .It Fl i , Fl -adapter Ar adapter
 Scan with this adapter.
 .El
+.Pp
+Where bluetoothd runs, it does the scan, for any user.
+Where it doesn't, a running
+.Nm btconsole serve
+scans with its adapter, for root and for the members of its
+.Fl -control-group ;
+without one,
+.Nm
+scans itself, with the first adapter unless
+.Fl i
+says otherwise, which needs root.
+Looking a name up in a scan, to connect, goes the same way.
 .It Fl -list
 The hosts file's entries, and the devices paired with this machine.
 .It Fl -profiles

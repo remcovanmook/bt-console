@@ -40,7 +40,7 @@ endif
 # blescan.c for Bluetooth LE; hosts.c) and what both use.
 SRCS      := src/btconsole.c src/serve.c src/rfcomm.c src/control.c src/ev.c src/adapter.c src/peers.c \
 	     src/links.c $(OWNSRC) src/ble.c src/bluez.c src/pairing.c src/devices.c \
-	     src/forward.c src/gatt.c src/telnet.c src/blescan.c src/hosts.c \
+	     src/forward.c src/gatt.c src/telnet.c src/blescan.c src/nearby.c src/nearby-read.c src/hosts.c \
 	     src/access.c src/console.c src/enrol.c src/kmsg.c src/link.c src/linkreport.c src/session.c \
 	     src/sha512crypt.c src/term.c src/util.c $(CRYPTO) $(LOGIN) $(CLIENTKEYS)
 override CFLAGS += -I$(BASU)/include -pthread
@@ -48,12 +48,13 @@ override LDLIBS += $(LIBBASU) -pthread -lrt -lm
 
 # The share backend (src/share.c) uses btshare, the library for programs that share a Bluetooth
 # adapter. Its sources are compiled in, from BTSHARE: a checkout of your own, or the one that
-# btclient/btshare.sh fetches at a fixed commit. The parts the daemon has no use for are left out.
+# btclient/btshare.sh fetches at a fixed commit. The parts btconsole has no use for are left out. The
+# client scans through it too, where no bluetoothd runs (src/nearby.c).
 BTSHARE   ?= btclient/btshare-src
-BTS       := claim mgmt addr keys join item advert channel pairing sdp gatt helper
+BTS       := claim mgmt addr keys join item advert scan channel pairing sdp gatt helper
 BTS_SRCS  := $(patsubst %,$(BTSHARE)/src/%.c,$(BTS))
 SRCS      += src/share.c
-override CFLAGS += -I$(BTSHARE)/include -DBTS_NO_SCAN -DBTS_NO_GATT_CLIENT
+override CFLAGS += -I$(BTSHARE)/include -DBTS_NO_GATT_CLIENT
 
 all: btconsole
 
@@ -154,7 +155,7 @@ uninstall:
 		$(addprefix $(DESTDIR)$(MANDIR)/man8/,$(notdir $(MAN8)))
 
 # Unit tests (no Bluetooth needed).
-check: tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test tests/term-test tests/sshkey-test tests/login-test tests/ctl-test
+check: tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test tests/term-test tests/sshkey-test tests/login-test tests/ctl-test tests/nearby-test
 	tests/kmsg-test
 	tests/peers-test
 	tests/access-test
@@ -163,6 +164,7 @@ check: tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test tests
 	tests/sshkey-test
 	tests/login-test
 	tests/ctl-test
+	tests/nearby-test
 	tools/check-man.sh
 
 tests/kmsg-test: tests/kmsg-test.c src/kmsg.c src/kmsg.h
@@ -179,6 +181,10 @@ tests/hosts-test: tests/hosts-test.c src/hosts.c src/hosts.h
 # the clients' pending-keys cursor (tests/term-test.c)
 tests/term-test: tests/term-test.c src/term.c src/term.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $(LDFLAGS) -o $@ tests/term-test.c src/term.c
+
+# what an advertisement says, and the daemon's lines about it (tests/nearby-test.c)
+tests/nearby-test: tests/nearby-test.c src/nearby-read.c src/gatt.c src/telnet.c src/util.c src/ble-profiles.inc $(HDRS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $(LDFLAGS) -o $@ tests/nearby-test.c src/nearby-read.c src/gatt.c src/telnet.c src/util.c
 
 # SSH keys and signatures, against ssh-keygen's (tests/sshkey-test.c, tests/sshkey/)
 tests/sshkey-test: tests/sshkey-test.c $(CRYPTO) src/sshagent.c src/clientauth.c $(HDRS)
@@ -228,7 +234,7 @@ tests/peers-test: tests/peers-test.c src/peers.c $(HDRS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $(LDFLAGS) -o $@ tests/peers-test.c src/peers.c
 
 clean:
-	rm -f btconsole btconsole.service.tmp bluetooth-compat.conf.tmp tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test tests/term-test tests/sshkey-test tests/login-test tests/ctl-test \
+	rm -f btconsole btconsole.service.tmp bluetooth-compat.conf.tmp tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test tests/term-test tests/sshkey-test tests/login-test tests/ctl-test tests/nearby-test \
 		tests/fuzz-sdp tests/fuzz-att tests/fuzz-telnet tests/fuzz-ctl
 
 .PHONY: all check fuzz install install-bin install-conf install-systemd install-procd install-openrc install-sysvinit install-runit install-sdp install-man uninstall clean

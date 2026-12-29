@@ -142,15 +142,68 @@ static int noted_name(const char *address, char *out, size_t len)
 
 static int list_store(const char *root, const char *adapter, struct bt_device *devs, int n, int max);
 
+/* The daemon's control socket (control.c); weak, so that the unit tests link without it. */
+int control_request(const char *given, const char *line, char *why, size_t len) __attribute__((weak));
+int control_read_line(int fd, char *buf, size_t len) __attribute__((weak));
+int control_daemon(void) __attribute__((weak));
+
+/*
+ * The key files are root's: btconsole serve reads them for the members of its --control-group. As
+ * list_stored; -1 if it doesn't.
+ */
+static int ask_devices(const char *adapter, struct bt_device *devs, int max)
+{
+	char line[400], why[256];
+	int fd = control_request ? control_request(NULL, "devices\n", why, sizeof(why)) : -1, n = 0, ok = 0;
+
+	if (fd < 0)
+		return -1;
+	while (control_read_line(fd, line, sizeof(line)) > 0) {
+		struct bt_device d = { .paired = 1, .connected = -1 };
+		int at = 0;
+
+		if (!strcmp(line, "devices")) {
+			ok = 1;
+			continue;
+		}
+		if (!ok)
+			break;	/* an error, or a server that doesn't know the request */
+		if (sscanf(line, "device %17s %17s %d %d %n", d.address, d.adapter, &d.bonded, &d.trusted, &at) != 4 || !at)
+			continue;
+		if (n == max || (adapter && strcasecmp(adapter, d.adapter)))
+			continue;
+		snprintf(d.name, sizeof(d.name), "%.127s", line + at);
+		text_clean(d.name);
+		devs[n++] = d;
+	}
+	close(fd);
+	return ok ? n : -1;
+}
+
 /*
  * Two directories: the one that btshare's programs keep their keys in (the daemon's share
  * backend), then bluetoothd's. A device in both is listed once, from the first, as btshare loads it.
  */
+static int denied;	/* list_store: a directory that only root can read */
+
 static int list_stored(const char *adapter, struct bt_device *devs, int max)
 {
-	int n = list_store(SHARE_STORAGE, adapter, devs, 0, max), m;
+	int n, m;
 
+	denied = 0;
+	n = list_store(SHARE_STORAGE, adapter, devs, 0, max);
 	m = list_store(BT_STORAGE, adapter, devs, n < 0 ? 0 : n, max);
+	if (denied) {
+		static int said;
+		int k = ask_devices(adapter, devs, max);
+
+		if (k >= 0)
+			return k;
+		if (!said++)
+			fprintf(stderr, "btconsole: the paired devices: only root can read them (sudo), or a user in "
+				"btconsole serve's --control-group\n");
+		return m < 0 ? n : m;
+	}
 	if (m < 0 && n < 0) {
 		fprintf(stderr, "btconsole: %s: %s\n", BT_STORAGE, strerror(errno));
 		return -1;
@@ -165,14 +218,18 @@ static int list_store(const char *root, const char *adapter, struct bt_device *d
 	char path[600], v[64];
 	int k;
 
-	if (!top)
+	if (!top) {
+		denied |= errno == EACCES;
 		return -1;
+	}
 	while ((a = readdir(top))) {
 		if (strlen(a->d_name) != 17 || (adapter && strcasecmp(adapter, a->d_name)))
 			continue;
 		snprintf(path, sizeof(path), "%s/%s", root, a->d_name);
-		if (!(d = opendir(path)))
+		if (!(d = opendir(path))) {
+			denied |= errno == EACCES;
 			continue;
+		}
 		while ((e = readdir(d)) && n < max) {
 			struct bt_device dv = { .connected = -1 };
 
@@ -216,11 +273,8 @@ static int list_store(const char *root, const char *adapter, struct bt_device *d
 	return n;
 }
 
-/*
- * Is bluetoothd absent (org.bluez has no owner on the system bus, or there is no bus)? Then the
- * devices are in the files, and btconsole serve owns the controller.
- */
-static int no_bluetoothd(void)
+/* Without bluetoothd the devices are in the files, and btconsole serve has the controller. */
+int no_bluetoothd(void)
 {
 	sd_bus *b = NULL;
 	sd_bus_message *m = NULL;
@@ -234,11 +288,6 @@ static int no_bluetoothd(void)
 	sd_bus_unref(b);
 	return !owned;
 }
-
-/* The daemon's control socket (control.c); weak, so that the unit tests link without it. */
-int control_request(const char *given, const char *line, char *why, size_t len) __attribute__((weak));
-int control_read_line(int fd, char *buf, size_t len) __attribute__((weak));
-int control_daemon(void) __attribute__((weak));
 
 /* Without bluetoothd: ADAPTER, /org/bluez/hciN as bluetoothd names it, as an address into addr. */
 static const char *adapter_addr(const char *adapter, char addr[18])
@@ -888,6 +937,16 @@ int bonded_on(char addrs[][18], char adapters[][64], int max)
 		k++;
 	}
 	return k;
+}
+
+void devices_say(void (*say)(void *ud, const char *fmt, ...) __attribute__((format(printf, 2, 3))), void *ud)
+{
+	struct bt_device devs[MAX_DEVICES];
+	int n = list_stored(NULL, devs, MAX_DEVICES), i;
+
+	say(ud, "devices");
+	for (i = 0; i < n; i++)
+		say(ud, "device %s %s %d %d %s", devs[i].address, devs[i].adapter, devs[i].bonded, devs[i].trusted, devs[i].name);
 }
 
 /* Bonded devices on any adapter, for "btconsole passkey set". */

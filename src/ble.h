@@ -98,7 +98,7 @@ int gatt_send(struct gatt *g, const void *buf, size_t len);
 ssize_t gatt_recv(struct gatt *g, void *buf, size_t len);
 struct console_io gatt_console(struct gatt *g);
 
-/* ---- devices, from bluetoothd over D-Bus (blescan.c) ---- */
+/* ---- devices, from bluetoothd over D-Bus, or without it from a scan of our own (blescan.c) ---- */
 
 struct ble_dev {
 	char address[18];
@@ -107,9 +107,10 @@ struct ble_dev {
 	int rssi;		/* 0: not seen in this scan */
 	int connected, paired;
 	const struct ble_profile *profile;	/* from the services it advertises, or NULL */
+	char from[18];		/* the adapter that heard it, in a scan without bluetoothd; else empty */
 };
 
-/* Scan for SECONDS and list the LE devices seen: those with a serial service, or with ALL each one. */
+/* Scan for SECONDS and list the LE devices seen: those with a serial service, or with ALL each one. -1: said why. */
 int ble_scan(const char *adapter, int seconds, int all, struct ble_dev *devs, int max);
 /* A device by name (exact, or a unique part of 3+ characters): 0, -1 not found, -2 said why. */
 int ble_find(const char *adapter, const char *who, int seconds, struct ble_dev *out);
