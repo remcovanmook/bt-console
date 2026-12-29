@@ -631,10 +631,19 @@ void share_disconnect(int index, const char *addr, enum bearer b)
 
 /* ---- a scan, for "btconsole scan" and for connecting by name (nearby.c) ---- */
 
-struct bts_item *share_scan_start(const char *adapter, void (*found)(struct bts_item *item, const struct bts_found *f, void *ud),
-				  void *ud, char *why, size_t len)
+static void (*scan_gone)(void *ud);
+
+static void on_scan(struct bts_item *item, enum bts_item_state state, void *user)
 {
-	struct bts_spec spec = { .kind = BTS_SCAN, .scan = { .active = 1, .found = found }, .user = ud };
+	if (state == BTS_ITEM_DOWN)
+		scan_gone(user);
+}
+
+struct bts_item *share_scan_start(const char *adapter, void (*found)(struct bts_item *item, const struct bts_found *f, void *ud),
+				  void (*gone)(void *ud), void *ud, char *why, size_t len)
+{
+	struct bts_spec spec = { .kind = BTS_SCAN, .scan = { .active = 1, .repeat_ms = 1000, .found = found },
+				 .notice = on_scan, .user = ud };
 	struct bts_item *it;
 	char index[16];
 
@@ -647,6 +656,7 @@ struct bts_item *share_scan_start(const char *adapter, void (*found)(struct bts_
 		snprintf(why, len, "it uses %s (%s), not %s", index, own_addr_str, adapter);
 		return NULL;
 	}
+	scan_gone = gone;
 	it = bts_add(bt, &spec);
 	if (!it) {
 		snprintf(why, len, "%s", bts_why());

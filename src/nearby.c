@@ -97,7 +97,7 @@ failed:
 struct direct {
 	nearby_fn found;
 	void *ud;
-	int stop;
+	int stop, gone;
 };
 
 static void on_found(struct bts_item *item, const struct bts_found *f, void *user)
@@ -108,11 +108,18 @@ static void on_found(struct bts_item *item, const struct bts_found *f, void *use
 		d->stop = d->found(d->ud, f->address, f->random, f->rssi, f->data, f->data_len);
 }
 
-/* 0, or -1 with errno and bts_why(). */
+static void on_state(struct bts_item *item, enum bts_item_state state, void *user)
+{
+	struct direct *d = user;
+
+	d->gone |= state == BTS_ITEM_DOWN;
+}
+
+/* 0, or -1 with errno and bts_why(); ENETDOWN: the adapter went away. */
 static int by_btshare(const char *adapter, int seconds, nearby_fn found, void *ud, char from[18])
 {
 	struct direct d = { .found = found, .ud = ud };
-	struct bts_spec spec = { .kind = BTS_SCAN, .scan = { .active = 1, .found = on_found }, .user = &d };
+	struct bts_spec spec = { .kind = BTS_SCAN, .scan = { .active = 1, .found = on_found }, .notice = on_state, .user = &d };
 	char name[32];
 	struct bts_config c = { .name = name, .adapter = adapter };
 	long long end, left;
@@ -129,13 +136,17 @@ static int by_btshare(const char *adapter, int seconds, nearby_fn found, void *u
 	if (!it)
 		r = -1;
 	end = now_ms() + seconds * 1000LL;
-	while (!r && !d.stop && (left = end - now_ms()) > 0) {
+	while (!r && !d.stop && !d.gone && (left = end - now_ms()) > 0) {
 		struct pollfd p = { .fd = bts_fd(b), .events = POLLIN };
 
 		if (poll(&p, 1, (int)left) > 0)
 			r = bts_dispatch(b);
 	}
 	e = errno;
+	if (d.gone) {
+		r = -1;
+		e = ENETDOWN;
+	}
 	bts_leave(b);
 	errno = e;
 	return r;
@@ -159,6 +170,8 @@ int nearby_scan(const char *adapter, int seconds, nearby_fn found, void *ud, cha
 	if (errno == EPERM)
 		fprintf(stderr, "btconsole: no scan: without bluetoothd that needs root (sudo)%s\n",
 			absent ? "" : ", or a user in btconsole serve's --control-group");
+	else if (errno == ENETDOWN)
+		fprintf(stderr, "btconsole: no scan: the adapter went away, or was switched off\n");
 	else
 		fprintf(stderr, "btconsole: no scan: %s%s%s\n", bts_why(), absent ? "" : "; ", absent ? "" : why);
 	return -1;

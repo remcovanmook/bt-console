@@ -33,12 +33,14 @@ void share_name(const char *addr, const char *name);
 void share_disconnect(int index, const char *addr, enum bearer b);
 /*
  * An LE scan for a client of the control socket: FOUND gets each device heard, until the scan is
- * stopped. ADAPTER: the one it wants (hciN or an address; NULL: any). NULL and why if it can't.
+ * stopped, and again every second or so. GONE, when the adapter goes away or is switched off
+ * meanwhile (it may stop the scan). ADAPTER: the one it wants (hciN or an address; NULL: any).
+ * NULL and why if it can't.
  */
 struct bts_item;
 struct bts_found;
 struct bts_item *share_scan_start(const char *adapter, void (*found)(struct bts_item *item, const struct bts_found *f, void *ud),
-				  void *ud, char *why, size_t len);
+				  void (*gone)(void *ud), void *ud, char *why, size_t len);
 void share_scan_stop(struct bts_item *scan);
 
 #endif
