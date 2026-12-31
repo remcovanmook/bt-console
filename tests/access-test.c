@@ -148,7 +148,7 @@ int main(void)
 	 * with what it asks of the link. A device's first line doesn't speak for its other users.
 	 */
 	{
-		struct link_info legacy = { 0, 1, 0, 0, 16 }, sc = { 0, 1, 1, 0, 16 }, best = { 1, 1, 1, 1, 16 };
+		struct link_info legacy = { 0, 1, 0, 0, 16, -1 }, sc = { 0, 1, 1, 0, 16, -1 }, best = { 1, 1, 1, 1, 16, -1 };
 
 		CHECK(access_console(path, "AA:BB:CC:DD:EE:10", "remco", &legacy, &r) == -1 && strstr(r.why, "Secure Connections"),
 		      "10: remco's line has sc: not over a legacy link (%s)", r.why);
@@ -183,7 +183,7 @@ int main(void)
 
 	/* a "-" for the device refuses it, beside other lines of its own and after a "*" line too */
 	{
-		struct link_info any = { 0, 1, 1, 1, 16 };
+		struct link_info any = { 0, 1, 1, 1, 16, -1 };
 
 		file("*                   *\n"
 		     "AA:BB:CC:DD:EE:30   remco\n"
@@ -204,7 +204,7 @@ int main(void)
 		CHECK(access_console(path, "AA:BB:CC:DD:EE:40", "kim", &any, &r) == 1, "40: kim, by the * line");
 		/* before a name: is there anyone its lines would let in over this link? */
 		{
-			struct link_info jw = { 0, 1, 1, 0, 16 };
+			struct link_info jw = { 0, 1, 1, 0, 16, -1 };
 			char why[160];
 
 			CHECK(!access_console_any(path, "AA:BB:CC:DD:EE:41", &jw, why, sizeof(why)) && strstr(why, "authenticated"),

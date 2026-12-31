@@ -22,10 +22,11 @@ static const char *tri(int v) { return v < 0 ? "?" : v ? "yes" : "no"; }
 
 void link_format(const struct link_info *li, char *out, size_t len)
 {
-	snprintf(out, len, "link=%s encryption=%s keysize=%d mitm=%s",
+	snprintf(out, len, "link=%s encryption=%s keysize=%d mitm=%s%s",
 		 li->le < 0 ? "?" : li->le ? "le" : "classic",
 		 li->encrypted == 0 ? "none" : li->sc == 1 ? "sc" : li->sc == 0 ? "legacy" : li->encrypted == 1 ? "yes" : "?",
-		 li->keysize, tri(li->mitm));
+		 li->keysize, tri(li->mitm),
+		 li->le != 0 || li->cipher < 0 ? "" : li->cipher == CIPHER_E0 ? " cipher=e0" : " cipher=aes-ccm");
 }
 
 static const char *field(const char *s, const char *key)
@@ -56,6 +57,8 @@ void link_parse(const char *s, struct link_info *li)
 		li->keysize = atoi(v);
 	if ((v = field(s, "mitm")))
 		li->mitm = !strncmp(v, "yes", 3) ? 1 : !strncmp(v, "no", 2) ? 0 : -1;
+	if ((v = field(s, "cipher")))
+		li->cipher = !strncmp(v, "e0", 2) ? CIPHER_E0 : !strncmp(v, "aes-ccm", 7) ? CIPHER_CCM : -1;
 }
 
 void link_ping_line(const char *pong, const struct link_info *local)
@@ -82,6 +85,10 @@ void link_merge(struct link_info *ours, const struct link_info *theirs)
 		ours->encrypted = ours->encrypted == 0 ? 0 : theirs->encrypted;
 	if (ours->sc < 0)
 		ours->sc = theirs->sc;
+	if (ours->cipher < 0)
+		ours->cipher = theirs->cipher;
+	if (ours->le == 0 && ours->cipher == CIPHER_E0)	/* whatever the far end makes of the key */
+		ours->sc = 0;
 	if (ours->mitm < 0)
 		ours->mitm = theirs->mitm;
 	if (theirs->keysize && (!ours->keysize || theirs->keysize < ours->keysize))
@@ -107,6 +114,14 @@ int link_verdict(const struct link_info *li, char *what, size_t wlen, char *why,
 			 "doesn't say (a btconsole server does). Assume it isn't: don't type a "
 			 "password you use anywhere else.");
 		return LINK_UNSURE;
+	}
+	if (li->le == 0 && li->cipher == CIPHER_E0) {
+		snprintf(what, wlen, "encrypted, but only with E0%s", key);
+		snprintf(why, ylen, "This link is encrypted with E0, the old cipher of classic Bluetooth, which is weak. Either the "
+			 "devices paired without Secure Connections (remove the pairing on both sides and pair again), or "
+			 "one of the two adapters can't do better over classic Bluetooth: then use Bluetooth LE "
+			 "(--no-rfcomm).");
+		return LINK_WEAK;
 	}
 	if (li->sc == 0) {
 		snprintf(what, wlen, "encrypted, but paired the legacy way%s", key);

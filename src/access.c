@@ -518,7 +518,11 @@ int access_link_ok(const struct access_rule *r, const struct link_info *li, char
 {
 	if (r->sc && li->sc != 1) {
 		snprintf(why, len, "it needs a Secure Connections pairing, and this link %s",
-			 li->sc == 0 ? "was paired the legacy way" : "doesn't say how it was paired");
+			 li->le == 0 && li->cipher == CIPHER_E0 ? "is encrypted with E0 (a legacy pairing, or an adapter that has no "
+			 "Secure Connections over classic; LE may do)" :
+			 li->sc == 0 ? "was paired the legacy way" :
+			 li->le == 0 && li->encrypted == 1 && li->cipher < 0 ? "was there before btconsole could see its cipher: "
+			 "let it close and connect again" : "doesn't say how it was paired");
 		return 0;
 	}
 	if (r->mitm && li->mitm != 1) {

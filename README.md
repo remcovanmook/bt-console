@@ -291,9 +291,11 @@ Two more things matter:
 - **Key size:** 16 bytes is normal. A shorter key can be forced on a link by someone in range (the KNOB attack) and broken.
 - **Just Works:** the box has no screen to confirm a code on, so its pairing is never authenticated. That protects against listeners, but not against an attacker who interferes actively *while you pair* (see above). Pairing mode keeps that window short.
 
+**Classic needs an adapter that can do it, on both sides.** Many adapters have Secure Connections over Low Energy only, USB dongles among them. A classic link with such an adapter is encrypted with E0, also when the devices paired with Secure Connections over Low Energy. The report then says that the link has only E0, and pairing again doesn't help: use Low Energy (`--no-rfcomm`).
+
 btconsole and bluetoothd turn Secure Connections on. A device that paired the legacy way stays that way until it pairs again: remove it on both sides (`btconsole devices remove NAME`, and "Forget" on the other device), open pairing mode and pair once more.
 
-**The client tells you.** The server knows how each device paired, from the keys it stored, and reports it at the start of each session and in `ping`. The client adds what it can see itself. With `-v`, a good link gets one line:
+**The client tells you.** The server knows how each device paired, from the keys it stored, and which cipher a classic link got, from its adapter. It reports that at the start of each session and in `ping`. The client adds what it can see itself. With `-v`, a good link gets one line:
 
 ```
 [btconsole] link encrypted: Secure Connections, 16-byte key, Just Works pairing
@@ -382,7 +384,7 @@ AB:CD:EF:01:23:45   kim,ops
   - `*,!root`: anyone but those;
   - `-`: nothing for this device, wherever its line stands: beside other lines for it, or after a `*` line. (For the device `*` it is a line like any other: the first `*` line that allows a user does.)
 - **options:**
-  - `sc`: only over a link paired with Secure Connections;
+  - `sc`: only over a link with Secure Connections: paired that way, and over Classic also encrypted with AES-CCM rather than E0. A classic link that was already up when btconsole started is refused until it has reconnected, because the adapter says only once which cipher a link has;
   - `mitm`: only over a link whose pairing was authenticated (a passkey or a comparison, not Just Works). Both count for the users of their own line, also where the device has other lines and the name is typed at the prompt;
   - `key`: these users log in with a [key](#keys) only, never a password, on the console and for forwarding. Not with `*` or `nopasswd`;
   - `nopasswd`: no password: the device is logged in as its one user straight away (`login -f`, as a getty's autologin). Only with a single user name. The device is then the only key, so keep it to devices you'd trust with that account unlocked, and consider `sc` with it;
