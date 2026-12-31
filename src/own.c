@@ -28,6 +28,8 @@
 
 #include "enrol.h"
 #include "ev.h"
+#include "given.h"
+#include "givenkeys.h"
 #include "link.h"
 #include "own.h"
 #include "peers.h"
@@ -272,6 +274,27 @@ static void load_device(const char *peer)
 		set_addr(irks[n_irk++].addr, peer, type);
 }
 
+/* Keys that devices were given for as long as they are connected (given.c): in no file. */
+static struct { char peer[18]; int is_static; uint8_t le[16]; } lent[16];
+
+static void load_lent(void)
+{
+	size_t i;
+
+	for (i = 0; i < sizeof(lent) / sizeof(lent[0]); i++) {
+		struct ltk *k = &ltks[n_ltk];
+
+		if (!lent[i].peer[0] || n_ltk >= max_ltk)
+			continue;
+		memset(k, 0, sizeof(*k));
+		set_addr(k->addr, lent[i].peer, lent[i].is_static ? BDADDR_LE_RANDOM : BDADDR_LE_PUBLIC);
+		k->type = 3;		/* Secure Connections, authenticated */
+		k->enc_size = 16;
+		memcpy(k->val, lent[i].le, 16);
+		n_ltk++;
+	}
+}
+
 static void load_keys(void)
 {
 	char dir[512];
@@ -279,6 +302,7 @@ static void load_keys(void)
 	DIR *d;
 
 	n_lk = n_ltk = n_irk = more_ltk = 0;
+	load_lent();
 	snprintf(dir, sizeof(dir), "%s/%s", storage, adapter_str);
 	d = opendir(dir);
 	if (!d)
@@ -1228,8 +1252,42 @@ void own_info_set_num(const char *peer, const char *group, const char *key, unsi
 	info_set_num(peer, group, key, v);
 }
 
+int own_set_key(const char *peer, int is_static, const uint8_t *le, int store, char *why, size_t len)
+{
+	size_t i, at = sizeof(lent) / sizeof(lent[0]);
+	struct lk_addr a;
+	const char *y;
+
+	for (i = 0; i < sizeof(lent) / sizeof(lent[0]); i++) {
+		if (!strcasecmp(lent[i].peer, peer))
+			explicit_bzero(&lent[i], sizeof(lent[i]));
+		if (!lent[i].peer[0] && at == sizeof(lent) / sizeof(lent[0]))
+			at = i;
+	}
+	if (le && store) {
+		if (lk_addr_parse(peer, &a, &y) < 0)
+			return snprintf(why, len, "%s", y), -1;
+		a.is_static = (uint8_t)is_static;
+		if (gk_write_info(storage, adapter_str, &a, le) < 0)
+			return snprintf(why, len, "its key file: %s", strerror(errno)), -1;
+	} else if (le) {
+		if (at == sizeof(lent) / sizeof(lent[0]))
+			return snprintf(why, len, "too many devices"), -1;
+		snprintf(lent[at].peer, sizeof(lent[at].peer), "%s", peer);
+		lent[at].is_static = is_static;
+		memcpy(lent[at].le, le, 16);
+	}
+	if (mgmt < 0 || gone)
+		return 0;	/* loaded when the adapter is back */
+	load_keys();
+	keys_to_kernel();
+	return 0;
+}
+
 int own_has_keys(const char *peer, int type)
 {
+	if (type && given_admit(peer) == 0)
+		return 0;
 	return !bond_blocked(peer) && has_keys(peer, type);
 }
 

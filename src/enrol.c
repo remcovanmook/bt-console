@@ -276,12 +276,13 @@ int enrol_session(int sk, const char *peer)
 
 static void tries_path(char *out, size_t len, const char *kind, const char *peer)
 {
-	char addr[18];
+	char addr[40];
 	size_t i;
 
-	/* an address, as the kernel wrote it; nothing else gets into a file name */
-	for (i = 0; i < 17 && peer[i]; i++)
-		addr[i] = isxdigit((unsigned char)peer[i]) ? peer[i] : '-';
+	/* an address, as the kernel wrote it, or "@" and a given key's name; nothing else gets into a file name */
+	for (i = 0; i < sizeof(addr) - 1 && peer[i]; i++)
+		addr[i] = isxdigit((unsigned char)peer[i]) || (peer[0] == '@' && (isalnum((unsigned char)peer[i]) || strchr("@._", peer[i]))) ?
+			  peer[i] : '-';
 	addr[i] = 0;
 	snprintf(out, len, TRIES_DIR "/%s.%s", kind, addr);
 }

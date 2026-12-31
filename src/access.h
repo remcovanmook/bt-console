@@ -22,6 +22,7 @@ struct access_rule {
 	int deny;		/* users "-" */
 	int prompt;		/* users other than "*": btconsole asks the name, login(1) the password */
 	int sc, mitm;		/* the link must be Secure Connections / authenticated pairing */
+	int given;		/* its key must be one that was given, not made in a pairing */
 	int nopasswd;		/* the one user, logged in without a password (login -f) */
 	int key;		/* key: its users log in with a key only, never a password */
 	int noconsole;		/* noconsole: forwards only */
@@ -35,7 +36,16 @@ struct access_rule {
 };
 
 /*
- * The console line for PEER (an address) in FILE, and USER, the user it logs in as; NULL: not known
+ * Who a device is to the list, for each PEER below: its address ("AA:BB:CC:DD:EE:FF"); over a link with a
+ * given key (LI) also that key's name: "ADDRESS@NAME". With a key for any client the address proves
+ * nothing, as everyone who has the key can take any address: then "ADDRESS@NAME*", and a line for the
+ * address counts only when it refuses.
+ */
+#define ACCESS_WHO	56
+void access_who(char out[ACCESS_WHO], const char *address, const struct link_info *li);
+
+/*
+ * The console line for PEER in FILE, and USER, the user it logs in as; NULL: not known
  * yet (the device's first line with a console). 1: let in (R says how; R->nlines > 1: the device
  * has other lines, so ask the name and look again with it), 0: refused (R->why says why).
  */
@@ -100,7 +110,7 @@ int access_valid_user(const char *s);
  * btconsole devices: change the file. Sets PEER's line for exactly USERS (added, or replacing the
  * one with that users field); USERS "-" replaces all its lines. OPTIONS as in the file ("sc",
  * "command=..."). PEER "*": the lines for every other device. 0, or -1 with errno / a message on
- * stderr.
+ * stderr. Here and in access_unset() PEER can also be "@NAME": the lines for a given key.
  */
 int access_set(const char *file, const char *peer, const char *users, const char *options);
 int access_unset(const char *file, const char *peer);	/* all its lines; 1: removed, 0: had none */

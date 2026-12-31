@@ -27,6 +27,8 @@ extern int own_ll_privacy;
 
 /* One value of a device's info file, or -1; set one. */
 int own_info_get(const char *peer, const char *group, const char *key, char *out, size_t len);
+/* An LE key that PEER was given (given.c): in its file (STORE), or until it is taken back (LE NULL). 0, or -1 and why. */
+int own_set_key(const char *peer, int is_static, const uint8_t *le, int store, char *why, size_t len);
 void own_info_set_num(const char *peer, const char *group, const char *key, unsigned long long v);
 /* Are there keys for this device, from a classic pairing (type 0) or an LE one (1)? */
 int own_has_keys(const char *peer, int type);

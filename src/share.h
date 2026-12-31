@@ -19,6 +19,13 @@ int share_has_keys(const char *peer, int le);
 /* May it in as a paired device: it has a key, and one that this daemon's pairing mode let in. */
 int share_bonded(const char *peer, int le);
 const char *share_storage(const char *peer);
+/*
+ * An LE key that PEER was given (given.c): in btshare's directory (STORE), or until it is taken back (LE NULL)
+ * or the daemon ends. 0, or -1 and why.
+ */
+int share_set_key(const char *peer, int is_static, const uint8_t *le, int store, char *why, size_t len);
+/* The same from a program that isn't the daemon, where none runs: joins ADAPTER, stores, and leaves. LE NULL: the key goes. */
+int share_store_alone(const char *adapter, const char *peer, int is_static, const uint8_t le[16], char *why, size_t len);
 /* The console's advertisement, GATT service and Serial Port record. */
 void share_advertise(void);
 void share_service_on(unsigned with_psm);

@@ -55,6 +55,8 @@ int forward_parse(const char *s, struct forward_spec *f);
 int forward_parse_reverse(const char *s, struct forward_spec *f);
 /* What -R asks the box for, once the control channel is up (before forward_connect). */
 void forward_reverse(const struct forward_spec *f, int n);
+/* The BT_SECURITY_* level its channels ask for: MEDIUM unless this is called. */
+void forward_security(int level);
 
 /*
  * Listen on 127.0.0.1 for each of the N specs; a LOCAL of 0 becomes the port the kernel picked.

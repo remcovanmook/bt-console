@@ -29,6 +29,7 @@
 #include "daemon.h"
 #include "forward.h"
 #include "ev.h"
+#include "given.h"
 #include "kmsg.h"
 #include "links.h"
 #include "share.h"
@@ -725,6 +726,7 @@ int daemon_reload(say_fn say, void *ud)
 		own_reload();
 	if (backend == BACKEND_SHARE && (opt.le_int_min != old.le_int_min || opt.le_int_max != old.le_int_max))
 		share_reload();
+	changes += given_reload(say, ud);
 	if (!changes)
 		say(ud, "no changes");
 	return 0;
@@ -947,6 +949,7 @@ int serve_main(int argc, char **argv)
 	watch_backend();
 	if (backend == BACKEND_BLUETOOTHD && bluez_start() < 0)
 		return 1;
+	given_start();
 	if (!opt.rfcomm && !opt.ble)
 		logmsg("no transport to offer the console on (--no-rfcomm, --no-ble)");
 	if (rfcomm_start() < 0)

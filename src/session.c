@@ -58,6 +58,13 @@ char **default_command(void)
 	return NULL;
 }
 
+/*
+ * Who the client is to the access list (access_who()), and to the count of wrong passwords: its address, or,
+ * where its key is for any client and it can take any address, that key. This process is one session.
+ */
+static char acl_who[ACCESS_WHO], tries_who[40];
+static int given_key;	/* its link's key was given to both sides: no enrolment passkey is asked */
+
 /* ---- one console session: getty on a pty, relayed to the RFCOMM socket ---- */
 
 static const char *const login_paths[] = { "/bin/login", "/usr/bin/login", "/sbin/login" };
@@ -151,8 +158,8 @@ static void __attribute__((noreturn)) password_login(const char *peer, const cha
 	int tries, r;
 
 	cooked();
-	if (tries_wait("password", peer)) {
-		dprintf(logfd, "%s: too many wrong passwords: none is looked at for %ld s\n", peer, tries_wait("password", peer));
+	if (tries_wait("password", tries_who)) {
+		dprintf(logfd, "%s: too many wrong passwords: none is looked at for %ld s\n", peer, tries_wait("password", tries_who));
 		printf("\nToo many wrong passwords from this device: try again later.\n");
 		fflush(stdout);
 		sleep(1);
@@ -164,7 +171,7 @@ static void __attribute__((noreturn)) password_login(const char *peer, const cha
 		why[0] = 0;
 		/* again, now that there is one to check: another session of the device may have used
 		 * up the tries while this one sat at its prompt */
-		if (tries_wait("password", peer)) {
+		if (tries_wait("password", tries_who)) {
 			explicit_bzero(pw, sizeof(pw));
 			dprintf(logfd, "%s: too many wrong passwords meanwhile: this one isn't looked at\n", peer);
 			printf("Too many wrong passwords from this device: try again later.\n");
@@ -175,7 +182,7 @@ static void __attribute__((noreturn)) password_login(const char *peer, const cha
 		r = name ? passwd_check(name, pw, why, sizeof(why)) : 0;
 		explicit_bzero(pw, sizeof(pw));
 		if (r == 1) {
-			tries_right("password", peer, name);
+			tries_right("password", tries_who, name);
 			dprintf(logfd, "%s: logged in as %s with the password\n", peer, name);
 			login_env();
 			execl(login, "login", "-p", "-f", name, (char *)NULL);
@@ -191,12 +198,12 @@ static void __attribute__((noreturn)) password_login(const char *peer, const cha
 			_exit(0);
 		}
 		/* before the delay: hanging up early doesn't save the count */
-		if (tries_wrong("password", peer, name ? name : "-") < 0)
+		if (tries_wrong("password", tries_who, name ? name : "-") < 0)
 			dprintf(logfd, "%s: the count of wrong passwords can't be kept (%s): no limit on them\n", peer, strerror(errno));
 		sleep(3);
 		printf("Login incorrect\n");
 		fflush(stdout);
-		if (tries_wait("password", peer))
+		if (tries_wait("password", tries_who))
 			break;	/* a name that isn't allowed goes round as an allowed one does: three prompts */
 	}
 	_exit(0);
@@ -261,7 +268,7 @@ static void login_as(const struct access_rule *r, const char *peer, const struct
 			 */
 			if (!access_valid_user(name))
 				dprintf(logfd, "%s: not a user name: refused\n", peer);
-			else if (access_console(ACCESS_FILE, peer, name, li, &ur) <= 0)
+			else if (access_console(ACCESS_FILE, acl_who, name, li, &ur) <= 0)
 				dprintf(logfd, "%s: user %s: %s\n", peer, name, ur.why);
 			else if (!ur.key && !ur.command[0])
 				break;
@@ -525,10 +532,10 @@ static int ping_check(int sk, const char *peer, const char *link, int sessions, 
 
 pong:
 	gethostname(host, sizeof(host) - 1);
-	if (enrol_required() && !enrol_check(peer)) {
+	if (enrol_required() && !given_key && !enrol_check(peer)) {
 		/* paired, but hasn't entered the enrolment passkey: no more than its name */
 		len = snprintf(msg, sizeof(msg), "\r\nbtconsole-pong host=%s enrolled=no %s\r\n", host, link ? link : "");
-	} else if (!access_lookup(ACCESS_FILE, peer, NULL, &refused) && !refused.noconsole) {
+	} else if (!access_lookup(ACCESS_FILE, acl_who, NULL, &refused) && !refused.noconsole) {
 		/* nor a device the access list refuses or doesn't have, or when the list can't be read */
 		len = snprintf(msg, sizeof(msg), "\r\nbtconsole-pong host=%s access=no %s\r\n", host, link ? link : "");
 	} else {
@@ -658,7 +665,7 @@ static void key_login(int sk, const char *peer, const char *box, const char *fir
 		r = 0;
 	}
 	while (r == 1) {
-		ok = access_console(ACCESS_FILE, peer, a.user, li, &ur) > 0;
+		ok = access_console(ACCESS_FILE, acl_who, a.user, li, &ur) > 0;
 		if (!ok)
 			snprintf(why, sizeof(why), "%s", ur.why);
 		else if (ur.command[0] && !(ok = 0))
@@ -719,7 +726,7 @@ fallback:
 	 * in anyone on a computer with several users. A client from before 0.7.2 has no token, and
 	 * logs in here as if it forwarded nothing.
 	 */
-	if (a.user[0] && access_console(ACCESS_FILE, peer, a.user, li, &ur) > 0 && !ur.command[0]) {
+	if (a.user[0] && access_console(ACCESS_FILE, acl_who, a.user, li, &ur) > 0 && !ur.command[0]) {
 		long long start = now_ms(), token_since = 0;
 
 		for (;;) {
@@ -758,7 +765,7 @@ fallback:
 	}
 	if (!a.explicit)
 		return;		/* no user named: the name prompt, as before */
-	ok = access_console(ACCESS_FILE, peer, a.user, li, &ur);
+	ok = access_console(ACCESS_FILE, acl_who, a.user, li, &ur);
 	if (ok <= 0)
 		deny(sk, peer, ur.why, ok ? "This console needs a better pairing from this device." : "Login incorrect.");
 	if (ur.key) {
@@ -1048,6 +1055,14 @@ void session(int sk, const char *peer, const char *box, const char *link, char *
 	sigaddset(&sigs, SIGINT);
 	sigprocmask(SIG_UNBLOCK, &sigs, NULL);
 
+	if (link)
+		link_parse(link, &li);
+	if (given_facts && link)
+		given_facts(&li, box, peer);	/* the key's name, which the report doesn't say */
+	access_who(acl_who, peer, &li);
+	snprintf(tries_who, sizeof(tries_who), "%s%s", li.anyclient ? "@" : "", li.anyclient ? li.key : peer);
+	given_key = li.given == 1;
+
 	if (ping_check(sk, peer, link, sessions, pre, sizeof(pre), &npre, &replay, auth, sizeof(auth))) {
 		shutdown(sk, SHUT_RDWR);
 		_exit(0);
@@ -1065,9 +1080,7 @@ void session(int sk, const char *peer, const char *box, const char *link, char *
 	}
 
 	/* The access list: may this device have a console, and which (access.c)? */
-	if (link)
-		link_parse(link, &li);
-	if (access_lookup(ACCESS_FILE, peer, NULL, &rule)) {
+	if (access_lookup(ACCESS_FILE, acl_who, NULL, &rule)) {
 		char why[160];
 
 		/*
@@ -1076,7 +1089,7 @@ void session(int sk, const char *peer, const char *box, const char *link, char *
 		 * (access_console()): this first line is only one of them.
 		 */
 		named = rule.nlines > 1 && !rule.command[0] && command == default_command() && find_login();
-		if (!(named ? access_console_any(ACCESS_FILE, peer, &li, why, sizeof(why)) : access_link_ok(&rule, &li, why, sizeof(why))))
+		if (!(named ? access_console_any(ACCESS_FILE, acl_who, &li, why, sizeof(why)) : access_link_ok(&rule, &li, why, sizeof(why))))
 			deny(sk, peer, why, "This console needs a better pairing from this device.");
 		if (rule.command[0]) {
 			split_command(rule.command, own_argv, sizeof(own_argv) / sizeof(own_argv[0]));
@@ -1102,7 +1115,7 @@ void session(int sk, const char *peer, const char *box, const char *link, char *
 	}
 
 	/* With an enrolment passkey set, a paired device enters it once before its first login. */
-	if (enrol_required() && !enrol_check(peer)) {
+	if (enrol_required() && !given_key && !enrol_check(peer)) {
 		npre = 0;		/* the client's wake-up CR; the prompt would skip it anyway */
 		if (enrol_session(sk, peer) < 0) {
 			shutdown(sk, SHUT_RDWR);

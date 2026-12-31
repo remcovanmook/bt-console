@@ -50,6 +50,7 @@
 #define ATT_DEFAULT_MTU		23
 #define ATT_MAX_MTU		517
 #define ATT_TIMEOUT_MS		30000	/* a transaction's, by the specification */
+#define ATT_HELLO_MS		2000	/* gatt_hello()'s: answered within a few connection intervals, or lost */
 
 #define PROP_READ		0x02
 #define PROP_WRITE_NO_RSP	0x04
@@ -154,10 +155,12 @@ const struct ble_profile *ble_profile_for_service(const char *uuid)
 
 /* ---- the channel ---- */
 
+int gatt_security = BT_SECURITY_MEDIUM;
+
 int ble_connect_start(const bdaddr_t *src, const char *dst, int random, unsigned psm)
 {
 	const char *test = getenv(psm ? "BTCONSOLE_COC_SOCKET" : "BTCONSOLE_ATT_SOCKET");
-	struct bt_security sec = { .level = psm ? BT_SECURITY_MEDIUM : BT_SECURITY_LOW };
+	struct bt_security sec = { .level = (uint8_t)(psm ? gatt_security : BT_SECURITY_LOW) };
 	int type = psm ? SOCK_STREAM : SOCK_SEQPACKET;
 	struct sockaddr_l2 a;
 	int fd, e;
@@ -218,12 +221,12 @@ int gatt_encrypted(const struct gatt *g)
 	struct bt_security sec = { 0 };
 	socklen_t len = sizeof(sec);
 
-	return getsockopt(g->fd, SOL_BLUETOOTH, BT_SECURITY, &sec, &len) == 0 && sec.level >= BT_SECURITY_MEDIUM;
+	return getsockopt(g->fd, SOL_BLUETOOTH, BT_SECURITY, &sec, &len) == 0 && sec.level >= gatt_security;
 }
 
 int gatt_encrypt(struct gatt *g)
 {
-	struct bt_security sec = { .level = BT_SECURITY_MEDIUM };
+	struct bt_security sec = { .level = (uint8_t)gatt_security };
 	struct pollfd p = { .fd = g->fd, .events = POLLOUT };
 
 	/* The kernel encrypts with the stored key, or pairs first. */
@@ -319,9 +322,9 @@ static size_t att_other(struct gatt *g, const uint8_t *pdu, size_t n)
  * Send a request and wait for its response. Returns the response's length; 0 for an ATT error
  * response (its code in g->att_error); -1 when the link is gone or nothing came (g->err).
  */
-static int att_req(struct gatt *g, const uint8_t *req, size_t len, uint8_t *rsp, size_t max)
+static int att_req_for(struct gatt *g, const uint8_t *req, size_t len, uint8_t *rsp, size_t max, int ms)
 {
-	long long end = now_ms() + ATT_TIMEOUT_MS;
+	long long end = now_ms() + ms;
 
 	g->att_error = 0;
 	if (att_write(g, req, len) < 0) {
@@ -336,7 +339,7 @@ static int att_req(struct gatt *g, const uint8_t *req, size_t len, uint8_t *rsp,
 		size_t off;
 
 		if (left <= 0 || poll(&p, 1, left) == 0) {
-			set_err(g, "no answer from the device within %d s", ATT_TIMEOUT_MS / 1000);
+			set_err(g, "no answer from the device within %d s", ms / 1000);
 			return -1;
 		}
 		n = recv(g->fd, pdu, sizeof(pdu), MSG_DONTWAIT);
@@ -360,6 +363,11 @@ static int att_req(struct gatt *g, const uint8_t *req, size_t len, uint8_t *rsp,
 		if (off)
 			queue(g, pdu + off, n - off);
 	}
+}
+
+static int att_req(struct gatt *g, const uint8_t *req, size_t len, uint8_t *rsp, size_t max)
+{
+	return att_req_for(g, req, len, rsp, max, ATT_TIMEOUT_MS);
 }
 
 static const char *att_error_text(int code)
@@ -651,28 +659,42 @@ static int use(struct gatt *g, const struct svc *s, const struct chr *c, int n, 
 	return 0;
 }
 
-int gatt_setup(struct gatt *g, const struct gatt_want *want)
+static int exchange_mtu(struct gatt *g, int ms)
 {
 	uint8_t req[3] = { ATT_MTU_REQ, ATT_MAX_MTU & 0xff, ATT_MAX_MTU >> 8 }, rsp[8];
+	int len;
+
+	if (g->mtu)		/* once a connection: a second time round (no L2CAP channel after all) keeps it */
+		return 0;
+	g->mtu = ATT_DEFAULT_MTU;
+	len = att_req_for(g, req, sizeof(req), rsp, sizeof(rsp), ms);
+	if (len < 0)
+		return -1;
+	if (len >= 3 && get16(rsp + 1) >= ATT_DEFAULT_MTU)
+		g->mtu = get16(rsp + 1) < ATT_MAX_MTU ? get16(rsp + 1) : ATT_MAX_MTU;
+	return 0;
+}
+
+int gatt_hello(struct gatt *g)
+{
+	return exchange_mtu(g, ATT_HELLO_MS);
+}
+
+int gatt_setup(struct gatt *g, const struct gatt_want *want)
+{
 	struct svc svcs[MAX_SERVICES];
 	struct chr chrs[MAX_CHARS];
 	const struct chr *w, *nt;
 	const struct svc *s;
 	char list[sizeof(g->err)] = "", u[37];
-	int n, nc, len, i;
+	int n, nc, i;
 	size_t k;
 
 	g->qlen = 0;
 	g->write_handle = g->notify_handle = 0;
 
-	if (!g->mtu) {		/* once a connection: a second time round (no L2CAP channel after all) keeps it */
-		g->mtu = ATT_DEFAULT_MTU;
-		len = att_req(g, req, sizeof(req), rsp, sizeof(rsp));
-		if (len < 0)
-			return -1;
-		if (len >= 3 && get16(rsp + 1) >= ATT_DEFAULT_MTU)
-			g->mtu = get16(rsp + 1) < ATT_MAX_MTU ? get16(rsp + 1) : ATT_MAX_MTU;
-	}
+	if (exchange_mtu(g, ATT_TIMEOUT_MS) < 0)
+		return -1;
 
 	n = find_services(g, svcs, MAX_SERVICES);
 	if (n < 0)

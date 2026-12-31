@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /* Which adapters: all, hciN, or an address (adapter.h). */
+#include <poll.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -55,4 +56,44 @@ int adapter_selected(const struct adapter_sel *a, uint16_t index)
 	if (!a->by_addr)
 		return index == a->index;
 	return index_address(index, &ba) == 0 && !bacmp(&ba, &a->addr);
+}
+
+int adapter_privacy(uint16_t index)
+{
+	struct { uint16_t op, index, len; } __attribute__((packed)) h = { htole16(0x0004), htole16(index), 0 };	/* Read Controller Info */
+	struct sockaddr_hci a = { .hci_family = AF_BLUETOOTH, .hci_dev = HCI_DEV_NONE, .hci_channel = HCI_CHANNEL_CONTROL };
+	int fd = socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC, BTPROTO_HCI), tries, r = -1;
+	uint8_t b[512];
+
+	if (fd < 0)
+		return -1;
+	if (bind(fd, (struct sockaddr *)&a, sizeof(a)) == 0 && write(fd, &h, sizeof(h)) == (ssize_t)sizeof(h))
+		for (tries = 0; tries < 50 && r < 0; tries++) {	/* other events come in between */
+			struct pollfd p = { .fd = fd, .events = POLLIN };
+			ssize_t n = poll(&p, 1, 1000) > 0 ? read(fd, b, sizeof(b)) : -1;
+
+			if (n < 0)
+				break;
+			/* Command Complete for it: opcode, status, address (6), version, manufacturer (2), supported (4), current (4) */
+			if (n < 6 + 3 + 17 || b[0] != 0x01 || b[1] || (b[2] | b[3] << 8) != index || b[6] != 0x04 || b[7])
+				continue;
+			if (b[8])
+				break;
+			r = (b[6 + 3 + 13 + 1] & 0x20) != 0;	/* bit 13: privacy */
+		}
+	close(fd);
+	return r;
+}
+
+int adapter_powered(uint16_t index)
+{
+	struct hci_dev_info di;
+	int fd = socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC, BTPROTO_HCI), r;
+
+	memset(&di, 0, sizeof(di));
+	di.dev_id = index;
+	r = fd < 0 ? -1 : ioctl(fd, HCIGETDEVINFO, &di);
+	if (fd >= 0)
+		close(fd);
+	return r == 0 && (di.flags & 1);	/* HCI_UP */
 }

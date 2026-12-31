@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include "ev.h"
+#include "given.h"
 #include "link.h"
 #include "own.h"
 #include "share.h"
@@ -74,6 +75,8 @@ int bonded_key(const bdaddr_t *local, const char *peer, int le)
 		return 0;
 	if (backend == BACKEND_SHARE)	/* the keys are btshare's to say */
 		return share_bonded(peer, le);
+	if (le && given_admit(peer) == 0)
+		return 0;
 	ba2str(local, la);
 	snprintf(path, sizeof(path), "%s/%s", opt.storage, la);
 	if (stat(path, &st) < 0)

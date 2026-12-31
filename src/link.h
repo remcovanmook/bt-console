@@ -10,6 +10,9 @@
  * On a classic link also cipher=e0 or cipher=aes-ccm, when the box saw which one it got. One with E0
  * says encryption=legacy, however the devices paired: a client that doesn't know cipher= warns too.
  *
+ * key=given says that the link's key was given to both sides (docs/LINK-KEYS.md), and doesn't come from
+ * a pairing.
+ *
  * addr= is the box's own address: a client that the system tells no address (macOS over LE) keeps
  * it with the box's entry, and signs no key login for another (clientauth.h).
  *
@@ -31,10 +34,14 @@ struct link_info {
 	int mitm;	/* the pairing was authenticated (a passkey or numeric comparison): 1; Just Works: 0 */
 	int keysize;	/* the encryption key's size in bytes; 0: not known */
 	int cipher;	/* a classic link's: CIPHER_E0, CIPHER_CCM, or -1: not known (LE has only AES-CCM) */
+	int given;	/* its key was given to both sides: 1; it was made in a pairing: 0; -1: not known */
+	/* on the box only, never in a report: */
+	int anyclient;	/* 1: that key is for any client: the device's address says nothing about who it is */
+	char key[33];	/* the given key's name */
 };
 
 enum { CIPHER_E0, CIPHER_CCM };
-#define LINK_UNKNOWN	{ -1, -1, -1, -1, 0, -1 }
+#define LINK_UNKNOWN	{ -1, -1, -1, -1, 0, -1, -1, 0, "" }
 
 /*
  * The key's type says how the devices paired, and not what a classic link is encrypted with: a
@@ -101,6 +108,12 @@ void link_local(int fd, struct link_info *li);
 void link_describe(char *out, size_t len, const char *storage, int dev, const bdaddr_t *local,
 		   const bdaddr_t *peer, int le, int fd);
 void link_add_addr(char *out, size_t len, const bdaddr_t *local);
+
+/*
+ * The daemon's (given.c; weak, for what is built without it): sets LI's given, key and anyclient for the link
+ * between the box's adapter LOCAL and the device PEER.
+ */
+void given_facts(struct link_info *li, const char *local, const char *peer) __attribute__((weak));
 
 #endif
 
