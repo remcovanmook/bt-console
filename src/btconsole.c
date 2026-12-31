@@ -811,6 +811,7 @@ static int race(const struct target *t, struct conn *c, int modes)
 	int first, won = -1, alive_rf;
 	long long second_at, now, head;
 
+	cipher_watch_all();	/* before there is a link: its cipher is said once (link.h) */
 	memset(c, 0, sizeof(*c));
 	memset(&r, 0, sizeof(r));
 	memset(&l, 0, sizeof(l));

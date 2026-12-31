@@ -27,3 +27,4 @@ release/
 /btclient/obj/
 /btclient/btshare-src/
 /tests/nearby-test
+/tests/link-test

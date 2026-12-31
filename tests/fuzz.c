@@ -403,6 +403,7 @@ void link_socket(int fd, struct link_info *li)
 #ifdef CTL_TEST
 	li->encrypted = 1;
 	li->sc = t_sc;
+	li->cipher = t_sc ? CIPHER_CCM : CIPHER_E0;
 	li->mitm = t_mitm;
 	li->keysize = 16;
 #endif
@@ -416,6 +417,10 @@ void link_keys(const char *storage, const bdaddr_t *local, const bdaddr_t *peer,
 void link_local(int fd, struct link_info *li)
 {
 	(void)fd; (void)li;
+}
+
+void cipher_watch_all(void)
+{
 }
 
 void link_add_addr(char *out, size_t len, const bdaddr_t *local)

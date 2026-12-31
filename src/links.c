@@ -17,6 +17,7 @@
 #include "bt.h"
 #include "daemon.h"
 #include "ev.h"
+#include "link.h"
 #include "links.h"
 #include "peers.h"
 #include "share.h"
@@ -155,9 +156,39 @@ static void le_interval(uint16_t index)
 	send_cmd(MGMT_OP_SET_DEF_SYSTEM_CONFIG, index, cp, sizeof(cp));
 }
 
+/* What its classic links are encrypted with, for the link report and the access list's sc (link.h). */
+static void on_cipher(int sock, short revents, void *ud)
+{
+	int index = (int)(intptr_t)ud;
+
+	(void)revents;
+	if (cipher_read(index) < 0) {	/* the adapter is gone */
+		ev_del(sock);
+		cipher_unwatch(index);
+	}
+}
+
+static void ciphers_stop(int index)
+{
+	int sock = cipher_watching(index);
+
+	if (sock < 0)
+		return;
+	ev_del(sock);
+	cipher_unwatch(index);
+}
+
 static void adapter_up(uint16_t index)
 {
-	int i;
+	int i, sock;
+
+	if (cipher_watching(index) < 0) {
+		sock = cipher_watch(index);
+		if (sock < 0 || ev_add(sock, POLLIN, on_cipher, (void *)(intptr_t)index) < 0) {
+			cipher_unwatch(index);
+			logmsg("hci%u: not told what its classic links are encrypted with: they don't count as Secure Connections", index);
+		}
+	}
 
 	for (i = 0; i < n_adapters && adapters[i] != index; i++)
 		;
@@ -209,6 +240,7 @@ static void on_mgmt(int sock, short revents, void *ud)
 			break;
 		case MGMT_EV_INDEX_REMOVED:
 			peers_adapter_gone(idx);	/* its links went with it */
+			ciphers_stop(idx);
 			for (k = 0; k < n_adapters; k++)
 				if (adapters[k] == idx)
 					adapters[k] = adapters[--n_adapters];
@@ -345,8 +377,12 @@ int links_start(void)
 
 void links_stop(void)
 {
+	int i;
+
 	if (fd < 0)
 		return;
+	for (i = 0; i < n_adapters; i++)
+		ciphers_stop(adapters[i]);
 	ev_del(fd);
 	close(fd);
 	fd = -1;

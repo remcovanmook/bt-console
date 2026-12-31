@@ -155,7 +155,7 @@ uninstall:
 		$(addprefix $(DESTDIR)$(MANDIR)/man8/,$(notdir $(MAN8)))
 
 # Unit tests (no Bluetooth needed).
-check: tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test tests/term-test tests/sshkey-test tests/login-test tests/ctl-test tests/nearby-test
+check: tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test tests/term-test tests/sshkey-test tests/login-test tests/ctl-test tests/nearby-test tests/link-test
 	tests/kmsg-test
 	tests/peers-test
 	tests/access-test
@@ -165,6 +165,7 @@ check: tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test tests
 	tests/login-test
 	tests/ctl-test
 	tests/nearby-test
+	tests/link-test
 	tools/check-man.sh
 
 tests/kmsg-test: tests/kmsg-test.c src/kmsg.c src/kmsg.h
@@ -185,6 +186,10 @@ tests/term-test: tests/term-test.c src/term.c src/term.h
 # what an advertisement says, and the daemon's lines about it (tests/nearby-test.c)
 tests/nearby-test: tests/nearby-test.c src/nearby-read.c src/gatt.c src/telnet.c src/util.c src/ble-profiles.inc $(HDRS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $(LDFLAGS) -o $@ tests/nearby-test.c src/nearby-read.c src/gatt.c src/telnet.c src/util.c
+
+# what a link is encrypted with, and what the report makes of it (tests/link-test.c)
+tests/link-test: tests/link-test.c src/link.c src/linkreport.c src/access.c $(HDRS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $(LDFLAGS) -o $@ tests/link-test.c src/link.c src/linkreport.c src/access.c
 
 # SSH keys and signatures, against ssh-keygen's (tests/sshkey-test.c, tests/sshkey/)
 tests/sshkey-test: tests/sshkey-test.c $(CRYPTO) src/sshagent.c src/clientauth.c $(HDRS)

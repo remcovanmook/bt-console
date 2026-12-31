@@ -981,6 +981,7 @@ static void ctl_link(struct ctl *k, struct link_info *li)
 	link_kernel(-1, &k->la, &k->ra, li);
 	link_socket(k->fd, li);
 	link_keys(opt.storage, &k->la, &k->ra, li);
+	link_settle(li);
 }
 
 /* What the access list and the link allow for a connection to port, and the local socket: 0, or -1
@@ -3085,6 +3086,7 @@ int forward_connect(const char *address, int le, const char *name, const char *s
 	if (cc_target(address, le, src, psm) < 0)
 		return 2;
 	cc.fd = -1;
+	cipher_watch_all();
 	cc_open();
 	return 0;
 }

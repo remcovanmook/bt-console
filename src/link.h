@@ -7,6 +7,9 @@
  *
  *	ESC ] btconsole;link link=le encryption=sc keysize=16 mitm=no addr=AA:BB:CC:DD:EE:FF BEL
  *
+ * On a classic link also cipher=e0 or cipher=aes-ccm, when the box saw which one it got. One with E0
+ * says encryption=legacy, however the devices paired: a client that doesn't know cipher= warns too.
+ *
  * addr= is the box's own address: a client that the system tells no address (macOS over LE) keeps
  * it with the box's entry, and signs no key login for another (clientauth.h).
  *
@@ -17,18 +20,37 @@
 #define BTCONSOLE_LINK_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #define LINK_OSC	"\033]btconsole;link "	/* the report, then BEL */
 
 struct link_info {
 	int le;		/* 1: LE, 0: classic (BR/EDR), -1: not known */
 	int encrypted;	/* 1, 0, -1: not known */
-	int sc;		/* paired with Secure Connections (P-256): 1; legacy pairing: 0; -1: not known */
+	int sc;		/* Secure Connections (P-256, and on a classic link AES-CCM): 1; less: 0; -1: not known */
 	int mitm;	/* the pairing was authenticated (a passkey or numeric comparison): 1; Just Works: 0 */
 	int keysize;	/* the encryption key's size in bytes; 0: not known */
+	int cipher;	/* a classic link's: CIPHER_E0, CIPHER_CCM, or -1: not known (LE has only AES-CCM) */
 };
 
-#define LINK_UNKNOWN	{ -1, -1, -1, -1, 0 }
+enum { CIPHER_E0, CIPHER_CCM };
+#define LINK_UNKNOWN	{ -1, -1, -1, -1, 0, -1 }
+
+/*
+ * The key's type says how the devices paired, and not what a classic link is encrypted with: a
+ * pairing over LE gives a P-256 key for the classic side too, also where one of the adapters has no
+ * Secure Connections there, and the link then gets E0. So for what this end found out itself:
+ * E0 isn't Secure Connections, and a cipher that wasn't seen isn't known to be.
+ */
+static inline void link_settle(struct link_info *li)
+{
+	if (li->le != 0 || li->encrypted == 0)
+		return;
+	if (li->cipher == CIPHER_E0)
+		li->sc = 0;
+	else if (li->cipher != CIPHER_CCM && li->sc == 1)
+		li->sc = -1;
+}
 
 /* What the verdict is. */
 enum { LINK_GOOD, LINK_WEAK, LINK_NONE, LINK_UNSURE };
@@ -47,6 +69,24 @@ int keyfile_get(const char *path, const char *group, const char *key, char *out,
  * Needs no privileges.
  */
 int link_kernel(int dev, const bdaddr_t *local, const bdaddr_t *peer, struct link_info *li);
+
+/*
+ * Which cipher the classic links of adapter DEV get. The kernel doesn't tell afterwards: the
+ * controller says it once, as a link is encrypted, so this listens from before (a raw HCI socket;
+ * no privileges, and nothing is sent). The socket, for a loop to call cipher_read() on, or -1.
+ * link_kernel() looks what was heard up. A link encrypted before this began: not known.
+ */
+int cipher_watch(int dev);
+/* Take in what the controller of DEV has said. 0, or -1: the adapter is gone, and so is its socket. */
+int cipher_read(int dev);
+void cipher_unwatch(int dev);
+int cipher_watching(int dev);	/* its socket; -1: none */
+/* A client, before it connects: every adapter there is. */
+void cipher_watch_all(void);
+
+/* One HCI event (from its packet type byte on), for MODES: by handle, CIPHER_* + 1, or 0: not known. */
+#define CIPHER_HANDLES	0x0f00
+void cipher_event(uint8_t modes[CIPHER_HANDLES], const uint8_t *p, size_t n);
 
 /* What a connected L2CAP socket says: the link's security level and key size. Nothing for others. */
 void link_socket(int fd, struct link_info *li);

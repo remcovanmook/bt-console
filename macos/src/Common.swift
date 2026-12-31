@@ -86,7 +86,7 @@ func sizeReport(_ kind: Int) -> [UInt8]? {
 // ---- how the link is protected: as src/link.c (keep the two in step) ----
 // The server reports it, first thing in a session and in the pong: ESC ] btconsole;link k=v ... BEL. This client
 // takes it out of the output, and warns, loudly, when the link isn't encrypted or only weakly.
-struct LinkInfo { var le = -1, encrypted = -1, sc = -1, mitm = -1, keysize = 0 }
+struct LinkInfo { var le = -1, encrypted = -1, sc = -1, mitm = -1, keysize = 0, cipher = -1 }	// cipher: a classic link's, 0: E0, 1: AES-CCM
 enum LinkVerdict: Int { case good = 0, weak, none, unsure }
 
 func parseLink(_ s: String) -> LinkInfo {
@@ -97,6 +97,7 @@ func parseLink(_ s: String) -> LinkInfo {
     if let v = kv["encryption"] { li.encrypted = v == "none" ? 0 : v == "?" ? -1 : 1; li.sc = v == "sc" ? 1 : v == "legacy" ? 0 : -1 }
     if let v = kv["keysize"] { li.keysize = Int(v) ?? 0 }
     if let v = kv["mitm"] { li.mitm = v == "yes" ? 1 : v == "no" ? 0 : -1 }
+    if let v = kv["cipher"] { li.cipher = v == "e0" ? 0 : v == "aes-ccm" ? 1 : -1 }
     return li
 }
 
@@ -107,6 +108,8 @@ func linkMerge(_ ours: LinkInfo, _ theirs: LinkInfo) -> LinkInfo {
     if li.le < 0 { li.le = theirs.le }
     if li.encrypted < 0 || theirs.encrypted == 0 { li.encrypted = li.encrypted == 0 ? 0 : theirs.encrypted }
     if li.sc < 0 { li.sc = theirs.sc }
+    if li.cipher < 0 { li.cipher = theirs.cipher }
+    if li.le == 0 && li.cipher == 0 { li.sc = 0 }	// whatever the far end makes of the key
     if li.mitm < 0 { li.mitm = theirs.mitm }
     if theirs.keysize > 0 && (li.keysize == 0 || theirs.keysize < li.keysize) { li.keysize = theirs.keysize }
     return li
@@ -120,6 +123,11 @@ func linkVerdict(_ li: LinkInfo) -> (LinkVerdict, String, String) {
     if li.encrypted < 0 {
         return (.unsure, "encryption not known", "This client can't tell whether the connection is encrypted, and the far end "
                 + "doesn't say (a btconsole server does). Assume it isn't: don't type a password you use anywhere else.")
+    }
+    if li.le == 0 && li.cipher == 0 {
+        return (.weak, "encrypted, but only with E0\(key)", "This link is encrypted with E0, the old cipher of classic Bluetooth, "
+                + "which is weak. Either the devices paired without Secure Connections (remove the pairing on both sides and pair "
+                + "again), or one of the two adapters can't do better over classic Bluetooth: then use Bluetooth LE (--no-rfcomm).")
     }
     if li.sc == 0 {
         return (.weak, "encrypted, but paired the legacy way\(key)", li.le == 1

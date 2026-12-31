@@ -11,6 +11,12 @@
 
 /* the kernel's (include/net/bluetooth/hci.h, hci_sock.h) */
 #define HCI_CHANNEL_RAW		0
+#define SOL_HCI			0
+#define HCI_FILTER		2
+#define HCI_EVENT_PKT		0x04
+#define EVT_CONN_COMPLETE	0x03
+#define EVT_DISCONN_COMPLETE	0x05
+#define EVT_ENCRYPT_CHANGE	0x08
 #define HCIGETCONNINFO		_IOR('H', 213, int)
 #define ACL_LINK		0x01
 #define LE_LINK			0x80
@@ -64,6 +70,127 @@ int keyfile_get(const char *path, const char *group, const char *key, char *out,
 	return found;
 }
 
+/* ---- the classic links' ciphers (link.h) ---- */
+
+struct hci_filter { uint32_t type_mask, event_mask[2]; uint16_t opcode; };
+
+#define WATCHES	16
+static struct watch { int fd, dev; uint8_t *modes; } watches[WATCHES];	/* modes NULL: a free one */
+
+static struct watch *watch_of(int dev)
+{
+	int i;
+
+	for (i = 0; i < WATCHES; i++)
+		if (watches[i].modes && watches[i].dev == dev)
+			return &watches[i];
+	return NULL;
+}
+
+int cipher_watching(int dev)
+{
+	struct watch *w = watch_of(dev);
+
+	return w ? w->fd : -1;
+}
+
+void cipher_event(uint8_t modes[CIPHER_HANDLES], const uint8_t *p, size_t n)
+{
+	unsigned h;
+
+	/* packet type, event, length, status, handle (2); then, for Encryption Change, the mode */
+	if (n < 6 || p[0] != HCI_EVENT_PKT || n < 3u + p[2] || p[2] < 3)
+		return;
+	h = (p[4] | p[5] << 8) & 0x0fff;
+	if (p[3] || h >= CIPHER_HANDLES)
+		return;		/* it failed: nothing changed */
+	if (p[1] == EVT_CONN_COMPLETE || p[1] == EVT_DISCONN_COMPLETE)
+		modes[h] = 0;	/* another link's from here on */
+	else if (p[1] == EVT_ENCRYPT_CHANGE && p[2] >= 4)
+		modes[h] = p[6] == 1 ? CIPHER_E0 + 1 : p[6] == 2 ? CIPHER_CCM + 1 : 0;	/* 0: off */
+}
+
+int cipher_watch(int dev)
+{
+	struct sockaddr_hci a = { .hci_family = AF_BLUETOOTH, .hci_dev = dev, .hci_channel = HCI_CHANNEL_RAW };
+	struct hci_filter f = { .type_mask = 1u << HCI_EVENT_PKT, .event_mask = {
+		1u << EVT_CONN_COMPLETE | 1u << EVT_DISCONN_COMPLETE | 1u << EVT_ENCRYPT_CHANGE, 0 } };
+	struct watch *w = watch_of(dev);
+	int i;
+
+	if (w)
+		return w->fd;
+	for (i = 0; i < WATCHES && watches[i].modes; i++)
+		;
+	if (i == WATCHES)
+		return -1;
+	w = &watches[i];
+	w->dev = dev;
+	w->fd = socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, BTPROTO_HCI);
+	if (w->fd < 0)
+		return -1;
+	/* the filter first: a socket without one hears nothing, so no event is lost in between */
+	if (setsockopt(w->fd, SOL_HCI, HCI_FILTER, &f, sizeof(f)) < 0 || bind(w->fd, (struct sockaddr *)&a, sizeof(a)) < 0 ||
+	    !(w->modes = calloc(1, CIPHER_HANDLES))) {
+		close(w->fd);
+		return -1;
+	}
+	return w->fd;
+}
+
+int cipher_read(int dev)
+{
+	struct watch *w = watch_of(dev);
+	uint8_t buf[260];
+	ssize_t n;
+
+	if (!w)
+		return -1;
+	for (;;) {
+		n = read(w->fd, buf, sizeof(buf));
+		if (n > 0)
+			cipher_event(w->modes, buf, (size_t)n);
+		else if (n == 0 || errno != EINTR)
+			break;
+	}
+	return n < 0 && errno == EAGAIN ? 0 : -1;
+}
+
+void cipher_unwatch(int dev)
+{
+	struct watch *w = watch_of(dev);
+
+	if (!w)
+		return;
+	close(w->fd);
+	free(w->modes);
+	w->modes = NULL;
+}
+
+void cipher_watch_all(void)
+{
+	int fd = socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC, BTPROTO_HCI), i;
+
+	for (i = 0; fd >= 0 && i < 32; i++) {
+		struct hci_dev_info di = { .dev_id = i };
+
+		if (ioctl(fd, HCIGETDEVINFO, &di) == 0)
+			cipher_watch(i);
+	}
+	if (fd >= 0)
+		close(fd);
+}
+
+/* CIPHER_*, or -1: not known. What came in since the last look counts: it may be this link's. */
+static int cipher_of(int dev, uint16_t handle)
+{
+	struct watch *w = watch_of(dev);
+
+	if (!w || handle >= CIPHER_HANDLES || cipher_read(dev) < 0)
+		return -1;
+	return w->modes[handle] - 1;
+}
+
 /* ---- what the kernel, the socket and the stored keys say ---- */
 
 int link_kernel(int dev, const bdaddr_t *local, const bdaddr_t *peer, struct link_info *li)
@@ -99,6 +226,8 @@ int link_kernel(int dev, const bdaddr_t *local, const bdaddr_t *peer, struct lin
 			li->encrypted = !!(r.ci.link_mode & HCI_LM_ENCRYPT);
 			if (r.ci.link_mode & HCI_LM_FIPS)	/* an authenticated P-256 key */
 				li->sc = li->mitm = 1;
+			if (!le && li->encrypted)
+				li->cipher = cipher_of(dev, r.ci.handle);
 		}
 	}
 	close(fd);
@@ -191,6 +320,7 @@ void link_local(int fd, struct link_info *li)
 		if (getsockname(fd, (struct sockaddr *)&l, &ll) == 0 && getpeername(fd, (struct sockaddr *)&p, &pl) == 0)
 			link_kernel(-1, &l.l2_bdaddr, &p.l2_bdaddr, li);
 	}
+	link_settle(li);
 }
 
 void link_describe(char *out, size_t len, const char *storage, int dev, const bdaddr_t *local,
@@ -203,6 +333,7 @@ void link_describe(char *out, size_t len, const char *storage, int dev, const bd
 	link_socket(fd, &li);
 	if (storage && local)
 		link_keys(storage, local, peer, &li);
+	link_settle(&li);
 	link_format(&li, out, len);
 	link_add_addr(out, len, local);
 }
