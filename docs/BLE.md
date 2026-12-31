@@ -53,13 +53,13 @@ btconsole --dmesg nanopi        # a server run with --kmsg: the buffered kernel 
 | | Linux | macOS | Windows |
 |---|---|---|---|
 | How | its own GATT client on an L2CAP socket (`src/gatt.c`) | CoreBluetooth (`macos/src/btconsole/le.swift`) | Windows' GATT functions for desktop programs (`windows/gatt.c`) |
-| Finding devices | `btconsole scan`, through bluetoothd | `btconsole scan` | add the device in Settings first; `btconsole scan` lists them |
+| Finding devices | `btconsole scan`, through bluetoothd, or without it through `btconsole serve` or btshare | `btconsole scan` | add the device in Settings first; `btconsole scan` lists them |
 | A device is known by | address, `public` or `random` | a UUID macOS makes up, valid on that Mac only | address |
 | Packet size | what the two agree on, up to 514 bytes | what macOS agreed on | 20 bytes |
 | A `btconsole serve` box | RFCOMM and its L2CAP channel race | RFCOMM and its L2CAP channel race | RFCOMM, then its service |
 | `le=` in the hosts file | `ADDRESS/public` or `/random` | the ID | `ADDRESS` |
 
-**Linux.** The connection doesn't go through bluetoothd: `btconsole` opens the ATT channel itself, as `gatttool` did. That needs no D-Bus for a session (without a system bus it still connects by address), always uses the LE side of a dual-mode box, and gives writes real backpressure. bluetoothd is only asked for scans and names. A device that wants an encrypted link gets one when it says so; `--encrypt` asks first. A random address that isn't in bluetoothd's cache needs `-r`. `--pace MS` slows pasted text down for adapters that drop it. A connection attempt gives up after 20 s.
+**Linux.** The connection doesn't go through bluetoothd: `btconsole` opens the ATT channel itself, as `gatttool` did. That needs no D-Bus for a session (without a system bus it still connects by address), always uses the LE side of a dual-mode box, and gives writes real backpressure. bluetoothd is only asked for scans and names. Where it doesn't run, the client asks `btconsole serve` for a scan (root, or its `--control-group`), and where that doesn't run either, it scans through btshare itself (root). A device that wants an encrypted link gets one when it says so; `--encrypt` asks first. A random address that isn't in bluetoothd's cache needs `-r`. `--pace MS` slows pasted text down for adapters that drop it. A connection attempt gives up after 20 s.
 
 **macOS.** macOS asks once per terminal app for Bluetooth access, and shows its own pairing dialog where a device wants one. Connecting takes 2 to 5 s through a service, well under a second over the channel. With a classic link to the box already up, the client takes RFCOMM: CoreBluetooth would reach the service over that link, where there is no L2CAP channel. A box with no `le=` yet is looked for by name in a scan when the LE attempt starts.
 

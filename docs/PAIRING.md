@@ -66,6 +66,8 @@ Windows and macOS do the third row when they pair over Classic: no LE key, in ei
 
 `bluetoothctl`, then `scan on`, and `pair` with the box's address during pairing mode. A box that is discoverable over LE only is found over LE, and BlueZ pairs over LE with Secure Connections and derives the link key. `btconsole --encrypt NAME` during pairing mode pairs over LE too.
 
+**A Linux computer without bluetoothd** (another btconsole box, say) has no `bluetoothctl`, and nothing there would keep the key that `btconsole --encrypt` makes. Pair with [btclient](../btclient/README.md) instead, during pairing mode: `sudo btclient -P NAME`, with `-i hciN` for an adapter other than the first. It works next to a running `btconsole serve`. After that `btconsole NAME` connects from the adapter that was paired.
+
 ### Phones and tablets
 
 Android and iOS pair when an app connects to the service and the box asks for encryption; iOS only uses LE anyway. A Classic-only serial terminal app on Android needs `--classic`.

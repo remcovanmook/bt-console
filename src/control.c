@@ -15,8 +15,15 @@
  *   pair stop          "closed"
  *   pair-classic [SECONDS]  as pair, discoverable over classic too
  *   remove ADDRESS     "removed ADDRESS" or "unknown ADDRESS"
+ *   scan SECONDS [ADAPTER]  "scanning ADDRESS" (the adapter's), "found ADDRESS public|random RSSI
+ *                      HEX" (the advertisement) for what was heard in the last seconds and for each
+ *                      device as it is heard, and "done"; closing the connection ends it.
+ *                      Share backend only
+ *   devices            the paired devices: "device ADDRESS ADAPTER BONDED TRUSTED NAME". Without
+ *                      bluetoothd only
  *
- * Root may ask everything; the group --control-group names may ask for version and status.
+ * Root may ask everything; the group --control-group names may ask for version, status, scan and
+ * devices.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -32,11 +39,15 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <btshare.h>
+
 #include "bt.h"
 #include "daemon.h"
+#include "devices.h"
 #include "forward.h"
 #include "enrol.h"
 #include "ev.h"
+#include "own.h"
 #include "peers.h"
 #include "share.h"
 #include "util.h"
@@ -63,8 +74,9 @@ static char sock_path[108];
 
 static struct client {
 	int fd;			/* -1: free */
-	int root, status;	/* may ask everything; may ask for the status */
+	int root, status;	/* may ask everything; may ask for the status, a scan, the devices */
 	int pair;		/* waits for pairing mode's events */
+	struct bts_item *scan;	/* or NULL */
 	unsigned timer;
 	size_t n;
 	char buf[256];
@@ -72,6 +84,9 @@ static struct client {
 
 static void client_close(struct client *c)
 {
+	if (c->scan)
+		share_scan_stop(c->scan);
+	c->scan = NULL;
 	ev_cancel(c->timer);
 	ev_del(c->fd);
 	close(c->fd);
@@ -114,6 +129,112 @@ static void hold(void *ud, const char *fmt, ...)
 	va_end(ap);
 }
 
+/*
+ * What the scans heard lately. The kernel looks for devices in rounds of ten seconds and tells of
+ * a device about once in each, so a scan that starts in the middle of a round (one just after
+ * another's) would miss what the round has told already: it is given that first.
+ */
+#define ROUND_MS	12000	/* a round, and some */
+static struct heard {
+	long long at;		/* 0: free */
+	char address[18];
+	int random, rssi;
+	unsigned len;
+	unsigned char data[255];
+} heard[64];
+
+static void remember(const struct bts_found *f)
+{
+	struct heard *h = &heard[0];
+	long long now = now_ms();
+	size_t i;
+
+	for (i = 0; i < sizeof(heard) / sizeof(heard[0]); i++) {
+		if (heard[i].at && !strcmp(heard[i].address, f->address)) {
+			h = &heard[i];
+			break;
+		}
+		if (heard[i].at < h->at)
+			h = &heard[i];	/* a free one, or the oldest */
+	}
+	/* it comes with its scan response, where the name is, and without: the longer one is kept */
+	if (strcmp(h->address, f->address) || now - h->at > ROUND_MS || f->data_len >= h->len) {
+		h->len = f->data_len;
+		memcpy(h->data, f->data, f->data_len);
+	}
+	snprintf(h->address, sizeof(h->address), "%s", f->address);
+	h->random = f->random;
+	h->rssi = f->rssi;
+	h->at = now;
+}
+
+/* A scan's lines go out as devices are heard: a client that doesn't read them mustn't hold up the daemon. */
+static void send_found(struct client *c, const struct bts_found *f)
+{
+	char line[64 + 2 * 256];
+	unsigned i;
+	int n;
+
+	n = snprintf(line, sizeof(line), "found %s %s %d ", f->address, f->random ? "random" : "public", f->rssi);
+	for (i = 0; i < f->data_len; i++)
+		n += snprintf(line + n, sizeof(line) - n, "%02x", f->data[i]);
+	line[n++] = '\n';
+	if (send(c->fd, line, n, MSG_DONTWAIT | MSG_NOSIGNAL) != n)
+		client_close(c);
+}
+
+static void on_scan_found(struct bts_item *item, const struct bts_found *f, void *ud)
+{
+	if (f->data_len > sizeof(heard[0].data))
+		return;
+	remember(f);
+	send_found(ud, f);
+}
+
+static void on_scan_gone(void *ud)
+{
+	static const char msg[] = "error scan: the adapter went away, or was switched off\n";
+	struct client *c = ud;
+
+	send(c->fd, msg, sizeof(msg) - 1, MSG_DONTWAIT | MSG_NOSIGNAL);
+	client_close(c);
+}
+
+static void on_scan_end(void *ud)
+{
+	struct client *c = ud;
+
+	c->timer = 0;
+	send(c->fd, "done\n", 5, MSG_DONTWAIT | MSG_NOSIGNAL);
+	client_close(c);
+}
+
+static void scan_request(struct client *c, const char *arg)
+{
+	char adapter[18] = "", why[256];
+	unsigned secs = 0;
+	size_t i;
+
+	if (backend != BACKEND_SHARE)
+		say(c, "error scan: only on the share backend");
+	else if (!arg || sscanf(arg, "%u %17s", &secs, adapter) < 1 || secs < 1 || secs > 120)
+		say(c, "error scan: 1 to 120 seconds");
+	else if (!(c->scan = share_scan_start(adapter[0] ? adapter : NULL, on_scan_found, on_scan_gone, c, why, sizeof(why))))
+		say(c, "error scan: %s", why);
+	else {
+		say(c, "scanning %s", own_addr_str);
+		ev_cancel(c->timer);
+		c->timer = ev_after(secs * 1000LL, on_scan_end, c);
+		for (i = 0; c->scan && i < sizeof(heard) / sizeof(heard[0]); i++)
+			if (heard[i].at && now_ms() - heard[i].at < ROUND_MS) {
+				struct bts_found f = { .address = heard[i].address, .random = heard[i].random, .rssi = heard[i].rssi,
+						       .data = heard[i].data, .data_len = heard[i].len };
+
+				send_found(c, &f);	/* may close c */
+			}
+	}
+}
+
 static void request(struct client *c, char *line)
 {
 	char *arg = strchr(line, ' ');
@@ -137,6 +258,13 @@ static void request(struct client *c, char *line)
 		ble_status(say, c);
 		forward_status(say, c);
 		peers_status(say, c);
+	} else if (!strcmp(line, "scan") && c->status) {
+		scan_request(c, arg);
+	} else if (!strcmp(line, "devices") && c->status) {
+		if (backend == BACKEND_BLUETOOTHD)
+			say(c, "error devices: bluetoothd has them");
+		else
+			devices_say(say, c);
 	} else if (!c->root && c->status) {
 		say(c, "error %s: only root may ask that", line);
 	} else if (!strcmp(line, "reload")) {
@@ -209,15 +337,21 @@ static void on_client(int fd, short revents, void *ud)
 	*nl = 0;
 	if (nl > c->buf && nl[-1] == '\r')
 		nl[-1] = 0;
-	if (c->pair) {		/* waiting for pairing mode's events: nothing more to read */
+	if (c->pair || c->scan) {	/* waiting for events: nothing more to read */
 		c->n = 0;
 		return;
 	}
 	fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);	/* the answer goes out whole */
 	request(c, c->buf);
+	if (c->fd < 0)
+		return;		/* a scan's client that went at once */
 	if (c->pair) {
 		ev_cancel(c->timer);
 		c->timer = 0;
+		c->n = 0;
+		return;
+	}
+	if (c->scan) {		/* on_scan_end closes it */
 		c->n = 0;
 		return;
 	}

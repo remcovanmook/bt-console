@@ -226,7 +226,7 @@ Options for the server go in `/etc/btconsole/btconsole.conf`, on every init syst
 
 **Changing them while it runs:** `sudo btconsole reload` (or `systemctl reload btconsole`, or `SIGHUP`) reads the file again and says what changed. New sessions get the new settings; open ones keep theirs. `--adapter`, `--storage` and the control socket need a restart, and the answer says so. A line the server doesn't know rejects the whole reload, and nothing changes.
 
-**Asking the running server:** `sudo btconsole status` says which backend it runs on, and lists each connected device with its links and sessions; `sudo btconsole drop NAME` ends a device's sessions and links. These go through the server's control socket, `/run/btconsole/control` (`/var/run/btconsole/control` where there is no `/run`), which only root can use. `--control-group GROUP` lets that group ask for the status too.
+**Asking the running server:** `sudo btconsole status` says which backend it runs on, and lists each connected device with its links and sessions; `sudo btconsole drop NAME` ends a device's sessions and links. These go through the server's control socket, `/run/btconsole/control` (`/var/run/btconsole/control` where there is no `/run`), which only root can use. `--control-group GROUP` lets that group ask for the status, the paired devices and a scan too.
 
 Sessions run the system's usual login: `agetty`, busybox `getty`, or OpenWrt's `login.sh`, which gives a root shell unless `uci set system.@system[0].ttylogin=1`. Any other command can be given after `--`, for example a serial bridge: `btconsole serve --channel 24 -- picocom -b 115200 /dev/ttyUSB0` (not 23: that is `--forward-channel`'s).
 
@@ -411,6 +411,8 @@ On a box that is only a console, BlueZ's `bluetoothd` and the D-Bus it needs are
 - **The same commands:** `btconsole pairing`, `btconsole devices` and the passkey work on every backend.
 
 It uses one adapter: `hci0`, unless `adapter` says otherwise. It offers no audio, keyboards or networking: a box that needs those needs bluetoothd. The packages suggest `bluez` but don't depend on it.
+
+**The client on such a box:** `btconsole scan`, and connecting to another box by its name, work without bluetoothd too. The scan goes through the running `btconsole serve`, or straight to the adapter where none runs. Either needs root, because the kernel lets only root scan. To do it as a normal user, name one of your groups as `control-group` in the [settings](#settings) and restart btconsole. To pair such a box with another one, use `sudo btclient -P NAME` ([docs/PAIRING.md](docs/PAIRING.md#linux)).
 
 When bluetoothd starts or stops while btconsole runs, btconsole stops, and the init system starts it again on the other backend. A box that changes over keeps the pairings that were made under bluetoothd. Two things do not carry over:
 

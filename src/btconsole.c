@@ -470,7 +470,7 @@ static int parse_client(int argc, char **argv, int ping, struct target *t, struc
 static int resolve(struct target *t, const char *who)
 {
 	char path[PATH_MAX], old[PATH_MAX], address[18], name[128];
-	struct ble_dev d;
+	struct ble_dev d = { .from = "" };
 	int i, r;
 
 	hosts_files(path, old);
@@ -558,6 +558,8 @@ static int resolve(struct target *t, const char *who)
 	} else if (t->h.classic[0] || t->le[0]) {
 		t->nfrom = dbus_paired_adapters(t->h.classic[0] ? t->h.classic : t->le, t->from, 4);
 	}
+	if (!t->nfrom && d.from[0])	/* the adapter that heard it: another may be out of its reach */
+		snprintf(t->from[t->nfrom++], 18, "%s", d.from);
 	if (!t->nfrom)
 		snprintf(t->from[t->nfrom++], 18, "00:00:00:00:00:00");
 	t->le_from = strcmp(t->from[0], "00:00:00:00:00:00") != 0;
@@ -1401,7 +1403,7 @@ static int scan_main(int argc, char **argv)
 	static struct ble_dev devs[128];
 	char addrs[64][18], names[64][128];
 	const char *adapter = NULL;
-	int seconds = SCAN_SECONDS, all = 0, c, n, np = 0, i, j, shown = 0;
+	int seconds = SCAN_SECONDS, all = 0, c, n, np = 0, i, j, shown = 0, failed;
 
 	static const struct option opts[] = {
 		{ "all", no_argument, NULL, 'a' },
@@ -1433,10 +1435,13 @@ static int scan_main(int argc, char **argv)
 	}
 	fprintf(stderr, "scanning for %d s...\n", seconds);
 	n = ble_scan(adapter, seconds, all, devs, 128);
-	if (n < 0)
+	failed = n < 0;		/* and has said why */
+	if (failed)
 		n = 0;
 	if (bonded_devices)
 		np = bonded_devices(addrs, names, 64);
+	if (failed && !np)
+		return 1;
 	printf("%-28s %-17s  %-13s %5s  %s\n", "name", "address", "transports", "rssi", "profile");
 	/* paired devices, with what the scan saw of them, then the rest of what it saw */
 	for (i = 0; i < np; i++) {
@@ -1453,6 +1458,7 @@ static int scan_main(int argc, char **argv)
 		if (j < n) {
 			d = &devs[j];
 			snprintf(rssi, sizeof(rssi), "%d", d->rssi);
+			random |= d->random == 1;
 		}
 		printf("%-28s %s  %-13s %5s  %s\n", names[i], addrs[i], random ? "le" : d ? "classic, le" : "classic",
 		       rssi, d && d->profile ? d->profile->name : "-");
@@ -1467,7 +1473,7 @@ static int scan_main(int argc, char **argv)
 		       devs[i].random == 1 ? "le (random)" : "le", devs[i].rssi, devs[i].profile ? devs[i].profile->name : "-");
 		shown++;
 	}
-	if (!shown) {
+	if (!shown) {	/* the scan ran, and heard nothing */
 		printf("nothing paired, and nothing found%s\n",
 		       all ? "" : " that advertises a serial service (btconsole scan -a shows every LE device)");
 		return 1;

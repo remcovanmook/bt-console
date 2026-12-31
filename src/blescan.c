@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * Scanning and names for the LE client, from bluetoothd over D-Bus: an LE scan needs privileges a
- * user doesn't have, and bluetoothd runs one for anyone. The connection itself doesn't go
- * through bluetoothd (gatt.c).
+ * user doesn't have, and bluetoothd runs one for anyone. Where no bluetoothd runs, nearby.c scans.
+ * The connection itself doesn't go through bluetoothd (gatt.c).
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -13,6 +13,8 @@
 #include <unistd.h>
 
 #include "ble.h"
+#include "devices.h"
+#include "nearby.h"
 #include "sdbus.h"
 #include "util.h"
 
@@ -194,6 +196,44 @@ static int by_rssi(const void *a, const void *b)
 	return ((const struct ble_dev *)b)->rssi - ((const struct ble_dev *)a)->rssi;
 }
 
+/* ---- without bluetoothd (nearby.c) ---- */
+
+struct heard {
+	struct found *f;
+	int n, max;
+	const char *who;	/* ble_find: stop at this one */
+	int hit;
+};
+
+static int match(const struct found *f, int n, const char *who);
+
+static int on_heard(void *ud, const char *address, int random, int rssi, const uint8_t *data, size_t len)
+{
+	struct heard *h = ud;
+	struct found *f;
+	int i;
+
+	for (i = 0; i < h->n && strcmp(h->f[i].d.address, address); i++)
+		;
+	if (i == h->max)
+		return 0;
+	f = &h->f[i];
+	if (i == h->n) {
+		memset(f, 0, sizeof(*f));
+		snprintf(f->d.address, sizeof(f->d.address), "%s", address);
+		f->le = 1;
+		h->n++;
+	}
+	f->d.random = random;
+	if (rssi != 127)	/* 127: not known */
+		f->d.rssi = rssi;
+	nearby_read(data, len, &f->d);
+	if (!h->who || !f->d.name[0])
+		return 0;
+	h->hit = match(h->f, h->n, h->who);
+	return h->hit != -1;
+}
+
 int ble_scan(const char *adapter, int seconds, int all, struct ble_dev *devs, int max)
 {
 	static struct found f[256];
@@ -201,6 +241,18 @@ int ble_scan(const char *adapter, int seconds, int all, struct ble_dev *devs, in
 	int n_adapters = 0, n, i, out = 0;
 	sd_bus *bus;
 
+	if (no_bluetoothd()) {
+		struct heard h = { .f = f, .max = 256 };
+		char from[18];
+
+		if (nearby_scan(adapter, seconds, on_heard, &h, from) < 0)
+			return -1;
+		for (i = 0; i < h.n && out < max; i++)
+			if (all || f[i].d.profile)
+				devs[out++] = f[i].d;
+		qsort(devs, out, sizeof(devs[0]), by_rssi);
+		return out;
+	}
 	if (open_bus(&bus) < 0)
 		return -1;
 	n = objects(bus, adapter, f, 256, adapters, &n_adapters);
@@ -267,6 +319,18 @@ int ble_find(const char *adapter, const char *who, int seconds, struct ble_dev *
 	int n_adapters = 0, n, i, hit, started;
 	sd_bus *bus;
 
+	if (no_bluetoothd()) {
+		struct heard h = { .f = f, .max = 256, .who = who, .hit = -1 };
+		char from[18];
+
+		if (nearby_scan(adapter, seconds, on_heard, &h, from) < 0)
+			return -2;
+		if (h.hit < 0)
+			return h.hit;
+		*out = f[h.hit].d;
+		snprintf(out->from, sizeof(out->from), "%s", from);
+		return 0;
+	}
 	if (open_bus(&bus) < 0)
 		return -2;
 	/* What bluetoothd already knows, then what turns up in a scan: looked at twice a second. */
@@ -294,7 +358,7 @@ int ble_known(const char *address, struct ble_dev *out)
 	sd_bus *bus;
 	int n, i;
 
-	if (sd_bus_open_system(&bus) < 0)
+	if (no_bluetoothd() || sd_bus_open_system(&bus) < 0)	/* (asking an absent one could start it) */
 		return -1;
 	quiet = 1;
 	n = objects(bus, NULL, f, 256, NULL, NULL);

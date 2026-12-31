@@ -140,7 +140,7 @@ Everything outside the daemon that wants it to do something goes through one Uni
 
 **Where:** `/run/btconsole/control`, in the daemon's runtime directory, mode 0750, owned by root. Where there is no `/run` the daemon uses `/var/run/btconsole/` (OpenWrt, where `/var/run` lives in `/tmp`); the CLI looks in the same two places, in the same order. `--control PATH` on both sides overrides it, for tests.
 
-**Who:** the daemon checks the caller with `SO_PEERCRED`. Root may do everything. `version` and `status` are also open to one group, if `--control-group` names it. Nobody else gets an answer.
+**Who:** the daemon checks the caller with `SO_PEERCRED`. Root may do everything. `version`, `status`, `scan` and `devices` are also open to one group, if `--control-group` names it: they change nothing. Nobody else gets an answer.
 
 **The protocol:** the daemon greets with `btconsole VERSION protocol 1`; the client checks the protocol number, sends one request line, reads the answer and the daemon closes, except where noted. Plain text, so a script can use it too. A new request is a new word, existing requests keep their answers, and the protocol number goes up only if one has to change.
 
@@ -153,6 +153,8 @@ Everything outside the daemon that wants it to do something goes through one Uni
 | `remove ADDRESS` | `removed ADDRESS` or `unknown ADDRESS` | deletes the bond, ends the device's sessions and links |
 | `drop ADDRESS` | `dropped ADDRESS sessions=N` | ends the device's sessions and links, keeps the bond |
 | `status` | the backend, the adapter, the transports, pairing mode, and a line per device with its links and sessions (the peer table) | |
+| `scan SECONDS [ADAPTER]` | `scanning ADDRESS` (the adapter's), `found ADDRESS public\|random RSSI HEX` for each device heard in the last 12 s and then as they are heard, then `done`; or `error WHAT` if the adapter goes away meanwhile | an LE scan, 1 to 120 s, on the share backend only: with bluetoothd, clients ask bluetoothd. The kernel tells of a device about once in each discovery round of ten seconds, so the daemon remembers one round for a scan that starts in the middle of it. Closing the connection ends it. A client that doesn't read its lines is closed, so that it can't hold up the daemon |
+| `devices` | `devices`, then `device ADDRESS ADAPTER BONDED TRUSTED NAME` for each paired device | from the key files, which only root can read; not with bluetoothd |
 | `version` | `btconsole vX.Y.Z` | |
 
 An unknown request gets `error WHAT`.

@@ -280,7 +280,10 @@ where there is no
 .It Fl -control-group Ar group
 Let
 .Ar group
-ask for the status too; root does the rest.
+ask for the status, the paired devices and an LE scan too, so that its members
+can use
+.Ql btconsole scan
+and connect by name without root where no bluetoothd runs; root does the rest.
 .It Fl h , Fl -help
 Print the usage and exit.
 .El
