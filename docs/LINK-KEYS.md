@@ -264,16 +264,18 @@ The first LE connection after a restart timed out both times it was tried right 
 | A key for one client, `new` over ssh and `install`, the client under bluetoothd | **works,** over the L2CAP channel and the GATT service, with no pairing messages in the capture |
 | A key for any client, loaded after the client connected | **works:** in ten first contacts the key was accepted nine times at once. The other one lost its first packet, as above; the client didn't try again yet then. |
 | Five restarts of the client's bluetoothd, each followed by a connection | five connections; two of them needed the second try |
+| A console login with an ssh key, `given` in the access list | works; 300 kB of output arrived unchanged |
+| A forward (`-L`), with the same login | works; a 1 MB download arrived unchanged |
+| An ssh key the user doesn't have, a user the list doesn't name, a port it doesn't allow | all three refused |
 | `use`, with the box found by name in a scan | works |
 | The box has lost the key and is in pairing mode | the client says so, and nothing was paired |
 | bluetoothd has forgotten the box | the client says how to put the key back, and doesn't connect |
 | The own backend as the box, a client without bluetoothd | works |
 | `/etc/btconsole/clients`, `keys.d` with the wrong permissions, a file taken away | as described above |
-| An access list that lets `@NAME` in, and one that refuses it | as described above. `given`, and `-` for an address, have only been through the unit tests (`tests/access-test.c`). |
+| An access list that lets `@NAME` in, and one that refuses it | as described above. `-` for an address has only been through the unit tests (`tests/access-test.c`). |
 
 **Not tested yet:**
 
-- **A login over a forward or a console session with a given key.** The connections were tested up to the login.
 - **A box on the bluetoothd backend.** `install` writes the same files there as on a client.
 - **Classic with AES-CCM.** It needs two adapters that both do Secure Connections over Classic. Until it is tested, only LE keys are stored.
 - **An LE adapter without Secure Connections.**
