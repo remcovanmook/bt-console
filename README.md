@@ -412,7 +412,7 @@ On a box that is only a console, BlueZ's `bluetoothd` and the D-Bus it needs are
 
 It uses one adapter: `hci0`, unless `adapter` says otherwise. It offers no audio, keyboards or networking: a box that needs those needs bluetoothd. The packages suggest `bluez` but don't depend on it.
 
-**The client on such a box:** `btconsole scan`, and connecting to another box by its name, work without bluetoothd too. The scan goes through the running `btconsole serve`, or straight to the adapter where none runs. Either needs root, because the kernel lets only root scan. To do it as a normal user, name one of your groups as `control-group` in the [settings](#settings) and restart btconsole.
+**The client on such a box:** `btconsole scan`, and connecting to another box by its name, work without bluetoothd too. The scan goes through the running `btconsole serve`, or straight to the adapter where none runs. Either needs root, because the kernel lets only root scan. To do it as a normal user, name one of your groups as `control-group` in the [settings](#settings) and restart btconsole. To pair such a box with another one, use `sudo btclient -P NAME` ([docs/PAIRING.md](docs/PAIRING.md#linux)).
 
 When bluetoothd starts or stops while btconsole runs, btconsole stops, and the init system starts it again on the other backend. A box that changes over keeps the pairings that were made under bluetoothd. Two things do not carry over:
 

@@ -880,12 +880,19 @@ int dbus_paired_adapters(const char *address, char adapters[][18], int max)
 		sd_bus_error e = SD_BUS_ERROR_NULL;
 		char *a = NULL;
 
-		if (strcasecmp(devs[i].address, address) || devs[i].bonded == 0)
+		if (strcasecmp(devs[i].address, address))
 			continue;
+		/*
+		 * From the files: it has a key there. That .bonded can be 0 all the same says that the
+		 * key wasn't made in this box's pairing mode (btclient -P made it, say): such a device
+		 * gets no console here, but the key is as good for connecting to it.
+		 */
 		if (strlen(devs[i].adapter) == 17 && devs[i].adapter[2] == ':') {
 			snprintf(adapters[k++], 18, "%s", devs[i].adapter);
 			continue;
 		}
+		if (devs[i].bonded == 0)
+			continue;
 		if (sd_bus_get_property_string(bus, "org.bluez", devs[i].adapter, "org.bluez.Adapter1",
 					       "Address", &e, &a) >= 0 && a) {
 			snprintf(adapters[k++], 18, "%s", a);
