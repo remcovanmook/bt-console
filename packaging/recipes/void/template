@@ -1,7 +1,7 @@
 # Template file for 'btconsole': srcpkgs/btconsole/template in void-packages
 # (packaging/recipes/README.md)
 pkgname=btconsole
-version=0.8.1
+version=0.8.2
 revision=1
 _basu=v0.2.1
 _btshare=ef18a64c8645
@@ -13,7 +13,7 @@ homepage="https://github.com/remcovanmook/bt-console"
 distfiles="${homepage}/releases/download/v${version}/btconsole-v${version}-src.tar.gz
  ${homepage}/releases/download/v${version}/basu-${_basu}-src.tar.gz
  ${homepage}/releases/download/v${version}/btshare-${_btshare}-src.tar.gz"
-checksum="e6bbf17ad035790f05f7bae5c20b2c77add299432e62de3c6547a1abbc2c2f2c
+checksum="60dc713f77c88246401340e9eb68a5d83019f867202aa4403a30e82739b75f42
  b8aa2849d4622acaac812b5b67b8fc27fb70d57402d495cb861a17127475c4a4
  d81f8f990718fa854a0d43d9a59b00c76fa844ae1924d771d4b05f97850e8d68"
 conf_files="/etc/btconsole/btconsole.conf"
