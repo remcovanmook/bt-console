@@ -7,6 +7,7 @@
  *   FUZZ_SDP     sdp.c      a request to the SDP server (anyone in range may send one)
  *   FUZZ_ATT     gattd.c    a PDU to the ATT server (anyone, over LE)
  *   FUZZ_TELNET  telnet.c   what a BLE serial adapter sends the client
+ *   FUZZ_KEY     linkkey.c  the line of a key, from a file or a pipe
  *   FUZZ_CTL     forward.c  lines on the forwarding control channel, before the login and after
  *
  * No fuzzing library: it is built with the compiler at hand, and says something only under the
@@ -25,6 +26,9 @@
 #elif defined(FUZZ_TELNET)
 #include "../src/telnet.c"
 #define NAME "telnet"
+#elif defined(FUZZ_KEY)
+#include "../src/linkkey.c"
+#define NAME "key"
 #elif defined(FUZZ_CTL)
 #define logmsg util_logmsg	/* util.c's own writes the log; the one below says nothing, 200000 times */
 #include "../src/util.c"
@@ -33,7 +37,7 @@ void logmsg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 #include "../src/forward.c"
 #define NAME "ctl"
 #else
-#error "one of FUZZ_SDP, FUZZ_ATT, FUZZ_TELNET, FUZZ_CTL"
+#error "one of FUZZ_SDP, FUZZ_ATT, FUZZ_TELNET, FUZZ_KEY, FUZZ_CTL"
 #endif
 
 #include <fcntl.h>
@@ -124,7 +128,7 @@ static size_t make_input(const struct seed *seeds, size_t n_seeds, uint8_t *b)
 
 /* ---- what the file under test needs from the rest of the daemon ---- */
 
-#if !defined(FUZZ_TELNET)
+#if !defined(FUZZ_TELNET) && !defined(FUZZ_KEY)
 void logmsg(const char *fmt, ...)
 {
 	(void)fmt;
@@ -336,6 +340,40 @@ static void one(const uint8_t *in, size_t n)
 	free(buf);
 	free(reply);
 	free(out);
+}
+
+#elif defined(FUZZ_KEY)
+/* ---- a key's line: what is taken is written again as a line that says the same ---- */
+
+#define SECRET	"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+static const struct seed seeds[] = {
+	S("btconsole-key-v1 any " SECRET),
+	S("btconsole-key-v1 nanopi-7 " SECRET " box=AA:BB:CC:00:11:67\n"),
+	S("btconsole-key-v1 pair " SECRET " box=AA:BB:CC:00:11:67 client=C0:11:22:33:44:5F/static\r\n"),
+	S(" client=aa:bb:cc:00:22:ab"),
+	S("/static"),
+	S(" "),
+};
+
+static void setup(void)
+{
+}
+
+static void one(const uint8_t *in, size_t n)
+{
+	struct lk_key k, again;
+	const char *why = NULL;
+	char line[LK_LINE_MAX];
+	size_t len;
+
+	if (lk_parse((const char *)in, n, &k, &why) < 0) {
+		if (!why)
+			abort();
+		return;
+	}
+	len = lk_line(&k, line, &why);
+	if (!len || len != strlen(line) || lk_parse(line, len, &again, &why) < 0 || memcmp(&k, &again, sizeof(k)))
+		abort();
 }
 
 #else

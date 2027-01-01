@@ -148,7 +148,7 @@ int main(void)
 	 * with what it asks of the link. A device's first line doesn't speak for its other users.
 	 */
 	{
-		struct link_info legacy = { 0, 1, 0, 0, 16, -1 }, sc = { 0, 1, 1, 0, 16, -1 }, best = { 1, 1, 1, 1, 16, -1 };
+		struct link_info legacy = { 0, 1, 0, 0, 16, -1, -1, 0, "" }, sc = { 0, 1, 1, 0, 16, -1, -1, 0, "" }, best = { 1, 1, 1, 1, 16, -1, -1, 0, "" };
 
 		CHECK(access_console(path, "AA:BB:CC:DD:EE:10", "remco", &legacy, &r) == -1 && strstr(r.why, "Secure Connections"),
 		      "10: remco's line has sc: not over a legacy link (%s)", r.why);
@@ -181,9 +181,41 @@ int main(void)
 		     "*                   *,!root\n");
 	}
 
+	/* a link with a given key: @NAME lines, and what its address counts for */
+	{
+		struct link_info own = { 1, 1, 1, 1, 16, -1, 1, 0, "laptop" }, all = { 1, 1, 1, 1, 16, -1, 1, 1, "office" };
+		struct link_info pair = { 1, 1, 1, 1, 16, -1, 0, 0, "" };
+		char o[ACCESS_WHO], a[ACCESS_WHO], p[ACCESS_WHO];
+
+		access_who(o, "AA:BB:CC:DD:EE:50", &own);
+		access_who(a, "AA:BB:CC:DD:EE:50", &all);
+		access_who(p, "AA:BB:CC:DD:EE:50", &pair);
+		CHECK(!strcmp(p, "AA:BB:CC:DD:EE:50") && !strcmp(o, "AA:BB:CC:DD:EE:50@laptop"), "who: %s %s", p, o);
+		file("AA:BB:CC:DD:EE:50   root\n"
+		     "@office              ops   given\n"
+		     "@laptop              kim\n");
+		CHECK(access_console(path, o, "root", &own, &r) == 1, "a key of its own: its address counts (%s)", r.why);
+		CHECK(access_console(path, o, "kim", &own, &r) == 1 && r.line == 3, "and its key's name");
+		CHECK(access_console(path, o, "ops", &own, &r) == 0, "but not another key's");
+		CHECK(access_console(path, a, "root", &all, &r) == 0, "a key for any client: its address lets nobody in");
+		CHECK(access_console(path, a, "ops", &all, &r) == 1 && r.given, "its key's name does");
+		CHECK(access_console(path, p, "ops", &pair, &r) == 0 && access_console(path, p, "root", &pair, &r) == 1, "a pairing");
+		file("AA:BB:CC:DD:EE:50   -\n@office   *\n");
+		CHECK(access_console(path, a, "ops", &all, &r) == 0 && r.deny, "a - for the address refuses it still");
+		file("@Office   *\n");
+		CHECK(lookup(a, NULL, &r) == 0, "a key's name is as it is written");
+		file("*   kim   given\n");
+		CHECK(access_console(path, a, "kim", &all, &r) == 1, "given, over a given key's link");
+		CHECK(access_console(path, p, "kim", &pair, &r) == -1 && strstr(r.why, "given key"), "and over a pairing's (%s)", r.why);
+		CHECK(access_set(path, "@office", "ops", "given") == 0 && strstr(slurp(), "@office") && lookup(a, "ops", &r) == 1, "allow @office");
+		CHECK(access_unset(path, "@office") == 1 && !strstr(slurp(), "@office"), "unlist @office");
+		file("@   *\n@a*b *\n");
+		CHECK(lookup("AA:BB:CC:DD:EE:51", NULL, &r) != 1, "not names");
+	}
+
 	/* a "-" for the device refuses it, beside other lines of its own and after a "*" line too */
 	{
-		struct link_info any = { 0, 1, 1, 1, 16, -1 };
+		struct link_info any = { 0, 1, 1, 1, 16, -1, -1, 0, "" };
 
 		file("*                   *\n"
 		     "AA:BB:CC:DD:EE:30   remco\n"
@@ -204,7 +236,7 @@ int main(void)
 		CHECK(access_console(path, "AA:BB:CC:DD:EE:40", "kim", &any, &r) == 1, "40: kim, by the * line");
 		/* before a name: is there anyone its lines would let in over this link? */
 		{
-			struct link_info jw = { 0, 1, 1, 0, 16, -1 };
+			struct link_info jw = { 0, 1, 1, 0, 16, -1, -1, 0, "" };
 			char why[160];
 
 			CHECK(!access_console_any(path, "AA:BB:CC:DD:EE:41", &jw, why, sizeof(why)) && strstr(why, "authenticated"),

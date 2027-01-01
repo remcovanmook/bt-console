@@ -87,3 +87,13 @@ void sdp_remove(uint32_t handle)
 {
 	(void)handle;
 }
+
+int own_set_key(const char *peer, int is_static, const uint8_t *le, int store, char *why, size_t len)
+{
+	(void)peer;
+	(void)is_static;
+	(void)le;
+	(void)store;
+	snprintf(why, len, "this build has no own backend");
+	return -1;
+}

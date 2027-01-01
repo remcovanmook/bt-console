@@ -78,6 +78,18 @@ struct gatt {
 };
 
 /*
+ * The BT_SECURITY_* level that a client's connections ask for. MEDIUM: any key, and the kernel pairs if there
+ * is none. HIGH, for a box that this machine has a given key for: an authenticated key, which a pairing without
+ * a passkey can't make.
+ */
+extern int gatt_security;
+
+/* The first exchange on an ATT channel, of the packet size, which the device answers: 0, or -1
+ * (g->err) after 2 s. A box's kernel can lose the first packet of a link, when it hears of the link itself only
+ * after it ("ACL packet for unknown connection handle"); then a new connection helps, not waiting. */
+int gatt_hello(struct gatt *g);
+
+/*
  * Start connecting to DST ("AA:BB:CC:DD:EE:FF") from adapter SRC (NULL: any): with PSM 0 its ATT
  * channel, else the L2CAP channel PSM, encrypted (which pairs if needed). A socket whose connect
  * is under way: poll it for POLLOUT, then ble_connect_finish. -errno if it couldn't start.

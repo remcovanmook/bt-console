@@ -18,6 +18,7 @@
 .Op Fl -key
 .Op Fl -sc
 .Op Fl -mitm
+.Op Fl -given
 .Op Fl -nopasswd
 .Op Fl -noconsole
 .Op Fl -forward Ar ports
@@ -35,6 +36,29 @@
 .Nm btconsole devices
 .Cm enrol
 .Ar who ...
+.Nm btconsole devices
+.Op Fl i | -adapter Ar hciN
+.Cm key new
+.Ar name
+.Op Fl -client Ar address
+.Op Fl -box Ar address
+.Op Fl -no-install
+.Op Fl -replace
+.Op Fl -restart-bluetoothd
+.Nm btconsole devices
+.Cm key install
+.Op Fl -replace
+.Op Fl -restart-bluetoothd
+.Op Ar file ...
+.Nm btconsole devices
+.Cm key use
+.Ar name box ...
+.Nm btconsole devices
+.Cm key show
+.Op Ar name
+.Nm btconsole devices
+.Cm key remove
+.Ar name
 .Nm btconsole pairing
 .Fl -now
 .Op Fl w Ar seconds
@@ -112,7 +136,9 @@ see
 for what its lines mean.
 Here
 .Ar who
-may also be the address of a device that hasn't paired yet, or
+may also be the address of a device that hasn't paired yet,
+.Li @ Ns Ar name
+for every device that has that given key, or
 .Ql *
 for the lines of every device without lines of its own.
 Changes count from the next connection.
@@ -146,7 +172,10 @@ Only over a link with Secure Connections: paired that way, and over Classic
 also encrypted with AES-CCM rather than E0.
 .It Fl -mitm
 Only over a link whose pairing was authenticated (a passkey or a comparison,
-not Just Works).
+not Just Works), or whose key was given.
+.It Fl -given
+Only over a link whose key was given to both sides
+.Pq Sx GIVEN KEYS .
 .It Fl -nopasswd
 Log in as its one user,
 .Fl -users Ar name ,
@@ -173,6 +202,63 @@ no forwards.
 .It Cm unlist Ar who ...
 Take all of its lines out.
 .El
+.Sh GIVEN KEYS
+A box and a client that both run Linux can be given a key for their link,
+instead of making one in a pairing.
+A key is one line of text, and all of it is a secret.
+It can be for one client, or for any client that has it.
+Given keys are for Bluetooth LE only.
+.Bl -tag -width Ds
+.It Cm key new Ar name
+On the box: make a key, put it in place here, and print it for the client.
+With
+.Fl -box
+or
+.Fl -no-install
+only print one, for any two machines; that needs neither root nor Bluetooth.
+.Bl -tag -width Ds
+.It Fl -client Ar address
+The client's adapter.
+Without it the key is for any client that has it.
+A box can have one such key, and it doesn't work while bluetoothd runs on the
+box.
+.It Fl -box Ar address
+The box's adapter.
+.El
+.It Cm key install Op Ar file ...
+Put the keys in the files in place on this machine; a file
+.Ql -
+is the standard input.
+It finds out by the addresses whether this machine is a key's box or its
+client.
+Without a file: put the keys in place again that this machine has already.
+.It Cm key use Ar name box ...
+On a client: use a key that doesn't say for which box it is with these boxes,
+by address, or by name from a scan.
+.It Cm key show Op Ar name
+This machine's keys, and whether they are in place.
+With
+.Ar name ,
+print that key.
+.It Cm key remove Ar name
+Take a key away, and end the links that use it.
+.El
+.Pp
+.Fl -replace
+also puts a key in place where the device has another key, or is paired.
+.Pp
+.Fl -restart-bluetoothd
+restarts bluetoothd where it runs, because it reads its keys only as it starts.
+That ends every Bluetooth connection of the machine.
+Without it
+.Cm install
+keeps the key, and says that it isn't in place yet.
+.Pp
+A client never pairs with a box that it was given a key for, and connects to it
+over LE only.
+If the box doesn't have the key, the connection fails.
+.Pp
+The enrolment passkey isn't asked of a device with a given key.
 .Sh PAIRING MODE
 The box pairs only while pairing mode is open: discoverable over BLE and
 pairable until the first device pairs, or for the window.
@@ -226,6 +312,18 @@ Whether it is set, and how many devices are enrolled.
 .El
 .Sh FILES
 .Bl -tag -width Ds
+.It Pa /etc/btconsole/keys.d/*.key
+The given keys, one in each file.
+A file that isn't root's, or that others can read or write, isn't used.
+The box reads them at its start and at
+.Nm btconsole Cm reload ;
+a key whose file is gone is taken away.
+.It Pa /etc/btconsole/clients
+Clients that the box makes a key for by itself, a line for each:
+.Ar address Op Ar name .
+.It Pa /etc/btconsole/given
+On a client, the boxes that it has a given key for.
+It holds no secrets.
 .It Pa /etc/btconsole/access
 The access list.
 .It Pa /etc/btconsole/passkey

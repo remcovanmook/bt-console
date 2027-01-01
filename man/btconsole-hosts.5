@@ -88,6 +88,13 @@ The client then sends a key login over RFCOMM and GATT too; without it, only
 over the L2CAP channel, or when a user is named, so that a serial adapter is
 never sent one.
 The client writes it.
+.It Cm key= Ns Ar name
+This machine was given a key for the box
+.Po Nm btconsole devices Cm key ,
+.Xr btconsole-devices 8
+.Pc .
+The client then never pairs with it, also when the key is missing here.
+The client writes it.
 .It Cm last= Ns Cm rfcomm | l2cap | gatt
 The transport that won the last connection.
 .It Cm rfcomm_ms= Ns Ar ms , Cm l2cap_ms= Ns Ar ms

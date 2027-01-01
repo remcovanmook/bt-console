@@ -9,6 +9,9 @@
  *   status             the transports and the sessions
  *   reload             "reloaded" and a line per change, or "error ...": the configuration again
  *   drop ADDRESS       "dropped ADDRESS sessions=N": that device's sessions and links end
+ *   drop @NAME         "dropped @NAME devices=N": those of every device that has the given key NAME
+ *   keys               "keys"; the given keys' directory again, a line per change; then for each key
+ *                      "key NAME for=ADDRESS|any adapter=ADDRESS state=ok", or state= and what is wrong
  *   pair [SECONDS]     "open", "refused ADDRESS" for a device paired already, then "paired
  *                      ADDRESS" or "closed WHY"; the connection stays open until then.
  *                      Discoverable over BLE only (over classic too without BLE)
@@ -47,6 +50,8 @@
 #include "forward.h"
 #include "enrol.h"
 #include "ev.h"
+#include "given.h"
+#include "linkkey.h"
 #include "own.h"
 #include "peers.h"
 #include "share.h"
@@ -257,6 +262,7 @@ static void request(struct client *c, char *line)
 		rfcomm_status(say, c);
 		ble_status(say, c);
 		forward_status(say, c);
+		given_say(say, c);
 		peers_status(say, c);
 	} else if (!strcmp(line, "scan") && c->status) {
 		scan_request(c, arg);
@@ -279,6 +285,12 @@ static void request(struct client *c, char *line)
 			say(c, "%s", h.lines[i]);
 			logmsg("reload: %s", h.lines[i]);
 		}
+	} else if (!strcmp(line, "keys")) {
+		say(c, "keys");
+		given_reload(say, c);
+		given_say(say, c);
+	} else if (!strcmp(line, "drop") && arg && arg[0] == '@' && lk_name_ok(arg + 1)) {
+		say(c, "dropped %s devices=%d", arg, given_drop(arg + 1));
 	} else if (!strcmp(line, "drop") && arg && str2ba(arg, &ba) == 0) {
 		say(c, "dropped %s sessions=%d", arg, peers_drop(arg));
 	} else if (!strcmp(line, "drop")) {

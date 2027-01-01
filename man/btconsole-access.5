@@ -45,7 +45,13 @@ A line is at most 1023 characters, and a device has at most 32 lines.
 .It Ar device
 A Bluetooth address,
 .Ql AA:BB:CC:DD:EE:FF ,
-in either case; or
+in either case;
+.Li @ Ns Ar name
+for every device whose link has that given key
+.Po Nm btconsole devices Cm key ,
+.Xr btconsole-devices 8
+.Pc ;
+or
 .Ql *
 for every device without lines of its own.
 .It Ar users
@@ -94,7 +100,9 @@ A classic link that was up before the server started is refused until it
 has reconnected.
 .It Cm mitm
 Only over a link whose pairing was authenticated: a passkey or a numeric
-comparison, not Just Works.
+comparison, not Just Works; or whose key was given.
+.It Cm given
+Only over a link whose key was given to both sides, not made in a pairing.
 .It Cm key
 These users log in with a key only, from their
 .Pa ~/.ssh/authorized_keys ,
@@ -141,6 +149,18 @@ Its users field must be
 the command decides who gets in.
 It goes last.
 .El
+.Sh DEVICES WITH A GIVEN KEY
+With a key for one client, the device's own lines are those for its address and
+those for the key's name.
+With a key for any client, everyone who has the key can take any address.
+So a line for the address doesn't let such a device in, only a line for the
+key's name or a
+.Ql *
+line.
+A
+.Ql -
+line for its address refuses it still.
+Its wrong passwords are counted by the key's name.
 .Sh WHICH LINE COUNTS
 .Bl -enum
 .It

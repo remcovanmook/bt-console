@@ -23,8 +23,6 @@
 #define HCI_LM_AUTH		0x0002
 #define HCI_LM_ENCRYPT		0x0004
 #define HCI_LM_FIPS		0x0040
-#define BT_SECURITY_HIGH	3
-#define BT_SECURITY_FIPS	4
 #ifndef SO_PROTOCOL
 #define SO_PROTOCOL		38
 #endif
@@ -333,6 +331,13 @@ void link_describe(char *out, size_t len, const char *storage, int dev, const bd
 	link_socket(fd, &li);
 	if (storage && local)
 		link_keys(storage, local, peer, &li);
+	if (given_facts && local) {
+		char l[18], p[18];
+
+		ba2str(local, l);
+		ba2str(peer, p);
+		given_facts(&li, l, p);
+	}
 	link_settle(&li);
 	link_format(&li, out, len);
 	link_add_addr(out, len, local);

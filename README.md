@@ -112,6 +112,24 @@ A device without Bluetooth LE (an old laptop, a classic-only serial app) can't s
 
 **Pair over LE, as above.** A computer that pairs over classic gets no LE key, and when an LE link from it drops, bluetoothd on the box forgets it, classic key and all. [docs/PAIRING.md](docs/PAIRING.md) explains, and has the fixes.
 
+### Keys without pairing
+
+A box and a client that both run Linux can be given the key for their link, instead of making one in a Bluetooth pairing. This avoids the P-256 curve that pairing rests on, and it can be done before the box is ever switched on. Run this on the client, with the address of its Bluetooth adapter:
+
+```bash
+ssh root@BOX btconsole devices key new laptop --client AA:BB:CC:DD:EE:FF | sudo btconsole devices key install --restart-bluetoothd -
+```
+
+`key new` makes a key on the box, puts it in place there and prints it. `key install` puts it in place on the client. `--restart-bluetoothd` is needed where bluetoothd runs, because it reads its keys only as it starts. It ends every Bluetooth connection of that machine.
+
+- **The key is a secret,** like an ssh private key. Whoever has it can connect to the box, up to the login.
+- **A key for any client:** leave out `--client`. This needs a box without bluetoothd.
+- **Images and Ansible:** put the key in `/etc/btconsole/keys.d/NAME.key` on the box, owned by root and with mode 0600.
+- **The client doesn't pair with such a box any more.** If the box has lost the key, the connection fails and btconsole says so.
+- **Bluetooth LE only.** macOS, Windows and phones can't be given a key, and go on pairing.
+
+[docs/LINK-KEYS.md](docs/LINK-KEYS.md) has the details, and what a stolen key gives away.
+
 ## Connect
 
 ```bash
@@ -383,9 +401,11 @@ AB:CD:EF:01:23:45   kim,ops
   - one name: that user, with no name prompt;
   - `*,!root`: anyone but those;
   - `-`: nothing for this device, wherever its line stands: beside other lines for it, or after a `*` line. (For the device `*` it is a line like any other: the first `*` line that allows a user does.)
+- **device:** an address, `@NAME` for every device that has the [given key](#keys-without-pairing) `NAME`, or `*`.
 - **options:**
   - `sc`: only over a link with Secure Connections: paired that way, and over Classic also encrypted with AES-CCM rather than E0. A classic link that was already up when btconsole started is refused until it has reconnected, because the adapter says only once which cipher a link has;
   - `mitm`: only over a link whose pairing was authenticated (a passkey or a comparison, not Just Works). Both count for the users of their own line, also where the device has other lines and the name is typed at the prompt;
+  - `given`: only over a link with a [given key](#keys-without-pairing), not one that comes from a pairing;
   - `key`: these users log in with a [key](#keys) only, never a password, on the console and for forwarding. Not with `*` or `nopasswd`;
   - `nopasswd`: no password: the device is logged in as its one user straight away (`login -f`, as a getty's autologin). Only with a single user name. The device is then the only key, so keep it to devices you'd trust with that account unlocked, and consider `sc` with it;
   - `noconsole`: no console for these users, only their forwards;

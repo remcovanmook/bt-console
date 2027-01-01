@@ -19,6 +19,10 @@ int parse_adapter(const char *s, struct adapter_sel *a);
 /* The address of adapter hciINDEX, or -1 if there's none. */
 int index_address(uint16_t index, bdaddr_t *ba);
 /* Is hciINDEX one that a selects? */
+/* Has it LE privacy on (an address that changes)? 1, 0, or -1: it can't be asked. */
+int adapter_privacy(uint16_t index);
+/* Is it powered up? */
+int adapter_powered(uint16_t index);
 int adapter_selected(const struct adapter_sel *a, uint16_t index);
 
 #endif

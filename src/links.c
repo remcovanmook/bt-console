@@ -17,8 +17,10 @@
 #include "bt.h"
 #include "daemon.h"
 #include "ev.h"
+#include "given.h"
 #include "link.h"
 #include "links.h"
+#include "own.h"
 #include "peers.h"
 #include "share.h"
 #include "util.h"
@@ -253,6 +255,9 @@ static void on_mgmt(int sock, short revents, void *ud)
 				remember(addr, idx, p[6]);
 			else
 				remember(addr, idx, 0);
+			/* first of all: the device asks for encryption any moment now */
+			if (b == BEARER_LE && backend != BACKEND_BLUETOOTHD && idx == own_index && !(p[7] & MGMT_DEV_INITIATED))
+				given_link_up(addr, p[6]);
 			peers_link_up(idx, addr, b, b == BEARER_LE ? !!(p[7] & MGMT_DEV_INITIATED) : -1);
 			if (backend == BACKEND_SHARE) {
 				size_t end = plen >= 13 ? 13 + (size_t)(p[11] | p[12] << 8) : 0, i;
@@ -301,6 +306,8 @@ static void on_mgmt(int sock, short revents, void *ud)
 			peers_link_down(addr, b);
 			if (backend == BACKEND_SHARE)
 				share_link_down(addr, b);
+			if (b == BEARER_LE)
+				given_link_down(addr);
 			if (backend == BACKEND_BLUETOOTHD)
 				bluez_link_down(addr, b);
 			break;
@@ -318,6 +325,8 @@ static void on_mgmt(int sock, short revents, void *ud)
 				 * mgmt socket but the one that asked, which gets only this */
 				addr_of(p + 3, addr, &b);
 				peers_link_down(addr, b);
+				if (b == BEARER_LE)
+					given_link_down(addr);
 				if (backend == BACKEND_BLUETOOTHD)
 					bluez_link_down(addr, b);
 				break;

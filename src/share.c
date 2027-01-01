@@ -32,6 +32,7 @@
 #include "daemon.h"
 #include "enrol.h"
 #include "ev.h"
+#include "given.h"
 #include "link.h"
 #include "own.h"
 #include "peers.h"
@@ -70,6 +71,8 @@ int share_bonded(const char *peer, int le)
 {
 	static char said[18];
 
+	if (le && given_admit(peer) == 0)	/* it has only the key made for it as it connected */
+		return 0;
 	if (!share_has_keys(peer, le))
 		return 0;
 	if (pairing_ours(own_addr_str, peer))
@@ -90,6 +93,37 @@ const char *share_storage(const char *peer)
 
 	snprintf(path, sizeof(path), KEY_DIR "/%s/%s/info", own_addr_str, peer);
 	return stat(path, &st) == 0 ? KEY_DIR : opt.storage;
+}
+
+int share_set_key(const char *peer, int is_static, const uint8_t *le, int store, char *why, size_t len)
+{
+	struct bts_peer p = { .address = peer, .random = is_static };
+
+	if (!bt)
+		return snprintf(why, len, "no adapter"), -1;
+	if (bts_set_keys(bt, &p, le, NULL, store) < 0)
+		return snprintf(why, len, "%s", bts_why()), -1;
+	if (store)
+		pairing_mark(own_addr_str, peer);	/* as one that pairing mode let in */
+	return 0;
+}
+
+int share_store_alone(const char *adapter, const char *peer, int is_static, const uint8_t le[16], char *why, size_t len)
+{
+	struct bts_config c = { .name = "btconsole-key", .adapter = adapter };
+	struct bts_peer p = { .address = peer, .random = is_static };
+	struct bts *b = bts_join(&c);
+	int r = !b ? -1 : le ? bts_set_keys(b, &p, le, NULL, 1) : bts_forget(b, peer);
+
+	if (r < 0)
+		snprintf(why, len, "%s", bts_why());
+	else if (le)
+		pairing_mark(adapter, peer);
+	else
+		pairing_unmark(adapter, peer);
+	if (b)
+		bts_leave(b);
+	return r;
 }
 
 /* ---- the advertisement: the console's service, and the name in the scan response ---- */
@@ -249,6 +283,7 @@ int share_pair_open(unsigned secs, int ble, char *why, size_t len)
 		logmsg("pairing mode: discoverable over classic too: hci%u isn't advertising the console", own_index);
 		ble = 0;
 	}
+	given_make_way();
 	spec.pairing.discoverable = !ble;	/* BLE only: classic stays connectable, the advertisement alone says discoverable */
 	window = bts_add(bt, &spec);
 	if (!window)
@@ -564,7 +599,7 @@ void share_name(const char *addr, const char *name)
 	size_t i;
 	FILE *f;
 
-	if (!bt || !name[0] || !(share_has_keys(addr, 0) || share_has_keys(addr, 1)))
+	if (!bt || !name[0] || given_waiting(addr) || !(share_has_keys(addr, 0) || share_has_keys(addr, 1)))
 		return;
 	snprintf(clean, sizeof(clean), "%s", name);
 	for (i = 0; clean[i]; i++)	/* the device says what its name is: no line of its own making */

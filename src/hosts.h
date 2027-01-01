@@ -7,7 +7,7 @@
  *   lab     classic=11:22:33:44:55:77 user=ops identity=~/.ssh/lab_ed25519 identity=root:~/.ssh/lab_sk
  *
  * classic= and channel= are for RFCOMM, le= for Bluetooth LE (macOS writes a CoreBluetooth ID
- * there), profile= names a BLE serial adapter's kind; user= and identity= are who logs in, with
+ * there), key=NAME says that this machine was given a key for the box (docs/LINK-KEYS.md), profile= names a BLE serial adapter's kind; user= and identity= are who logs in, with
  * which key first, as ssh's User and IdentityFile (written by hand; identity=USER:FILE is that user's key,
  * and there can be several); last= and the times are what the client
  * learned connecting (btconsole.c). Keys it doesn't know are kept as they are. Also read: lines of
@@ -32,6 +32,7 @@ struct host {
 	char identity[HOST_IDENTITIES][256];	/* identity=FILE or USER:FILE: a key file to offer first (ca_identity()) */
 	int nidentity;
 	int box;		/* box=btconsole: it is btconsole serve (it sent a link report), so it takes a key login */
+	char key[33];		/* key=: this machine was given a key for it, by that name: never pair with it (givenkeys.h) */
 	char last[8];		/* "rfcomm", "l2cap", "gatt" or "" */
 	long rfcomm_ms, l2cap_ms;	/* 0: not known */
 	char other[256];	/* key=value fields this client doesn't know, as they were */

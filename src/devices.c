@@ -37,6 +37,7 @@
 #include "bt.h"
 #include "devices.h"
 #include "enrol.h"
+#include "linkkey.h"
 #include "util.h"
 
 #define MAX_DEVICES 64
@@ -146,6 +147,9 @@ static int list_store(const char *root, const char *adapter, struct bt_device *d
 int control_request(const char *given, const char *line, char *why, size_t len) __attribute__((weak));
 int control_read_line(int fd, char *buf, size_t len) __attribute__((weak));
 int control_daemon(void) __attribute__((weak));
+/* The given keys' command (keycmd.c), weak for the same reason */
+int key_main(int argc, char **argv, const char *adapter) __attribute__((weak));
+void key_forget(const char *address) __attribute__((weak));
 
 /*
  * The key files are root's: btconsole serve reads them for the members of its --control-group. As
@@ -505,10 +509,11 @@ static void devices_usage(FILE *f)
 		"       btconsole devices untrust WHO... | --all       take away trust\n"
 		"       btconsole devices remove [--yes] WHO...        delete the bond: no more console access\n"
 		"       btconsole devices enrol WHO...                 enrol without the passkey\n"
-		"       btconsole devices allow WHO... [--users LIST] [--key] [--sc] [--mitm] [--nopasswd]\n"
-		"                                   [--noconsole] [--forward PORTS] [--command CMD]\n"
+		"       btconsole devices allow WHO... [--users LIST] [--key] [--sc] [--mitm] [--given]\n"
+		"                                   [--nopasswd] [--noconsole] [--forward PORTS] [--command CMD]\n"
 		"       btconsole devices deny WHO...                  no console, no forwards\n"
 		"       btconsole devices unlist WHO...                take its lines out of the access list\n"
+		"       btconsole devices key ...                      keys given to both sides, without pairing (key --help)\n"
 		"\n"
 		"WHO is a number from the list, an address, a name, or a unique part of a name\n"
 		"(3 characters or more). remove asks first when run at a terminal.\n"
@@ -519,7 +524,8 @@ static void devices_usage(FILE *f)
 		"The access list, " ACCESS_FILE ", says which paired device gets which console.\n"
 		"Without it every paired device gets the usual login; with it, only the devices it\n"
 		"lets in. allow, deny and unlist write it; WHO can also be an address of a device that\n"
-		"hasn't paired yet, or \"*\": the lines for every device without lines of its own.\n"
+		"hasn't paired yet, \"@NAME\": every device that has the given key NAME, or \"*\": the\n"
+		"lines for every device without lines of its own.\n"
 		"A device can have a line per user: allow sets the line for exactly --users LIST (a\n"
 		"new one, or the one with that list); deny and unlist change all of its lines.\n"
 		"  --users LIST   who it may log in as: * (anyone: the usual login), names (only those;\n"
@@ -529,6 +535,7 @@ static void devices_usage(FILE *f)
 		"                 never a password\n"
 		"  --sc           only over a link paired with Secure Connections\n"
 		"  --mitm         only over a link with authenticated pairing (not Just Works)\n"
+		"  --given        only over a link with a given key (btconsole devices key)\n"
 		"  --nopasswd     logged in as its one user (--users NAME) without a password\n"
 		"  --noconsole    forwards only, no console\n"
 		"  --forward PORTS  the ports on this machine's localhost these users may reach with\n"
@@ -543,7 +550,7 @@ static int access_main(const char *cmd, int argc, char **argv, const char *adapt
 	const char *users = "*", *command = NULL, *forward = NULL;
 	char options[600] = "", *who[MAX_DEVICES];
 	sd_bus *bus = NULL;
-	int i, n = -1, r, rc = 0, nwho = 0, sc = 0, mitm = 0, nopasswd = 0, key = 0, noconsole = 0;
+	int i, n = -1, r, rc = 0, nwho = 0, sc = 0, mitm = 0, nopasswd = 0, key = 0, noconsole = 0, given = 0;
 	int allow = !strcmp(cmd, "allow");
 
 	for (i = 0; i < argc; i++) {
@@ -557,6 +564,8 @@ static int access_main(const char *cmd, int argc, char **argv, const char *adapt
 			sc = 1;
 		else if (allow && !strcmp(argv[i], "--mitm"))
 			mitm = 1;
+		else if (allow && !strcmp(argv[i], "--given"))
+			given = 1;
 		else if (allow && !strcmp(argv[i], "--nopasswd"))
 			nopasswd = 1;
 		else if (allow && !strcmp(argv[i], "--key"))
@@ -578,7 +587,7 @@ static int access_main(const char *cmd, int argc, char **argv, const char *adapt
 		return 2;
 	}
 	/* in the file's order: flags, forward=, then command=, which takes the rest of the line */
-	snprintf(options, sizeof(options), "%s%s%s%s%s%s%s", sc ? " sc" : "", mitm ? " mitm" : "", key ? " key" : "",
+	snprintf(options, sizeof(options), "%s%s%s%s%s%s%s%s", sc ? " sc" : "", mitm ? " mitm" : "", given ? " given" : "", key ? " key" : "",
 		 nopasswd ? " nopasswd" : "", noconsole ? " noconsole" : "", forward ? " forward=" : "", forward ? forward : "");
 	memmove(options, options + (options[0] == ' '), strlen(options));
 	if (command)
@@ -587,12 +596,20 @@ static int access_main(const char *cmd, int argc, char **argv, const char *adapt
 		snprintf(options + strlen(options), sizeof(options) - strlen(options), "%s", command);
 
 	for (i = 0; i < nwho; i++) {
-		char addr[18], name[200];
+		char addr[40], name[200];
 		int k;
 
 		if (!strcmp(who[i], "*")) {
 			snprintf(addr, sizeof(addr), "*");
 			snprintf(name, sizeof(name), "every device without a line of its own");
+		} else if (who[i][0] == '@') {
+			if (!key_main || !lk_name_ok(who[i] + 1)) {
+				fprintf(stderr, "btconsole: %s: not a key's name\n", who[i]);
+				rc = 1;
+				continue;
+			}
+			snprintf(addr, sizeof(addr), "%s", who[i]);
+			snprintf(name, sizeof(name), "devices with the key %s", who[i] + 1);
 		} else if (is_address(who[i])) {
 			for (k = 0; k < 17; k++)
 				addr[k] = k % 3 == 2 ? ':' : toupper((unsigned char)who[i][k]);
@@ -640,7 +657,7 @@ static int access_main(const char *cmd, int argc, char **argv, const char *adapt
 			       key ? " (with a key)" : "", forward, sc || mitm ? ", only with " : "",
 			       sc || mitm ? (sc && mitm ? "sc mitm" : sc ? "sc" : "mitm") : "");
 		if (!allow || !strcmp(users, "-")) {
-			char line[40], answer[128] = "";
+			char line[60], answer[128] = "";
 			int fd;
 
 			/* and not only from now on: what it has open ends, as for a device that is removed */
@@ -689,6 +706,8 @@ int devices_main(int argc, char **argv)
 	}
 	if (!strcmp(cmd, "allow") || !strcmp(cmd, "deny") || !strcmp(cmd, "unlist"))
 		return access_main(cmd, argc - argi, argv + argi, adapter[0] ? adapter : NULL);
+	if (!strcmp(cmd, "key") && key_main)
+		return key_main(argc - argi, argv + argi, adapter[0] ? adapter + strlen("/org/bluez/") : NULL);
 	if (strcmp(cmd, "list") && strcmp(cmd, "untrust") && strcmp(cmd, "remove") && strcmp(cmd, "enrol")) {
 		devices_usage(stderr);
 		return 2;
@@ -780,6 +799,8 @@ int devices_main(int argc, char **argv)
 				if (!fgets(yn, sizeof(yn), stdin) || (yn[0] != 'y' && yn[0] != 'Y'))
 					continue;
 			}
+			if (key_forget)		/* or a key it was given comes back */
+				key_forget(devs[k].address);
 			if (own || (!strcmp(cmd, "remove") && via_daemon)) {
 				char line[40];
 				int fd;
@@ -902,6 +923,25 @@ int dbus_paired_adapters(const char *address, char adapters[][18], int max)
 	}
 	sd_bus_unref(bus);
 	return k;
+}
+
+int dbus_remove(const char *address, const char *local)
+{
+	struct bt_device devs[MAX_DEVICES];
+	char addr[18];
+	sd_bus *bus;
+	int n, i, r = -1;
+
+	if (sd_bus_open_system(&bus) < 0)
+		return -1;
+	n = list_paired(bus, NULL, devs, MAX_DEVICES);
+	for (i = 0; i < n; i++)
+		if (same_address(devs[i].address, address) && !strcasecmp(adapter_addr(devs[i].adapter, addr), local) &&
+		    sd_bus_call_method(bus, "org.bluez", devs[i].adapter, "org.bluez.Adapter1", "RemoveDevice", NULL, NULL, "o",
+				       devs[i].path) >= 0)
+			r = 0;
+	sd_bus_unref(bus);
+	return r;
 }
 
 int dbus_print_paired(void)

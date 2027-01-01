@@ -22,11 +22,12 @@ static const char *tri(int v) { return v < 0 ? "?" : v ? "yes" : "no"; }
 
 void link_format(const struct link_info *li, char *out, size_t len)
 {
-	snprintf(out, len, "link=%s encryption=%s keysize=%d mitm=%s%s",
+	snprintf(out, len, "link=%s encryption=%s keysize=%d mitm=%s%s%s",
 		 li->le < 0 ? "?" : li->le ? "le" : "classic",
 		 li->encrypted == 0 ? "none" : li->sc == 1 ? "sc" : li->sc == 0 ? "legacy" : li->encrypted == 1 ? "yes" : "?",
 		 li->keysize, tri(li->mitm),
-		 li->le != 0 || li->cipher < 0 ? "" : li->cipher == CIPHER_E0 ? " cipher=e0" : " cipher=aes-ccm");
+		 li->le != 0 || li->cipher < 0 ? "" : li->cipher == CIPHER_E0 ? " cipher=e0" : " cipher=aes-ccm",
+		 li->given == 1 ? " key=given" : "");
 }
 
 static const char *field(const char *s, const char *key)
@@ -59,6 +60,8 @@ void link_parse(const char *s, struct link_info *li)
 		li->mitm = !strncmp(v, "yes", 3) ? 1 : !strncmp(v, "no", 2) ? 0 : -1;
 	if ((v = field(s, "cipher")))
 		li->cipher = !strncmp(v, "e0", 2) ? CIPHER_E0 : !strncmp(v, "aes-ccm", 7) ? CIPHER_CCM : -1;
+	if ((v = field(s, "key")))
+		li->given = !strncmp(v, "given", 5) ? 1 : -1;
 }
 
 void link_ping_line(const char *pong, const struct link_info *local)
@@ -91,6 +94,8 @@ void link_merge(struct link_info *ours, const struct link_info *theirs)
 		ours->sc = 0;
 	if (ours->mitm < 0)
 		ours->mitm = theirs->mitm;
+	if (ours->given < 0)
+		ours->given = theirs->given;
 	if (theirs->keysize && (!ours->keysize || theirs->keysize < ours->keysize))
 		ours->keysize = theirs->keysize;
 }
@@ -141,7 +146,9 @@ int link_verdict(const struct link_info *li, char *what, size_t wlen, char *why,
 			 li->keysize);
 		return LINK_WEAK;
 	}
-	if (li->sc == 1)
+	if (li->sc == 1 && li->given == 1)
+		snprintf(what, wlen, "encrypted: Secure Connections%s, a given key, no pairing", key);
+	else if (li->sc == 1)
 		snprintf(what, wlen, "encrypted: Secure Connections%s, %s pairing", key,
 			 li->mitm == 1 ? "authenticated" : "Just Works");
 	else

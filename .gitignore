@@ -28,3 +28,6 @@ release/
 /btclient/btshare-src/
 /tests/nearby-test
 /tests/link-test
+/tests/linkkey-test
+tests/givenkeys-test
+/tests/fuzz-key

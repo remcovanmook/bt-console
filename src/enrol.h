@@ -16,6 +16,7 @@ int passkey_main(int argc, char **argv);
  * waits, 30 s and then twice as long each time, to ten minutes; a right one, or a quarter of an
  * hour without a wrong one, and the count is gone.
  */
+/* PEER: the device's address, or "@NAME" for all that have the given key NAME for any client */
 long tries_wait(const char *kind, const char *peer);	/* seconds still to wait; 0: none */
 /* A wrong one, for USER ("-": nobody in particular). 0, or -1 with errno: the count can't be kept. */
 int tries_wrong(const char *kind, const char *peer, const char *user);

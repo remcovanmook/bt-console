@@ -109,6 +109,8 @@ static int parse_line(char *line, int old, struct host *h, char *comment, size_t
 				snprintf(h->identity[h->nidentity++], sizeof(h->identity[0]), "%s", v);
 			else if (k == 3 && !strncmp(tok, "box", k) && !strcmp(v, "btconsole"))
 				h->box = 1;
+			else if (k == 3 && !strncmp(tok, "key", k) && *v && strlen(v) < sizeof(h->key))
+				snprintf(h->key, sizeof(h->key), "%s", v);
 			else if (k == 4 && !strncmp(tok, "last", k))
 				snprintf(h->last, sizeof(h->last), "%s", v);
 			else if (k == 9 && !strncmp(tok, "rfcomm_ms", k))
@@ -256,6 +258,8 @@ static void format(char *out, size_t len, const struct host *h, const char *comm
 		ADD(" identity=%s", h->identity[i]);
 	if (h->box)
 		ADD(" box=btconsole");
+	if (h->key[0])
+		ADD(" key=%s", h->key);
 	if (h->last[0])
 		ADD(" last=%s", h->last);
 	if (h->rfcomm_ms > 0)

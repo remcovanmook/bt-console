@@ -26,6 +26,8 @@
 #define BT_RCVMTU		13
 #define BT_SECURITY_LOW		1
 #define BT_SECURITY_MEDIUM	2
+#define BT_SECURITY_HIGH	3	/* an authenticated key */
+#define BT_SECURITY_FIPS	4
 
 #define HCI_DEV_NONE		0xffff
 #define HCI_CHANNEL_CONTROL	3	/* the management API */

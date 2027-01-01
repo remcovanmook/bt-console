@@ -141,6 +141,9 @@ struct ctl {			/* a control channel */
 	int used, fd, rfcomm, le, counted;
 	int dead;		/* it said something that isn't ours: close it */
 	bdaddr_t la, ra;	/* the box: its adapter, the device */
+	char who[ACCESS_WHO];	/* that device to the access list; "": not looked up yet (ctl_who()) */
+	char tries[40];		/* and to the count of wrong passwords */
+	int given;		/* its link's key was given to both sides */
 	char peer[18];
 	char line[LINE_MAX];
 	size_t linelen;
@@ -981,7 +984,36 @@ static void ctl_link(struct ctl *k, struct link_info *li)
 	link_kernel(-1, &k->la, &k->ra, li);
 	link_socket(k->fd, li);
 	link_keys(opt.storage, &k->la, &k->ra, li);
+	if (given_facts) {
+		char la[18];
+
+		ba2str(&k->la, la);
+		given_facts(li, la, k->peer);
+	}
 	link_settle(li);
+}
+
+/*
+ * Who K's device is to the access list (access_who()), and to the count of wrong passwords: its address, or,
+ * where its key is for any client and it can take any address, that key.
+ */
+static const char *ctl_who(struct ctl *k)
+{
+	struct link_info li;
+
+	if (!k->who[0]) {
+		ctl_link(k, &li);
+		access_who(k->who, k->peer, &li);
+		snprintf(k->tries, sizeof(k->tries), "%s%s", li.anyclient ? "@" : "", li.anyclient ? li.key : k->peer);
+		k->given = li.given == 1;
+	}
+	return k->who;
+}
+
+static const char *ctl_tries(struct ctl *k)
+{
+	ctl_who(k);
+	return k->tries;
 }
 
 /* What the access list and the link allow for a connection to port, and the local socket: 0, or -1
@@ -993,7 +1025,7 @@ static int conn_open(struct fwd *c, struct ctl *k, int udp, int port, char *why,
 
 	c->udp = udp;
 	c->port = port;
-	if (!access_forward(ACCESS_FILE, k->peer, k->a.user, udp, port, &r)) {
+	if (!access_forward(ACCESS_FILE, ctl_who(k), k->a.user, udp, port, &r)) {
 		snprintf(why, len, "%s", r.why);
 		return -1;
 	}
@@ -1516,7 +1548,7 @@ static void login_password(struct ctl *k)
 	}
 	/* the user's line, with its sc and mitm: before a password crosses a link the line doesn't take */
 	ctl_link(k, &li);
-	ok = access_forwarder(ACCESS_FILE, k->peer, k->a.user, &li, &ur);
+	ok = access_forwarder(ACCESS_FILE, ctl_who(k), k->a.user, &li, &ur);
 	if (ok <= 0) {
 		login_refuse(k, ur.why, ok ? "this user needs a better pairing from this device" : "not allowed");
 		return;
@@ -1571,7 +1603,7 @@ static void logged_in(struct ctl *k, const char *how)
 #define PW_FORGET_MS	900000
 
 static struct pw_count {
-	char peer[18];
+	char peer[40];	/* its address, or "@" and the key it has with any client's (ctl_who()) */
 	char user[33];	/* whom the wrong ones were for */
 	int others;	/* and for other users too */
 	int wrong;
@@ -1637,12 +1669,13 @@ static void pw_right(const char *peer, const char *user)
 }
 
 /* Is a password of PEER's being checked now, on a channel other than K? */
-static int pw_checking(const struct ctl *k)
+static int pw_checking(struct ctl *k)
 {
+	const char *who = ctl_tries(k);
 	int i;
 
 	for (i = 0; i < CTL_MAX; i++)
-		if (&ctls[i] != k && ctls[i].used && ctls[i].login == LG_CHECKING && !strcmp(ctls[i].peer, k->peer))
+		if (&ctls[i] != k && ctls[i].used && ctls[i].login == LG_CHECKING && !strcmp(ctls[i].tries, who))
 			return 1;
 	return 0;
 }
@@ -1662,13 +1695,13 @@ static void on_pw(int fd, short revents, void *ud)
 	k->pw_pid = 0;
 	buf[n > 0 ? n : 0] = 0;
 	if (n > 0 && buf[0] == '1') {
-		pw_right(k->peer, k->a.user);
+		pw_right(ctl_tries(k), k->a.user);
 		logged_in(k, "with a password");
 		return;
 	}
 	logmsg("%s: forward: %s", k->peer, n > 1 ? buf + 1 : "the password check failed");
 	if (n > 0 && buf[0] == '0')
-		pw_wrong(k->peer, k->a.user);
+		pw_wrong(ctl_tries(k), k->a.user);
 	if (++k->pw_tries >= PW_TRIES || (n > 0 && buf[0] == '-')) {
 		login_refuse(k, k->pw_tries >= PW_TRIES ? "3 wrong passwords" : "the password can't be checked",
 			     "wrong password");
@@ -1690,7 +1723,7 @@ static void login_key(struct ctl *k)
 		snprintf(why, sizeof(why), "keys are off (--no-pubkey)");
 	else {
 		ctl_link(k, &li);
-		ok = access_forwarder(ACCESS_FILE, k->peer, k->a.user, &li, &ur) > 0;
+		ok = access_forwarder(ACCESS_FILE, ctl_who(k), k->a.user, &li, &ur) > 0;
 		if (!ok)
 			snprintf(why, sizeof(why), "%s", ur.why);
 	}
@@ -1737,12 +1770,12 @@ static void ctl_login(struct ctl *k, const char *line)
 		k->want_l = !!strchr(want, 'L');
 		k->want_r = !!strchr(want, 'R');
 		/* the enrolment passkey gates forwards as it gates the console: asked there, on a terminal */
-		if (enrol_required() && !enrol_check(k->peer)) {
+		if (ctl_who(k) && enrol_required() && !k->given && !enrol_check(k->peer)) {
 			login_refuse(k, "the device isn't enrolled (the passkey is asked on the console)",
 				     "this device isn't enrolled: connect to the console once and enter the passkey");
 			return;
 		}
-		if (!access_forward_wanted(ACCESS_FILE, k->peer, k->want_l && !k->want_r, why, sizeof(why))) {
+		if (!access_forward_wanted(ACCESS_FILE, ctl_who(k), k->want_l && !k->want_r, why, sizeof(why))) {
 			login_refuse(k, why, "nothing to forward for this device");
 			return;
 		}
@@ -1801,13 +1834,13 @@ static void ctl_login(struct ctl *k, const char *line)
 				return;
 			}
 			pw[n] = 0;
-			if (pw_wait(k->peer) || pw_checking(k)) {
+			if (pw_wait(ctl_tries(k)) || pw_checking(k)) {
 				char why[100];
 
 				explicit_bzero(pw, sizeof(pw));
-				if (pw_wait(k->peer))
+				if (pw_wait(ctl_tries(k)))
 					snprintf(why, sizeof(why), "too many wrong passwords from this device: try again in %lld s",
-						 (pw_wait(k->peer) + 999) / 1000);
+						 (pw_wait(ctl_tries(k)) + 999) / 1000);
 				else
 					snprintf(why, sizeof(why), "another password from this device is being checked: one at a time");
 				login_refuse(k, why, why);
@@ -1916,7 +1949,7 @@ static void ctl_close(struct ctl *k)
 		kill(k->pw_pid, SIGKILL);	/* serve's reap() collects it */
 		/* a check the client didn't wait for: a right password is answered at once, so this was
 		 * a wrong one, or a client finding that out without its 3 s and without being counted */
-		pw_wrong(k->peer, k->a.user);
+		pw_wrong(ctl_tries(k), k->a.user);
 		k->pw_fd = -1;
 	}
 	if (k->counted)
@@ -2352,12 +2385,19 @@ void forward_reverse(const struct forward_spec *f, int n)
 
 /* An L2CAP socket to the box on psm, connecting. fd, or -1. */
 
+static int client_security = BT_SECURITY_MEDIUM;
+
+void forward_security(int level)
+{
+	client_security = level;
+}
+
 static int bt_connect(unsigned psm, int imtu)
 {
 	struct sockaddr_l2 local = { .l2_family = AF_BLUETOOTH, .l2_bdaddr = client_src,
 				     .l2_bdaddr_type = client_le ? BDADDR_LE_PUBLIC : 0 };
 	struct sockaddr_l2 to = box;
-	struct bt_security sec = { .level = BT_SECURITY_MEDIUM };
+	struct bt_security sec = { .level = (uint8_t)client_security };
 	int fd = socket(AF_BLUETOOTH, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, BTPROTO_L2CAP);
 
 	if (fd < 0)

@@ -56,6 +56,8 @@
 #include "console.h"
 #include "enrol.h"
 #include "forward.h"
+#include "givenkeys.h"
+#include "keycmd.h"
 #include "hosts.h"
 #include "kmsg.h"
 #include "link.h"
@@ -243,6 +245,7 @@ struct target {
 	int nfrom;
 	bdaddr_t le_src;	/* LE: from this adapter, if le_from */
 	int le_from;
+	char key[33];		/* this machine was given a key for the box: only that will do, and it never pairs */
 };
 
 static const struct option client_opts[] = {
@@ -466,6 +469,58 @@ static int parse_client(int argc, char **argv, int ping, struct target *t, struc
 
 /* ---- finding the box ---- */
 
+/*
+ * Was this machine given a key for the box (btconsole devices key)? Then nothing else will do: over LE only,
+ * the transport the key is for, from the adapter it is for, and with no pairing if the key is missing at either
+ * end. -1: it can't be used, and why was said.
+ */
+static int given_key(struct target *t)
+{
+	char adapter[18] = "", paired[4][18];
+	const char *addr = t->h.classic[0] ? t->h.classic : t->le;
+	int i, n, is_static = 0, listed;
+
+	listed = addr[0] && gk_boxes_find(GK_BOXES, addr, t->key, &is_static, adapter);
+	if (!listed && t->h.key[0])
+		snprintf(t->key, sizeof(t->key), "%s", t->h.key);
+	if (!t->key[0])
+		return 0;
+	if (t->no_ble) {
+		fprintf(stderr, "btconsole: %s has a given key (%s), which is for Bluetooth LE: not with --no-ble\n", t->who, t->key);
+		return -1;
+	}
+	if (!listed) {
+		fprintf(stderr, "btconsole: %s has a given key (%s), by its line in the hosts file, but it isn't installed on this "
+			"machine: sudo btconsole devices key install. (To pair with it instead, take key= out of that line.)\n", t->who, t->key);
+		return -1;
+	}
+	snprintf(t->le, sizeof(t->le), "%.17s", addr);
+	t->le_random = is_static;
+	if (t->adapter && (adapter_address(t->adapter, t->from[0]) < 0 || strcasecmp(t->from[0], adapter))) {
+		fprintf(stderr, "btconsole: the key %s for %s is for this machine's adapter %s, not for %s\n", t->key, t->who,
+			adapter, t->adapter);
+		return -1;
+	}
+	/* a missing key would have the kernel ask for a pairing. The daemon's keys are its own to keep, and only
+	 * root can read them: then the kernel is asked, and at this level it takes no pairing without a passkey */
+	n = no_bluetoothd() ? -1 : dbus_paired_adapters(t->le, paired, 4);
+	for (i = 0; i < n && strcasecmp(paired[i], adapter); i++)
+		;
+	if (n >= 0 && i == n) {
+		fprintf(stderr, "btconsole: the key %s for %s isn't in place any more: bluetoothd has forgotten it. To put it back:\n"
+			"  sudo btconsole devices key install --restart-bluetoothd\n", t->key, t->who);
+		return -1;
+	}
+	t->no_rfcomm = 1;
+	snprintf(t->from[0], sizeof(t->from[0]), "%s", adapter);
+	t->nfrom = 1;
+	t->le_from = 1;
+	str2ba(adapter, &t->le_src);
+	gatt_security = BT_SECURITY_HIGH;
+	forward_security(BT_SECURITY_HIGH);
+	return 0;
+}
+
 /* WHO: an address, a name from the hosts file, a paired device's name, or one an LE scan finds. */
 static int resolve(struct target *t, const char *who)
 {
@@ -548,6 +603,11 @@ static int resolve(struct target *t, const char *who)
 	if (!t->want.profile && !t->want.service && t->h.profile[0] && ble_profile_named(t->h.profile))
 		t->want.profile = t->h.profile;
 
+	if (given_key(t) < 0)
+		return -1;
+	if (t->key[0])
+		return 0;
+
 	/* Where from: -i, else the adapter(s) paired with the box, else what the kernel picks. */
 	if (t->adapter) {
 		if (adapter_address(t->adapter, t->from[0]) < 0) {
@@ -586,7 +646,7 @@ struct rf {
 };
 
 struct le {
-	int on, phase, fd, err;
+	int on, phase, fd, err, lost, again;
 	long long start, deadline;
 	struct gatt g;		/* the ATT channel, from phase CHANNEL on */
 	char why[240];
@@ -695,6 +755,17 @@ static void le_start(const struct target *t, struct le *l)
 	      t->le_from ? " from " : "", t->le_from ? t->from[0] : "");
 }
 
+/* The link is there but WHY: close it, and connect anew. -1, for le_done(): nothing won yet. */
+static int le_again(const struct target *t, struct le *l, const char *why)
+{
+	trace(t, "le: %s: connecting again", why);
+	close(l->g.fd);
+	l->g.fd = -1;
+	usleep(300000);
+	le_start(t, l);
+	return -1;
+}
+
 /* Subscribe to the service the ATT channel found: 1 if that worked. */
 static int le_subscribe(const struct target *t, struct le *l)
 {
@@ -745,7 +816,24 @@ static int le_done(const struct target *t, struct le *l, int e, int probe, int m
 	 * client knows (box=btconsole), and with --encrypt, it is asked for here, and not having it
 	 * is the end of this way in: no session in the clear where an encrypted one was meant.
 	 */
-	if ((t->encrypt || t->h.box) && gatt_encrypt(&l->g) < 0) {
+	/* a box may only now be making this client's key (given.c): once it has answered something, it has */
+	if (t->key[0] && gatt_hello(&l->g) < 0) {
+		if (l->lost++ < 2)
+			return le_again(t, l, l->g.err);
+		le_fail(t, l, EPROTO, l->g.err);
+		return -1;
+	}
+	if (t->key[0] && gatt_encrypt(&l->g) < 0) {
+		int e = errno;
+
+		if (!l->again++)
+			return le_again(t, l, strerror(e));
+		snprintf(why, sizeof(why), "the box doesn't have the key %s that this machine was given for it, or it isn't "
+			 "the box: not connected, and not paired either", t->key);
+		le_fail(t, l, EPROTO, why);
+		return -1;
+	}
+	if (!t->key[0] && (t->encrypt || t->h.box) && gatt_encrypt(&l->g) < 0) {
 		char e[280];
 
 		snprintf(e, sizeof(e), "the link can't be encrypted (%s)%s", strerror(errno),
@@ -965,6 +1053,7 @@ static void remember(struct target *t, const struct conn *c)
 	if (c->how == GATT && !h->profile[0] && strcmp(c->g.profile, BLE_SERVE_PROFILE) &&
 	    ble_profile_named(c->g.profile))
 		snprintf(h->profile, sizeof(h->profile), "%s", c->g.profile);
+	snprintf(h->key, sizeof(h->key), "%s", t->key);
 	snprintf(h->last, sizeof(h->last), "%s", transport[c->how]);
 	if (ms)
 		*ms = *ms > 0 ? (3 * *ms + c->ms) / 4 : c->ms;
@@ -996,7 +1085,9 @@ static void explain(const struct target *t, const struct conn *c)
 		return;
 	e = c->le_err;
 	fprintf(stderr, "btconsole: le to %s (%s address): %s\n", t->le, t->le_random ? "random" : "public", c->le_why);
-	if (e == EHOSTDOWN || e == ETIMEDOUT || e == ECONNREFUSED || e == EHOSTUNREACH)
+	if (t->key[0] && (e == EHOSTDOWN || e == ETIMEDOUT || e == EHOSTUNREACH))	/* its address is known for certain */
+		fprintf(stderr, "  (out of range, switched off, or connected to someone else)\n");
+	else if (e == EHOSTDOWN || e == ETIMEDOUT || e == ECONNREFUSED || e == EHOSTUNREACH)
 		fprintf(stderr, "  (out of range, switched off, connected to someone else, or its address is a %s one: %s)\n",
 			t->le_random ? "public" : "random", t->le_random ? "leave out -r" : "try -r");
 	else if (e == EBUSY)

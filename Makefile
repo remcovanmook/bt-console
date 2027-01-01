@@ -42,7 +42,8 @@ SRCS      := src/btconsole.c src/serve.c src/rfcomm.c src/control.c src/ev.c src
 	     src/links.c $(OWNSRC) src/ble.c src/bluez.c src/pairing.c src/devices.c \
 	     src/forward.c src/gatt.c src/telnet.c src/blescan.c src/nearby.c src/nearby-read.c src/hosts.c \
 	     src/access.c src/console.c src/enrol.c src/kmsg.c src/link.c src/linkreport.c src/session.c \
-	     src/sha512crypt.c src/term.c src/util.c $(CRYPTO) $(LOGIN) $(CLIENTKEYS)
+	     src/sha512crypt.c src/term.c src/util.c src/linkkey.c src/givenkeys.c src/given.c src/keycmd.c \
+	     $(CRYPTO) $(LOGIN) $(CLIENTKEYS)
 override CFLAGS += -I$(BASU)/include -pthread
 override LDLIBS += $(LIBBASU) -pthread -lrt -lm
 
@@ -155,7 +156,7 @@ uninstall:
 		$(addprefix $(DESTDIR)$(MANDIR)/man8/,$(notdir $(MAN8)))
 
 # Unit tests (no Bluetooth needed).
-check: tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test tests/term-test tests/sshkey-test tests/login-test tests/ctl-test tests/nearby-test tests/link-test
+check: tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test tests/term-test tests/sshkey-test tests/login-test tests/ctl-test tests/nearby-test tests/link-test tests/linkkey-test tests/givenkeys-test
 	tests/kmsg-test
 	tests/peers-test
 	tests/access-test
@@ -166,6 +167,8 @@ check: tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test tests
 	tests/ctl-test
 	tests/nearby-test
 	tests/link-test
+	tests/linkkey-test
+	tests/givenkeys-test
 	tools/check-man.sh
 
 tests/kmsg-test: tests/kmsg-test.c src/kmsg.c src/kmsg.h
@@ -191,6 +194,15 @@ tests/nearby-test: tests/nearby-test.c src/nearby-read.c src/gatt.c src/telnet.c
 tests/link-test: tests/link-test.c src/link.c src/linkreport.c src/access.c $(HDRS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $(LDFLAGS) -o $@ tests/link-test.c src/link.c src/linkreport.c src/access.c
 
+# a key given to both sides of a link, against OpenSSL's HKDF (tests/linkkey-test.c)
+tests/linkkey-test: tests/linkkey-test.c src/linkkey.c $(CRYPTO) $(HDRS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $(LDFLAGS) -o $@ tests/linkkey-test.c src/linkkey.c $(CRYPTO)
+
+# the given keys' files, and which side of a key a machine is (tests/givenkeys-test.c)
+GIVENTEST := src/givenkeys.c src/linkkey.c src/link.c src/linkreport.c
+tests/givenkeys-test: tests/givenkeys-test.c $(GIVENTEST) $(CRYPTO) $(HDRS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $(LDFLAGS) -o $@ tests/givenkeys-test.c $(GIVENTEST) $(CRYPTO)
+
 # SSH keys and signatures, against ssh-keygen's (tests/sshkey-test.c, tests/sshkey/)
 tests/sshkey-test: tests/sshkey-test.c $(CRYPTO) src/sshagent.c src/clientauth.c $(HDRS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $(LDFLAGS) -o $@ tests/sshkey-test.c $(CRYPTO) src/sshagent.c src/clientauth.c
@@ -200,7 +212,7 @@ tests/login-test: tests/login-test.c $(LOGIN) $(CRYPTO) src/access.c src/util.c 
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc -DSTATE_DIR='"$(CURDIR)/tests/tries-test.d"' $(LDFLAGS) -o $@ tests/login-test.c $(LOGIN) $(CRYPTO) src/access.c src/util.c src/sha512crypt.c src/enrol.c
 
 # Fuzzers for what reads the other end's bytes (tests/fuzz.c): the SDP and ATT servers, the Telnet
-# decoder, and the box's side of the forwarding control channel. They say something only under the
+# decoder, a key's line, and the box's side of the forwarding control channel. They say something only under the
 # sanitizers: make fuzz CC=gcc LDFLAGS= CFLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined"
 FUZZ_INPUTS ?= 200000
 # FUZZ_SEED=N: other inputs than the fixed ones (CI gives each run its own; the output names it)
@@ -208,10 +220,11 @@ FUZZ_SEED ?=
 # no access list, passkey or control socket of this machine's: the lines fuzzed must not reach them
 FUZZ_FLAGS := -Isrc -Wno-unused-function -Wno-unused-variable -Wno-unused-const-variable \
 	      -USYSCONFDIR -DSYSCONFDIR='"/nonexistent/btconsole-fuzz"'
-fuzz: tests/fuzz-sdp tests/fuzz-att tests/fuzz-telnet tests/fuzz-ctl
+fuzz: tests/fuzz-sdp tests/fuzz-att tests/fuzz-telnet tests/fuzz-key tests/fuzz-ctl
 	tests/fuzz-sdp $(FUZZ_INPUTS) $(FUZZ_SEED)
 	tests/fuzz-att $(FUZZ_INPUTS) $(FUZZ_SEED)
 	tests/fuzz-telnet $(FUZZ_INPUTS) $(FUZZ_SEED)
+	tests/fuzz-key $(FUZZ_INPUTS) $(FUZZ_SEED)
 	tests/fuzz-ctl $(FUZZ_INPUTS) $(FUZZ_SEED)
 
 tests/fuzz-sdp: tests/fuzz.c src/sdp.c $(HDRS)
@@ -222,6 +235,9 @@ tests/fuzz-att: tests/fuzz.c src/gattd.c $(HDRS)
 
 tests/fuzz-telnet: tests/fuzz.c src/telnet.c src/telnet.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(FUZZ_FLAGS) -DFUZZ_TELNET $(LDFLAGS) -o $@ tests/fuzz.c
+
+tests/fuzz-key: tests/fuzz.c src/linkkey.c $(CRYPTO) $(HDRS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(FUZZ_FLAGS) -DFUZZ_KEY $(LDFLAGS) -o $@ tests/fuzz.c $(CRYPTO)
 
 # the control channel's lines reach the login's own code: the real access list, key and signature checks
 FUZZ_CTL := src/access.c src/auth.c src/pubkey.c src/crypt.c src/sha512crypt.c src/ev.c src/linkreport.c $(CRYPTO) $(CLIENTKEYS)
@@ -239,7 +255,7 @@ tests/peers-test: tests/peers-test.c src/peers.c $(HDRS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $(LDFLAGS) -o $@ tests/peers-test.c src/peers.c
 
 clean:
-	rm -f btconsole btconsole.service.tmp bluetooth-compat.conf.tmp tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test tests/term-test tests/sshkey-test tests/login-test tests/ctl-test tests/nearby-test \
-		tests/fuzz-sdp tests/fuzz-att tests/fuzz-telnet tests/fuzz-ctl
+	rm -f btconsole btconsole.service.tmp bluetooth-compat.conf.tmp tests/kmsg-test tests/peers-test tests/access-test tests/hosts-test tests/term-test tests/sshkey-test tests/login-test tests/ctl-test tests/nearby-test tests/link-test tests/linkkey-test tests/givenkeys-test \
+		tests/fuzz-sdp tests/fuzz-att tests/fuzz-telnet tests/fuzz-key tests/fuzz-ctl
 
 .PHONY: all check fuzz install install-bin install-conf install-systemd install-procd install-openrc install-sysvinit install-runit install-sdp install-man uninstall clean

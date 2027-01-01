@@ -11,7 +11,12 @@
  *   11:22:33:44:55:66   ops          sc
  *   22:33:44:55:66:77   *            command=/usr/bin/picocom -b 115200 /dev/ttyUSB0
  *   33:44:55:66:77:88   backup       noconsole forward=22/tcp,51820/udp
+ *   @office              remco,ops
  *   *                   *,!root
+ *
+ * The device is its address, or @NAME: any device whose link has the given key NAME (docs/LINK-KEYS.md).
+ * With a key for any client only @NAME and * lines let it in, whatever its address, and a "-" line for its
+ * address refuses it still.
  *
  * Which lines count: the first line that matches the device says whether its address's lines or
  * the * lines count (a device with lines of its own: those). Among them, the first line that
@@ -28,6 +33,7 @@
  * options:
  *   sc           only over a link paired with Secure Connections
  *   mitm         only over a link whose pairing was authenticated (not Just Works)
+ *   given        only over a link whose key was given to both sides, not made in a pairing
  *   key          these users log in with a key only (~/.ssh/authorized_keys), never a password;
  *                needs users other than *
  *   nopasswd     no password: the device is logged in as its one user (login -f); needs a
@@ -81,6 +87,41 @@ static int is_address(const char *s)
 		if (i % 3 == 2 ? s[i] != ':' : !isxdigit((unsigned char)s[i]))
 			return 0;
 	return 1;
+}
+
+/* "@NAME", a given key's (lk_name_ok(), linkkey.c) */
+static int is_key(const char *s)
+{
+	size_t i, n = strlen(s);
+
+	if (n < 2 || n > 33 || s[0] != '@' || !isalnum((unsigned char)s[1]))
+		return 0;
+	for (i = 1; i < n; i++)
+		if (!isalnum((unsigned char)s[i]) && s[i] != '.' && s[i] != '_' && s[i] != '-')
+			return 0;
+	return 1;
+}
+
+void access_who(char out[ACCESS_WHO], const char *address, const struct link_info *li)
+{
+	if (li && li->given == 1 && li->key[0])
+		snprintf(out, ACCESS_WHO, "%.17s@%s%s", address, li->key, li->anyclient ? "*" : "");
+	else
+		snprintf(out, ACCESS_WHO, "%.17s", address);
+}
+
+/* Is DEV, a line's device other than *, PEER (access_who())? DENY: the line refuses. */
+static int is_peer(const char *dev, const char *peer, int deny)
+{
+	const char *key = strchr(peer, '@');
+	size_t n = key ? strcspn(key, "*") : 0;
+
+	if (dev[0] == '@')	/* a key's name is a file's: as it is written */
+		return key && strlen(dev) == n && !strncmp(dev, key, n);
+	if (key && key[n] == '*' && !deny)
+		return 0;
+	return key ? strlen(dev) == (size_t)(key - peer) && !strncasecmp(dev, peer, (size_t)(key - peer)) :
+	       !strcasecmp(dev, peer);
 }
 
 int access_valid_forward(const char *list)
@@ -174,8 +215,8 @@ static int parse_line(char *line, char *dev, size_t devlen, struct access_rule *
 		if (*p)
 			*p++ = 0;
 	}
-	if (strcmp(tok[0], "*") && !is_address(tok[0])) {
-		snprintf(r->why, sizeof(r->why), "\"%.40s\" isn't an address or *", tok[0]);
+	if (strcmp(tok[0], "*") && !is_address(tok[0]) && !is_key(tok[0])) {
+		snprintf(r->why, sizeof(r->why), "\"%.40s\" isn't an address, @KEY or *", tok[0]);
 		return -1;
 	}
 	snprintf(dev, devlen, "%s", tok[0]);
@@ -209,6 +250,8 @@ static int parse_line(char *line, char *dev, size_t devlen, struct access_rule *
 			r->sc = 1;
 		else if (!strcmp(tok[2], "mitm"))
 			r->mitm = 1;
+		else if (!strcmp(tok[2], "given"))
+			r->given = 1;
 		else if (!strcmp(tok[2], "nopasswd"))
 			r->nopasswd = 1;
 		else if (!strcmp(tok[2], "key"))
@@ -259,8 +302,8 @@ static int parse_line(char *line, char *dev, size_t devlen, struct access_rule *
 static int load_group(const char *file, const char *peer, struct access_rule *g, int *n, int *old)
 {
 	struct access_rule cur, refusal;
-	char line[1024], dev[24], group[24] = "";
-	int ln = 0, rc, refused = 0;
+	char line[1024], dev[40];
+	int ln = 0, rc, refused = 0, group = 0;	/* group: which lines count: 1 the device's own, 2 the * lines */
 	FILE *f;
 
 	*n = 0;
@@ -278,6 +321,8 @@ static int load_group(const char *file, const char *peer, struct access_rule *g,
 	}
 	/* The whole file, even after a match: a broken line anywhere refuses everyone. */
 	while (fgets(line, sizeof(line), f)) {
+		int which;
+
 		ln++;
 		if (!strchr(line, '\n') && !feof(f)) {
 			snprintf(g[0].why, sizeof(g[0].why), "%s line %d: too long (everyone refused until it's fixed)", file, ln);
@@ -299,18 +344,19 @@ static int load_group(const char *file, const char *peer, struct access_rule *g,
 		 * would let it in, or after a "*" line that came first. A refusal that is in the file
 		 * and doesn't refuse is the one mistake nobody would find.
 		 */
-		if (cur.deny && !refused && !strcasecmp(dev, peer)) {
+		if (cur.deny && !refused && strcmp(dev, "*") && is_peer(dev, peer, 1)) {
 			refused = 1;
 			refusal = cur;
 			refusal.line = ln;
 		}
-		if (!group[0] && (!strcmp(dev, "*") || !strcasecmp(dev, peer)))
-			snprintf(group, sizeof(group), "%s", dev);
-		if (!group[0] || strcasecmp(dev, group))
+		which = !strcmp(dev, "*") ? 2 : is_peer(dev, peer, cur.deny) ? 1 : 0;
+		if (!group)
+			group = which;
+		if (!which || which != group)
 			continue;
 		if (*n == GROUP_MAX) {
 			snprintf(g[0].why, sizeof(g[0].why), "%s line %d: more than %d lines for %s (everyone refused until it's fixed)",
-				 file, ln, GROUP_MAX, group);
+				 file, ln, GROUP_MAX, dev);
 			goto bad;
 		}
 		cur.line = ln;
@@ -530,6 +576,11 @@ int access_link_ok(const struct access_rule *r, const struct link_info *li, char
 			 li->mitm == 0 ? "was paired with Just Works" : "doesn't say how it was paired");
 		return 0;
 	}
+	if (r->given && li->given != 1) {
+		snprintf(why, len, "it needs a given key, and this link's %s",
+			 li->given == 0 ? "comes from a pairing" : "isn't known to be one");
+		return 0;
+	}
 	return 1;
 }
 
@@ -591,8 +642,8 @@ static void describe_line(const struct access_rule *r, char *buf, size_t len)
 		snprintf(buf + at, len - at, "%srefused%s%s%s", at ? "; " : "", r->forward[0] ? " forward=" : "",
 			 r->forward, r->forward[0] ? " (ignored: give it a user and noconsole)" : "");
 	else
-		snprintf(buf + at, len - at, "%s%s%s%s%s%s%s%s%s", at ? "; " : "", r->command[0] ? "command" : r->users,
-			 r->sc ? " sc" : "", r->mitm ? " mitm" : "", r->key ? " key" : "",
+		snprintf(buf + at, len - at, "%s%s%s%s%s%s%s%s%s%s", at ? "; " : "", r->command[0] ? "command" : r->users,
+			 r->sc ? " sc" : "", r->mitm ? " mitm" : "", r->given ? " given" : "", r->key ? " key" : "",
 			 r->nopasswd ? " nopasswd" : "", r->noconsole ? " noconsole" : "",
 			 r->forward[0] ? " forward=" : "", r->forward);
 }
@@ -626,7 +677,7 @@ const char *access_describe(const char *file, const char *peer, char *buf, size_
 struct fline {
 	char *text;
 	int rc;			/* parse_line's */
-	char dev[24];
+	char dev[40];
 	struct access_rule r;
 };
 
@@ -636,8 +687,8 @@ static int is_peers(const struct fline *l, const char *peer)
 	const char *t = l->text + strspn(l->text, " \t");
 
 	if (l->rc == 1)
-		return !strcasecmp(l->dev, peer);
-	return l->rc < 0 && !strncasecmp(t, peer, strlen(peer));
+		return peer[0] == '@' ? !strcmp(l->dev, peer) : !strcasecmp(l->dev, peer);
+	return l->rc < 0 && !strncasecmp(t, peer, strlen(peer)) && strchr(" \t\r\n", t[strlen(peer)]);
 }
 
 /*
@@ -766,7 +817,7 @@ out:
 int access_set(const char *file, const char *peer, const char *users, const char *options)
 {
 	struct access_rule r;
-	char line[1024], copy[1024], dev[24];
+	char line[1024], copy[1024], dev[40];
 
 	if (options && *options)
 		snprintf(line, sizeof(line), "%-17s   %-12s %s\n", peer, users, options);
