@@ -5,6 +5,7 @@
 .Sh NAME
 .Nm btconsole devices ,
 .Nm btconsole pairing ,
+.Nm btconsole on-demand ,
 .Nm btconsole passkey
 .Nd who may use the Bluetooth console
 .Sh SYNOPSIS
@@ -46,6 +47,14 @@
 .Op Fl -replace
 .Op Fl -restart-bluetoothd
 .Nm btconsole devices
+.Cm key new
+.Ar name
+.Fl -master Ar file
+.Fl -box Ar address
+.Op Fl -client Ar address Fl -link-key
+.Nm btconsole devices
+.Cm key master
+.Nm btconsole devices
 .Cm key install
 .Op Fl -replace
 .Op Fl -restart-bluetoothd
@@ -67,6 +76,12 @@
 .Op Fl -control Ar path
 .Nm btconsole pairing
 .Fl -stop | -list-buttons
+.Nm btconsole on-demand
+.Fl -now
+.Op Fl w Ar seconds
+.Op Fl -control Ar path
+.Nm btconsole on-demand
+.Fl -stop
 .Nm btconsole passkey
 .Cm set
 .Op Fl -enrol-existing
@@ -224,7 +239,30 @@ A box can have one such key, and it doesn't work while bluetoothd runs on the
 box.
 .It Fl -box Ar address
 The box's adapter.
+.It Fl -master Ar file
+Make the key from the master key in
+.Ar file ,
+or from the standard input with
+.Ql - ,
+for the box that
+.Fl -box
+names.
+The same command makes the same key again.
+It is only printed.
+.Ar file
+must be readable by its owner alone.
+.It Fl -link-key
+With
+.Fl -master
+and
+.Fl -client :
+print the link key for that one client, and not the box's secret.
+It works from no other address, and doesn't expire.
 .El
+.It Cm key master
+Make a master key, and print it.
+The keys of all the boxes made from it can be made again with it, so it stays
+on the machine that makes the keys, and never goes to a box.
 .It Cm key install Op Ar file ...
 Put the keys in the files in place on this machine; a file
 .Ql -
@@ -292,6 +330,28 @@ The input devices and their keys, for
 .Pp
 A device that is paired already is refused; remove it first, then pair it
 again.
+.Sh ON THE AIR ON DEMAND
+Where
+.Nm btconsole serve
+runs with
+.Fl -on-demand ,
+the console is on the air only for a while after it was asked for, and nobody
+can connect at other times.
+.Bl -tag -width Ds
+.It Nm btconsole on-demand Fl -now
+Put it on the air now, or for that long again.
+.Bl -tag -width Ds
+.It Fl w , Fl -window Ar seconds
+For how long, 10 to 86400; default the server's
+.Fl -on-demand-window ,
+600.
+.It Fl -control Ar path
+The server's control socket.
+.El
+.It Nm btconsole on-demand Fl -stop
+Take it off the air.
+Open sessions go on.
+.El
 .Sh ENROLMENT PASSKEY
 Pairing on a box without a screen is
 .Dq Just Works :

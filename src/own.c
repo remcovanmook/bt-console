@@ -29,6 +29,7 @@
 #include "enrol.h"
 #include "ev.h"
 #include "given.h"
+#include "ondemand.h"
 #include "givenkeys.h"
 #include "link.h"
 #include "own.h"
@@ -933,7 +934,7 @@ static void adv_add(int discoverable)
 				      0x01, 0x00, 0x40, 0x6e };	/* instance 1, flags, ..., advert length 18: the UUID */
 	size_t len = 11 + 18, nl;
 
-	if (!gatt_service_is_on()) {	/* nothing to advertise: bluetoothd advertises only what is registered */
+	if (!gatt_service_is_on() || (!on_air() && !discoverable)) {	/* nothing to advertise: bluetoothd advertises only what is registered */
 		adv_state = ADV_OFF;
 		mgmt_cmd(0x003f, (uint8_t[1]){ 1 }, 1, NULL);
 		return;
@@ -1016,7 +1017,7 @@ int own_pair_open(unsigned secs, int ble, char *why, size_t len)
 	if (mgmt < 0)
 		return snprintf(why, len, "no adapter"), -1;
 	/* discoverable over BLE only needs the advertisement: a controller without LE refuses it */
-	if (ble && (adv_state == ADV_OFF || adv_state == ADV_REFUSED)) {
+	if (ble && ((adv_state == ADV_OFF && (on_air() || !gatt_service_is_on())) || adv_state == ADV_REFUSED)) {
 		logmsg("pairing mode: discoverable over classic too: hci%u isn't advertising the console "
 		       "(no BLE on the controller?)", hci_index);
 		ble = 0;

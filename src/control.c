@@ -17,6 +17,8 @@
  *                      Discoverable over BLE only (over classic too without BLE)
  *   pair stop          "closed"
  *   pair-classic [SECONDS]  as pair, discoverable over classic too
+ *   on-demand [SECONDS]  "on the air for N s": the console, for a daemon that runs with --on-demand
+ *   on-demand stop     "off the air"
  *   remove ADDRESS     "removed ADDRESS" or "unknown ADDRESS"
  *   scan SECONDS [ADAPTER]  "scanning ADDRESS" (the adapter's), "found ADDRESS public|random RSSI
  *                      HEX" (the advertisement) for what was heard in the last seconds and for each
@@ -52,6 +54,7 @@
 #include "ev.h"
 #include "given.h"
 #include "linkkey.h"
+#include "ondemand.h"
 #include "own.h"
 #include "peers.h"
 #include "share.h"
@@ -259,6 +262,7 @@ static void request(struct client *c, char *line)
 		else
 			bluez_status(say, c);
 		pairing_status(say, c);
+		ondemand_status(say, c);
 		rfcomm_status(say, c);
 		ble_status(say, c);
 		forward_status(say, c);
@@ -315,6 +319,20 @@ static void request(struct client *c, char *line)
 		else {
 			say(c, "open");
 			c->pair = 1;	/* it hears how it ends */
+		}
+	} else if (!strcmp(line, "on-demand") && !opt.on_demand) {
+		say(c, "error on-demand: btconsole serve runs without on-demand, and the console is always on the air");
+	} else if (!strcmp(line, "on-demand") && arg && !strcmp(arg, "stop")) {
+		ondemand_close("as asked");
+		say(c, "off the air");
+	} else if (!strcmp(line, "on-demand")) {
+		unsigned long secs = arg ? strtoul(arg, NULL, 10) : opt.on_demand_window;
+
+		if (secs < 10 || secs > 86400)
+			say(c, "error on-demand: 10 to 86400 seconds");
+		else {
+			ondemand_open((unsigned)secs);
+			say(c, "on the air for %lu s", secs);
 		}
 	} else if (!strcmp(line, "remove") && arg && str2ba(arg, &ba) == 0) {
 		say(c, "%s %s", (own ? own_remove(arg) : backend == BACKEND_SHARE ? share_remove(arg) : bluez_remove(arg)) ? "removed" : "unknown", arg);

@@ -1,6 +1,6 @@
 # Link keys without pairing
 
-**Status:** built, for boxes and clients that run Linux, over Bluetooth LE. [Service access](#service-access-to-devices-in-the-field) is still a design, and so are keys for Classic Bluetooth. See [What was tested](#what-was-tested).
+**Status:** built, for boxes and clients that run Linux, over Bluetooth LE. [Service access](#service-access-to-devices-in-the-field) is built too. Keys for Classic Bluetooth are still a design. See [What was tested](#what-was-tested).
 
 This page describes how a box and a client can be given the key for their Bluetooth link, instead of agreeing on one in a Bluetooth pairing. The key is made on the box or centrally, for one client or for anyone who has it.
 
@@ -91,12 +91,15 @@ the device's SECRET = HKDF-SHA-512(salt = "btconsole-key-v1", ikm = master, info
 ```
 
 ```bash
+(umask 077; btconsole devices key master > master.key)
 btconsole devices key new service --master master.key --box AA:BB:CC:00:11:67
 ```
 
+The master key is a line of its own, `btconsole-master-key-v1 SECRET`, in a file that only its owner can read. `--master -` reads it from the standard input, for a server that keeps it elsewhere. None of this needs root or Bluetooth.
+
 - **The device** gets this line in the factory or when it is provisioned: a key with `box=` and without `client=`. It never holds the master.
 - **The master** stays on the server that makes the keys. The server needs no list of keys, since it can make each one again.
-- **The technician** gets only the link key for this device and their own adapter. With `--client` and `--link-key`, `new` prints that instead of the secret:
+- **The technician** gets only the link key for this device and their own adapter. With `--client` and `--link-key`, `new` prints that instead of the secret, and the technician's machine takes it with `key install`:
 
 ```
 btconsole-link-key-v1 NAME LINKKEY box=ADDRESS client=ADDRESS
@@ -104,12 +107,33 @@ btconsole-link-key-v1 NAME LINKKEY box=ADDRESS client=ADDRESS
 
 This line works from no other address, and the device's secret can't be worked out from it. The server knows whom it gave which key. The device needs no contact with the server for any of this.
 
-On the device, the access list decides what the key opens. `@service` with `command=` starts a service menu without a login, so that no password is shared by all devices.
+On the device, the access list decides what the key opens. `@service` with `command=` starts a service menu without a login, so that no password is shared by all devices:
 
-Two things are open:
+```
+@service   *   command=/usr/local/bin/service-menu
+```
 
-- **A link key given out this way doesn't expire.** It works until the device gets another secret. A time limit needs a clock that is right, and a gateway without a network may not have one.
-- **The console shouldn't always be on the air** at a customer's. It should show up after a button is pressed, or for a short time after the power comes on.
+**A link key given out this way doesn't expire.** It works until the device gets another secret. A time limit needs a clock that is right, and a gateway without a network may not have one.
+
+#### On the air only when asked for
+
+At a customer's, the console shouldn't always be on the air. With `on-demand` in the device's `btconsole.conf` it isn't, until someone asks for it:
+
+```
+on-demand
+on-demand-window 600
+on-demand-boot
+button /dev/input/by-path/platform-gpio-keys-event:KEY_RESTART
+```
+
+- **Holding the button** puts the console on the air for `on-demand-window` seconds, 600 by default. `btconsole on-demand --now` does the same, for a device that can be reached in another way, and `--stop` ends it early. The LED blinks meanwhile, if one is set.
+- **The button no longer opens pairing mode.** Otherwise anyone who can press it could pair a phone with the device. `btconsole pairing --now` still can.
+- **`on-demand-boot`** also opens it for that long after the device starts. Starting only the daemon again doesn't open it.
+- **When the time is up,** sessions that are open go on, and nobody new gets in.
+
+While the console is off the air, the box doesn't advertise it. It also refuses every new session and every new forward, whoever asks. That second rule is the one to rely on: another program on the same adapter may still advertise, and so let devices connect.
+
+It works over LE only. RFCOMM and Classic forwarding are turned off, because a Classic adapter answers anyone who knows its address. The adapter itself may still answer over Classic if another program wants that, but btconsole offers nothing there. It doesn't work on the bluetoothd backend, and btconsole doesn't start there with `on-demand` set.
 
 ### The client's side
 
@@ -274,6 +298,23 @@ The first LE connection after a restart timed out both times it was tried right 
 | `/etc/btconsole/clients`, `keys.d` with the wrong permissions, a file taken away | as described above |
 | An access list that lets `@NAME` in, and one that refuses it | as described above. `-` for an address has only been through the unit tests (`tests/access-test.c`). |
 
+**Service access,** on 1 January 2027, with the same two machines. The ROCK was the box unless the table says otherwise.
+
+| Test | Result |
+|---|---|
+| A device's key made from a master key, twice | the same key both times |
+| The technician's link key, on the adapter it was made for | **works,** and starts the service menu without a login |
+| A link key made for another address, with the address in its line changed | refused |
+| Off the air | nothing was heard from the box in 5 seconds, and a login didn't connect |
+| Opened by the command, and by holding a button (a key press sent to an input device; a short press did nothing) | a login works |
+| A session longer than the window | goes on to its end |
+| A new forward, over a link that was still up after the window closed | refused, and the client says why |
+| `on-demand-boot`, with a start of the machine simulated by a time namespace | on the air for what was left of the window; not after a restart of the daemon alone |
+| Pairing mode while the console is off the air | advertises while it is open, and is silent after |
+| The own backend as the box | the same: no LE advertisement when closed, and a login works when open |
+
+One thing in these tests didn't come from btconsole's settings. At first the ROCK could be heard, and connected to, while the console was off the air. Its controller was still sending an advertisement that the kernel no longer knew of, without btconsole's service in it. The daemon refused the login. We don't know what had left it there, and once it was switched off it didn't come back in any of these tests. Cutting the power to the adapter should clear it, but we haven't tried that.
+
 **Not tested yet:**
 
 - **A box on the bluetoothd backend.** `install` writes the same files there as on a client.
@@ -290,7 +331,7 @@ The first LE connection after a restart timed out both times it was tried right 
 5. The client's side of [not falling back](#not-falling-back-to-pairing), the link report and the access list. **Built.**
 6. The client under bluetoothd. **Built.**
 7. Keys for any client, `use`, and `@NAME` in the access list. **Built.**
-8. Service access: `--master`, `--link-key`, and a console that is on the air only when asked for.
+8. Service access: `--master`, `--link-key`, and a console that is on the air only when asked for. **Built.**
 
 ## Why not a key exchange
 

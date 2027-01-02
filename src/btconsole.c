@@ -4,6 +4,7 @@
  *
  *   btconsole serve [options] [-- command ...]   run the console server (as root)
  *   btconsole pairing --now                       ask the server to open pairing mode (pairing.c)
+ *   btconsole on-demand --now                     put the console on the air for a while (ondemand.c)
  *   btconsole devices [untrust|remove|enrol WHO]  paired devices, by name (devices.c)
  *   btconsole passkey set|clear|status            enrolment passkey (enrol.c)
  *   btconsole NAME|ADDRESS [channel]              connect to a console ("~." quits)
@@ -61,6 +62,7 @@
 #include "hosts.h"
 #include "kmsg.h"
 #include "link.h"
+#include "ondemand.h"
 #include "session.h"
 #include "util.h"
 #include "devices.h"
@@ -89,6 +91,7 @@ static void usage(FILE *f)
 		"       btconsole status | reload            ask the running server (root)\n"
 		"       btconsole drop NAME|ADDRESS          end that device's sessions on this server\n"
 		"       btconsole pairing --now               open pairing mode (btconsole pairing --help)\n"
+		"       btconsole on-demand --now             put a console that is off the air on it, for a while\n"
 		"       btconsole devices [untrust|remove|enrol ...] paired devices (btconsole devices --help)\n"
 		"       btconsole passkey set|clear|status     enrolment passkey for newly paired devices\n"
 		"\n"
@@ -1656,6 +1659,8 @@ int main(int argc, char **argv)
 		return scan_main(argc - 1, argv + 1);
 	if (!strcmp(argv[1], "passkey"))
 		return passkey_main(argc - 1, argv + 1);
+	if (!strcmp(argv[1], "on-demand"))
+		return ondemand_main(argc - 1, argv + 1);
 	if (!strcmp(argv[1], "pairing") || !strcmp(argv[1], "devices"))
 		return (argv[1][0] == 'p' ? pairing_main : devices_main)(argc - 1, argv + 1);
 

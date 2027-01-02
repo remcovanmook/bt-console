@@ -126,6 +126,7 @@ ssh root@BOX btconsole devices key new laptop --client AA:BB:CC:DD:EE:FF | sudo 
 - **A key for any client:** leave out `--client`. This needs a box without bluetoothd.
 - **Images and Ansible:** put the key in `/etc/btconsole/keys.d/NAME.key` on the box, owned by root and with mode 0600.
 - **The client doesn't pair with such a box any more.** If the box has lost the key, the connection fails and btconsole says so.
+- **Devices at customers:** each one can have its own key made from a master key, for a technician, and a console that is on the air only after a button is held (`on-demand`). See [service access](docs/LINK-KEYS.md#service-access-to-devices-in-the-field).
 - **Bluetooth LE only.** macOS, Windows and phones can't be given a key, and go on pairing.
 
 [docs/LINK-KEYS.md](docs/LINK-KEYS.md) has the details, and what a stolen key gives away.
@@ -240,6 +241,7 @@ Options for the server go in `/etc/btconsole/btconsole.conf`, on every init syst
 | `--max-sessions N` | 8 | Sessions open at once, on every transport together. One device gets all but one of them at most: the last is another device's to take. |
 | `--no-ble`, `--psm`, `--name` | on, `0xc3`, the adapter's | The console over BLE: off, the L2CAP channel's PSM, the advertised name. |
 | `--le-interval MIN-MAX` | `15-15` | The LE connection interval, in ms, the box asks of a device that connects with another one ([BLE.md](docs/BLE.md#the-connection-interval)). `0` leaves the adapter's alone. |
+| `--on-demand`, `--on-demand-window S`, `--on-demand-boot` | off, `600` | Keep the console off the air until the button is held or `btconsole on-demand --now` asks for it, then for `S` seconds. `--on-demand-boot` opens it for that long after the box starts, too. The button doesn't open pairing mode then. Over BLE only, and not with bluetoothd. |
 | `--forward-psm PSM`, `--forward-channel N`, `--forward-le-psm PSM` | `0x1001`, `23`, `0xc5` | For [port forwarding](#port-forwarding): the classic L2CAP PSM (Linux clients), the RFCOMM channel (macOS and Windows clients) and the LE PSM (Linux and macOS clients whose console is over LE); `0` turns any of them off. Which device may reach which port is the access list's. |
 
 **Changing them while it runs:** `sudo btconsole reload` (or `systemctl reload btconsole`, or `SIGHUP`) reads the file again and says what changed. New sessions get the new settings; open ones keep theirs. `--adapter`, `--storage` and the control socket need a restart, and the answer says so. A line the server doesn't know rejects the whole reload, and nothing changes.

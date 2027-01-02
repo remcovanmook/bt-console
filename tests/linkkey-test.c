@@ -10,6 +10,7 @@ static int checks, bad;
 
 /* the bytes 00 to 1f */
 #define SECRET	"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+#define LINKKEY	"AAECAwQFBgcICQoLDA0ODw=="	/* 00 to 0f */
 #define BOX	"AA:BB:CC:00:11:67"
 #define CLIENT	"AA:BB:CC:00:22:AB"
 
@@ -55,6 +56,7 @@ int main(void)
 		"btconsole-key-v1 lap.top_1 " SECRET " client=" CLIENT,
 		"btconsole-key-v1 pair " SECRET " box=" BOX " client=C0:11:22:33:44:5F/static",
 		"btconsole-key-v1 abcdefghijabcdefghijabcdefghij12 " SECRET " box=D0:11:22:33:44:5F/static client=C0:11:22:33:44:5F/static",
+		"btconsole-link-key-v1 service " LINKKEY " box=" BOX " client=" CLIENT,
 	};
 	static const struct { const char *line, *why; } wrong[] = {
 		{ "", "isn't one of btconsole's keys" },
@@ -87,7 +89,24 @@ int main(void)
 		{ "btconsole-key-v1 a " SECRET " box=" BOX " client=" BOX, "same adapter" },
 		{ "btconsole-key-v1 a " SECRET " box=" BOX " client=" CLIENT " x", "more on its line" },
 		{ "btconsole-key-v1 a " SECRET "\nbtconsole-key-v1 b " SECRET, "one line" },
+		{ "btconsole-link-key-v1 a " LINKKEY, "one box and one client" },
+		{ "btconsole-link-key-v1 a " LINKKEY " box=" BOX, "one box and one client" },
+		{ "btconsole-link-key-v1 a " SECRET " box=" BOX " client=" CLIENT, "damaged" },
+		{ "btconsole-key-v1 a " LINKKEY " box=" BOX " client=" CLIENT, "damaged" },
+		{ "btconsole-link-key-v1 a AAAAAAAAAAAAAAAAAAAAAA== box=" BOX " client=" CLIENT, "zeros" },
+		{ "btconsole-master-key-v1 " SECRET, "master key" },
 	};
+	static const struct { const char *line, *why; } no_master[] = {
+		{ "", "isn't a master key" },
+		{ "btconsole-key-v1 a " SECRET, "isn't a master key" },
+		{ "btconsole-master-key-v1", "isn't all there" },
+		{ "btconsole-master-key-v1 " SECRET " x", "more on its line" },
+		{ "btconsole-master-key-v1 " SECRET " a b c d e", "more on its line" },
+		{ "btconsole-master-key-v1 " LINKKEY, "damaged" },
+		{ "btconsole-master-key-v1 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "zeros" },
+	};
+	uint8_t master[LK_SECRET], none[LK_SECRET] = { 0 };
+	struct lk_addr box;
 	char line[LK_LINE_MAX], text[400];
 	struct lk_key k, zero = { 0 };
 	size_t i, n;
@@ -134,6 +153,30 @@ int main(void)
 	CHECK(strstr(keys(&k, BOX, "AA:BB:CC:00:22:AC"), "another client"), "%s", why);
 	parse("btconsole-key-v1 st " SECRET " client=C0:11:22:33:44:5F/static", &k);
 	CHECK(strstr(keys(&k, BOX, "C0:11:22:33:44:5F"), "another client"), "public isn't static: %s", why);
+
+	/* a master key, the secret that it makes for a box, and the link key of that for one client */
+	for (i = 0; i < sizeof(no_master) / sizeof(no_master[0]); i++) {
+		memset(master, 0x55, sizeof(master));
+		CHECK(lk_master_parse(no_master[i].line, strlen(no_master[i].line), master, &why) < 0 && strstr(why, no_master[i].why),
+		      "%s: \"%s\"", no_master[i].line, why);
+		CHECK(!memcmp(master, none, sizeof(master)), "nothing left of it: %s", no_master[i].line);
+	}
+	CHECK(lk_master_parse("btconsole-master-key-v1 " SECRET "\n", 24 + 44 + 1, master, &why) == 0, "%s", why);
+	CHECK(lk_master_line(master, line, &why) == 68 && !strcmp(line, "btconsole-master-key-v1 " SECRET), "%s", line);
+	box = addr(BOX);
+	parse("btconsole-key-v1 service " SECRET " box=" BOX, &k);
+	lk_box_secret(master, &box, k.secret);
+	CHECK(lk_line(&k, line, &why) && !strcmp(line, "btconsole-key-v1 service 7zvPM/UwdRsFC+Tla9cqqFAv651l8wDg1wxX2uHb2nU= box=" BOX), "%s", line);
+	CHECK(!strncmp(keys(&k, BOX, CLIENT), "83f84337150a72e7c0704fdadecf69dd", 32), "%s", keys(&k, BOX, CLIENT));
+	CHECK(lk_to_link_key(&k, &why) < 0, "for any client it isn't one link key");
+	k.client = addr(CLIENT);
+	k.has_client = 1;
+	CHECK(lk_to_link_key(&k, &why) == 0 && lk_line(&k, line, &why) &&
+	      !strcmp(line, "btconsole-link-key-v1 service g/hDNxUKcufAcE/a3s9p3Q== box=" BOX " client=" CLIENT), "%s", line);
+	CHECK(!strcmp(keys(&k, BOX, CLIENT), "83f84337150a72e7c0704fdadecf69dd 00000000000000000000000000000000"), "the same link key, none for classic: %s",
+	      keys(&k, BOX, CLIENT));
+	CHECK(strstr(keys(&k, BOX, "AA:BB:CC:00:22:AC"), "another client"), "%s", why);
+	CHECK(strstr(keys(&k, "AA:BB:CC:00:11:68", CLIENT), "another box"), "%s", why);
 
 	printf("linkkey-test: %d checks, %d failed\n", checks, bad);
 	return bad != 0;

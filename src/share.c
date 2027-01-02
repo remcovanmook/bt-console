@@ -33,6 +33,7 @@
 #include "enrol.h"
 #include "ev.h"
 #include "given.h"
+#include "ondemand.h"
 #include "link.h"
 #include "own.h"
 #include "peers.h"
@@ -158,8 +159,8 @@ void share_advertise(void)
 	if (adv)
 		bts_remove(adv);
 	adv = NULL;
-	if (!bt || !nus)
-		return;		/* nothing to advertise */
+	if (!bt || !nus || (!on_air() && !window))
+		return;		/* nothing to advertise, or not now */
 	rsp[0] = (uint8_t)(nl + 1);
 	rsp[1] = nl < strlen(nm) ? 0x08 : 0x09;
 	memcpy(rsp + 2, nm, nl);
@@ -279,7 +280,7 @@ int share_pair_open(unsigned secs, int ble, char *why, size_t len)
 		return snprintf(why, len, "pairing mode is open already"), -1;
 	if (!bt)
 		return snprintf(why, len, "no adapter"), -1;
-	if (ble && (!adv || bts_state(adv) == BTS_ITEM_DOWN)) {
+	if (ble && (adv ? bts_state(adv) == BTS_ITEM_DOWN : on_air() || !nus)) {
 		logmsg("pairing mode: discoverable over classic too: hci%u isn't advertising the console", own_index);
 		ble = 0;
 	}

@@ -48,6 +48,9 @@ struct options {
 	long long hold_ms;
 	unsigned pairing_window;
 	int pairing_classic;	/* the button opens it discoverable over classic too */
+	/* on the air only when asked for (ondemand.h): for how long, and also as the machine starts */
+	int on_demand, on_demand_boot;
+	unsigned on_demand_window;
 	/* the control socket */
 	const char *control, *control_group;
 	/* forwarding: the classic L2CAP PSM, the RFCOMM channel and the LE PSM (0: none) */
@@ -169,8 +172,9 @@ void pairing_status(say_fn say, void *ud);
 int pairing_open(unsigned secs, int classic, char *why, size_t len);
 void pairing_stop(void);
 long long pairing_left(void);
-/* The backend closed the window (control_pair_event): the LED as it was. */
+/* The backend closed the window (control_pair_event): the LED as it was, unless the console is on the air on demand. */
 void pairing_closed(void);
+void pairing_led_on(void);
 
 /* ---- the control socket (control.c) ---- */
 

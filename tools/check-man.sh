@@ -22,7 +22,7 @@ else
 fi
 
 # { "name", ... } in the option tables; "--name" compared in the hand-parsed commands
-opts=$( { sed -n 's/^[[:space:]]*{ "\([a-z0-9-]*\)", .*/\1/p' "$src/btconsole.c" "$src/serve.c" "$src/pairing.c"
+opts=$( { sed -n 's/^[[:space:]]*{ "\([a-z0-9-]*\)", .*/\1/p' "$src/btconsole.c" "$src/serve.c" "$src/pairing.c" "$src/ondemand.c"
 	  grep -ho '"--[a-z][a-z0-9-]*' "$src/devices.c" "$src/keycmd.c" "$src/enrol.c" "$src/control.c" | sed 's/^"--//'
 	} | sort -u)
 for o in $opts; do

@@ -38,6 +38,7 @@
 #include "daemon.h"
 #include "devices.h"
 #include "ev.h"
+#include "ondemand.h"
 #include "share.h"
 #include "util.h"
 
@@ -136,7 +137,7 @@ static void sysfs_read(const char *dir, const char *file, char *buf, size_t len)
 	buf[n > 0 ? n : 0] = 0;
 }
 
-static void led_blink(void)
+void pairing_led_on(void)
 {
 	char triggers[4096], *s, *e;
 
@@ -163,7 +164,7 @@ static void led_blink(void)
 
 void pairing_closed(void)
 {
-	if (!led[0])
+	if (!led[0] || (opt.on_demand && on_air()) || pairing_left() > 0)
 		return;
 	sysfs_write(led, "trigger", led_trigger);
 	if (!strcmp(led_trigger, "none") && led_brightness[0])
@@ -185,7 +186,7 @@ int pairing_open(unsigned secs, int classic, char *why, size_t len)
 	    backend == BACKEND_SHARE ? share_pair_open(secs, ble, why, len) : bluez_pair_open(secs, ble, why, len);
 
 	if (r == 0)
-		led_blink();
+		pairing_led_on();
 	return r;
 }
 
@@ -230,6 +231,10 @@ static void held(void *ud)
 
 	hold_timer = 0;
 	logmsg("button held for %.1f s", opt.hold_ms / 1000.0);
+	if (opt.on_demand) {	/* and never pairing mode: whoever stands at the box may press it, and would be let in */
+		ondemand_open(opt.on_demand_window);
+		return;
+	}
 	if (pairing_left())
 		logmsg("pairing mode is open already");
 	else if (pairing_open(opt.pairing_window, opt.pairing_classic, why, sizeof(why)) < 0)
@@ -295,8 +300,9 @@ static int button_open(int quiet)
 		       strerror(errno));
 	button = fd;
 	ev_add(fd, POLLIN, on_button, NULL);
-	logmsg("hold %s%s%s for %.1f s to open pairing mode", button_dev, button_key >= 0 ? " key " : "",
-	       button_key >= 0 ? (key_name(button_key) ? key_name(button_key) : "?") : "", opt.hold_ms / 1000.0);
+	logmsg("hold %s%s%s for %.1f s to %s", button_dev, button_key >= 0 ? " key " : "",
+	       button_key >= 0 ? (key_name(button_key) ? key_name(button_key) : "?") : "", opt.hold_ms / 1000.0,
+	       opt.on_demand ? "put the console on the air" : "open pairing mode");
 	return 0;
 }
 
@@ -348,7 +354,7 @@ void pairing_status(say_fn say, void *ud)
 	/* the backend's status says whether the window is open */
 	if (opt.button)
 		say(ud, "button %s %s hold=%.1fs window=%us", button_dev[0] ? button_dev : opt.button,
-		    button >= 0 ? "ready" : "missing", opt.hold_ms / 1000.0, opt.pairing_window);
+		    button >= 0 ? "ready" : "missing", opt.hold_ms / 1000.0, opt.on_demand ? opt.on_demand_window : opt.pairing_window);
 }
 
 /* ---- the CLI ---- */

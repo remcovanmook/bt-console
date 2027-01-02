@@ -5,8 +5,12 @@
  * touches a file or an adapter.
  *
  *	btconsole-key-v1 NAME SECRET [box=ADDRESS] [client=ADDRESS]
+ *	btconsole-link-key-v1 NAME LINKKEY box=ADDRESS client=ADDRESS
+ *	btconsole-master-key-v1 SECRET
  *
- * An address left out: any. The line is a secret, whole; so is a struct lk_key.
+ * An address left out: any. The second is the link key made already, for someone who isn't to have the
+ * secret. The third is what the secrets of many boxes are made from. Each line is a secret, whole; so is a
+ * struct lk_key.
  */
 #ifndef BTCONSOLE_LINKKEY_H
 #define BTCONSOLE_LINKKEY_H
@@ -16,6 +20,7 @@
 
 #define LK_NAME_MAX	32
 #define LK_SECRET	32
+#define LK_LINK_KEY	16
 #define LK_LINE_MAX	200	/* room for any line, its NUL included */
 
 /* An adapter's address, in the order it is written in: AA:BB:... has 0xAA first. */
@@ -27,6 +32,7 @@ struct lk_addr {
 struct lk_key {
 	char name[LK_NAME_MAX + 1];
 	uint8_t secret[LK_SECRET];
+	int is_link_key;	/* SECRET's first LK_LINK_KEY bytes are the LE link key itself, and the rest is zero */
 	int has_box, has_client;	/* 0: any */
 	struct lk_addr box, client;
 };
@@ -49,9 +55,18 @@ int lk_parse(const char *line, size_t n, struct lk_key *k, const char **why);
 
 /*
  * The link keys for BOX and CLIENT, in the order bluetoothd's files have them. 0, or -1 with WHY:
- * the key is for another box or another client.
+ * the key is for another box or another client. A line with the link key itself has none for classic: zeros.
  */
 int lk_link_keys(const struct lk_key *k, const struct lk_addr *box, const struct lk_addr *client,
 		 uint8_t le[16], uint8_t classic[16], const char **why);
+
+/* K, for one box and one client, made into the link key's line for them. 0, or -1 with WHY. */
+int lk_to_link_key(struct lk_key *k, const char **why);
+
+/* A master key's line: as lk_line() and lk_parse(). */
+size_t lk_master_line(const uint8_t master[LK_SECRET], char out[LK_LINE_MAX], const char **why);
+int lk_master_parse(const char *line, size_t n, uint8_t master[LK_SECRET], const char **why);
+/* The secret of the box BOX, from the master key. */
+void lk_box_secret(const uint8_t master[LK_SECRET], const struct lk_addr *box, uint8_t secret[LK_SECRET]);
 
 #endif
