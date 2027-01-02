@@ -149,6 +149,8 @@ Everything outside the daemon that wants it to do something goes through one Uni
 | `pair [SECONDS]` | `open`, then `paired ADDRESS` or `refused ADDRESS` (already paired), then `closed WHY` | opens the pairing window (default `--pairing-window`, 120 s), discoverable over LE only. The connection stays open for the events; closing it doesn't close the window, so a button script can ask and go |
 | `pair-classic [SECONDS]` | as `pair` | the same, discoverable over classic too |
 | `pair stop` | `closed` | closes it early |
+| `on-demand [SECONDS]` | `on the air for N s` | puts the console on the air, where the daemon runs with `--on-demand` (`src/ondemand.c`). `on_air()` is the gate: the advertisement follows it, and `session_start()` and the forward channel's accept refuse while it is closed |
+| `on-demand stop` | `off the air` | closes that early; open sessions go on |
 | `reload` | `reloaded`, then a line per change; `restart needed: WHAT` for what can't change while running; `ignored (set on command line): WHAT` for what the command line sets again | reads the configuration again (below) |
 | `remove ADDRESS` | `removed ADDRESS` or `unknown ADDRESS` | deletes the bond, ends the device's sessions and links |
 | `drop ADDRESS` | `dropped ADDRESS sessions=N` | ends the device's sessions and links, keeps the bond |
@@ -216,7 +218,7 @@ With `serve --kmsg[=LEVEL]`, each connection, on every transport, also carries t
 
 ## Pairing mode
 
-A headless box has no display or keyboard, so it can't do passkey or numeric-comparison pairing; only "just works" is possible. Pairing mode limits *when* that can happen. It is the daemon's (`src/pairing.c`), and opens on a `pair` request on the control socket (`btconsole pairing --now`) or a long press of the button, for `--pairing-window` seconds (120 by default).
+A headless box has no display or keyboard, so it can't do passkey or numeric-comparison pairing; only "just works" is possible. Pairing mode limits *when* that can happen. It is the daemon's (`src/pairing.c`), and opens on a `pair` request on the control socket (`btconsole pairing --now`) or a long press of the button, for `--pairing-window` seconds (120 by default). With `--on-demand` the button puts the console on the air instead.
 
 - **While open,** the box is discoverable and pairable, and a device that asks to pair with "just works" is accepted. The first device that pairs closes it; so does the timeout, or `pair stop`. Paired devices are **not** marked trusted.
 - **Discoverable over LE only:** classic stays connectable but not discoverable, and the LE advertisement carries the discoverable flag. A computer that does both then pairs over LE, with Secure Connections, and both sides derive the classic link key from it (cross-transport key derivation): one pairing gives keys for RFCOMM and for LE. Found over classic, Windows pairs over classic and asks for no LE key, so it can't use the service; and bluetoothd forgets a device bonded only over classic, classic key included, once an LE link from it drops (`device_bonding_complete()` makes it temporary). `--classic` (`pair-classic`; the server's `--pairing-classic` for the button) makes the adapter discoverable over classic too, for devices without LE; so does pairing mode when the console isn't offered over LE (`--no-ble`).

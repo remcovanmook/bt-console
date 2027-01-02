@@ -79,6 +79,7 @@
 #include "enrol.h"
 #include "forward.h"
 #include "link.h"
+#include "ondemand.h"
 #include "own.h"
 #include "passwd.h"
 #include "peers.h"
@@ -2004,6 +2005,11 @@ static void on_accept(int fd, short revents, void *ud)
 		close(sk);
 		return;
 	}
+	if (!on_air()) {
+		logmsg("%s: forward: refused: the console isn't on the air", peer);
+		refuse_at_once(sk, "the console isn't on the air now: ask for it at the box");
+		return;
+	}
 	for (i = 0, waiting = 0; i < CTL_MAX; i++)
 		waiting += ctls[i].used && ctls[i].login != LG_IN && !strcmp(ctls[i].peer, peer);
 	if (waiting >= CTL_WAITING) {
@@ -2426,6 +2432,22 @@ static const char *why_unreachable(int err)
 	       err == EACCES || err == ECONNRESET ? " (pair the devices first)" : "";
 }
 
+/* What refuse_at_once() said before it closed: on a channel that came and went at once, still unread. */
+static int refused_why(int fd, char *why, size_t len)
+{
+	static const char word[] = "auth refused ";
+	char line[200];
+	ssize_t n = recv(fd, line, sizeof(line) - 1, MSG_DONTWAIT);
+
+	if (n <= (ssize_t)strlen(word) || memcmp(line, word, strlen(word)))
+		return 0;
+	line[n] = 0;
+	line[strcspn(line, "\r\n")] = 0;
+	text_clean(line);
+	snprintf(why, len, "refused: %.140s", line + strlen(word));
+	return 1;
+}
+
 static void udp_idle(void *ud)
 {
 	struct fwd *c = ud;
@@ -2739,7 +2761,8 @@ static void on_cc(int fd, short revents, void *ud)
 	if (!cc_up) {
 		getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len);
 		if (err) {
-			snprintf(why, sizeof(why), "%s%s", strerror(err), why_unreachable(err));
+			if (!refused_why(fd, why, sizeof(why)))
+				snprintf(why, sizeof(why), "%s%s", strerror(err), why_unreachable(err));
 			cc_down(why);
 			return;
 		}

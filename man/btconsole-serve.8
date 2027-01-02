@@ -242,6 +242,30 @@ Discoverable over Classic too, for devices without BLE.
 By default it is discoverable over BLE only: a computer that does both pairs
 over BLE then, and gets the classic key with it.
 .El
+.Ss On the air only when asked for
+Not under bluetoothd:
+.Nm btconsole serve
+doesn't start there with
+.Fl -on-demand .
+.Bl -tag -width Ds
+.It Fl -on-demand
+Don't advertise, and refuse every new session and forward, until the
+.Fl -button
+is held or
+.Nm btconsole on-demand Fl -now
+.Pq Xr btconsole-devices 8
+asks for it.
+The button doesn't open pairing mode then, and the
+.Fl -led
+blinks while the console is on the air.
+Open sessions go on when the time is up.
+Over LE only: RFCOMM and forwarding over Classic are off.
+.It Fl -on-demand-window Ar seconds
+How long it stays on the air, 10 to 86400; default 600.
+.It Fl -on-demand-boot
+Also for that long after the machine started, but not after a restart of the
+server alone.
+.El
 .Ss Forwarding
 What
 .Nm btconsole Fl L

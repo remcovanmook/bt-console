@@ -42,7 +42,7 @@ SRCS      := src/btconsole.c src/serve.c src/rfcomm.c src/control.c src/ev.c src
 	     src/links.c $(OWNSRC) src/ble.c src/bluez.c src/pairing.c src/devices.c \
 	     src/forward.c src/gatt.c src/telnet.c src/blescan.c src/nearby.c src/nearby-read.c src/hosts.c \
 	     src/access.c src/console.c src/enrol.c src/kmsg.c src/link.c src/linkreport.c src/session.c \
-	     src/sha512crypt.c src/term.c src/util.c src/linkkey.c src/givenkeys.c src/given.c src/keycmd.c \
+	     src/sha512crypt.c src/term.c src/util.c src/linkkey.c src/givenkeys.c src/given.c src/keycmd.c src/ondemand.c \
 	     $(CRYPTO) $(LOGIN) $(CLIENTKEYS)
 override CFLAGS += -I$(BASU)/include -pthread
 override LDLIBS += $(LIBBASU) -pthread -lrt -lm

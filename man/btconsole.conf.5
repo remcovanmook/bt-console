@@ -142,6 +142,20 @@ Default 120.
 .It Cm pairing-classic
 Discoverable over Classic too.
 .El
+.Ss On the air only when asked for
+.Bl -tag -width Ds
+.It Cm on-demand
+Keep the console off the air until the button is held, or
+.Nm btconsole on-demand Fl -now
+asks for it.
+The button doesn't open pairing mode then.
+Over LE only, and not under bluetoothd.
+.It Cm on-demand-window Ar seconds
+How long it stays on the air, 10 to 86400.
+Default 600.
+.It Cm on-demand-boot
+Also for that long after the machine started.
+.El
 .Ss Forwarding
 .Bl -tag -width Ds
 .It Cm forward-psm Ar psm

@@ -350,6 +350,8 @@ static const struct seed seeds[] = {
 	S("btconsole-key-v1 any " SECRET),
 	S("btconsole-key-v1 nanopi-7 " SECRET " box=AA:BB:CC:00:11:67\n"),
 	S("btconsole-key-v1 pair " SECRET " box=AA:BB:CC:00:11:67 client=C0:11:22:33:44:5F/static\r\n"),
+	S("btconsole-link-key-v1 service AAECAwQFBgcICQoLDA0ODw== box=AA:BB:CC:00:11:67 client=AA:BB:CC:00:22:AB"),
+	S("btconsole-master-key-v1 " SECRET),
 	S(" client=aa:bb:cc:00:22:ab"),
 	S("/static"),
 	S(" "),
@@ -364,8 +366,17 @@ static void one(const uint8_t *in, size_t n)
 	struct lk_key k, again;
 	const char *why = NULL;
 	char line[LK_LINE_MAX];
+	uint8_t m[LK_SECRET], m2[LK_SECRET];
 	size_t len;
 
+	if (lk_master_parse((const char *)in, n, m, &why) == 0) {
+		len = lk_master_line(m, line, &why);
+		if (!len || len != strlen(line) || lk_master_parse(line, len, m2, &why) < 0 || memcmp(m, m2, sizeof(m)))
+			abort();
+	} else if (!why) {
+		abort();
+	}
+	why = NULL;
 	if (lk_parse((const char *)in, n, &k, &why) < 0) {
 		if (!why)
 			abort();
@@ -387,6 +398,19 @@ int bonded_key(const bdaddr_t *local, const char *peer, int le)
 {
 	(void)local; (void)peer; (void)le;
 	return 1;
+}
+
+#ifdef CTL_TEST
+static int t_off_air;
+#endif
+
+int on_air(void)
+{
+#ifdef CTL_TEST
+	return !t_off_air;
+#else
+	return 1;
+#endif
 }
 
 int console_prefetch(const struct console_io *io)

@@ -32,6 +32,7 @@
 #include "given.h"
 #include "kmsg.h"
 #include "links.h"
+#include "ondemand.h"
 #include "share.h"
 #include "peers.h"
 #include "session.h"
@@ -73,6 +74,9 @@ static const struct option long_opts[] = {
 	{ "forward-channel", required_argument, NULL, 'J' },
 	{ "forward-le-psm", required_argument, NULL, 'Q' },
 	{ "le-interval", required_argument, NULL, 'V' },
+	{ "on-demand", no_argument, NULL, 'D' },
+	{ "on-demand-window", required_argument, NULL, 'O' },
+	{ "on-demand-boot", no_argument, NULL, 'U' },
 	{ "help", no_argument, NULL, 'h' },
 	{ NULL, 0, NULL, 0 }
 };
@@ -197,6 +201,15 @@ static void serve_usage(FILE *f)
 		"                        (by default only over BLE: a computer that does both pairs\n"
 		"                        over BLE then, and gets the classic key with it)\n"
 		"\n"
+		"On the air only when asked for (not with bluetoothd):\n"
+		"      --on-demand       don't advertise, and take no connection, until the button is\n"
+		"                        held or \"btconsole on-demand --now\" asks for it. The button\n"
+		"                        opens no pairing mode then. Over BLE only: RFCOMM and classic\n"
+		"                        forwarding are off\n"
+		"      --on-demand-window SECONDS\n"
+		"                        for how long (default 600)\n"
+		"      --on-demand-boot  also for that long after the machine started\n"
+		"\n"
 		"Forwarding (btconsole -L; the access list's forward= says which device may reach\n"
 		"which port on localhost; none without it):\n"
 		"      --forward-psm PSM the classic L2CAP PSM (default 0x%04x); 0: none\n"
@@ -259,6 +272,7 @@ static void defaults(struct options *o)
 	o->grab = 1;
 	o->hold_ms = 3000;
 	o->pairing_window = 120;
+	o->on_demand_window = 600;
 	o->forward_psm = DEFAULT_FORWARD_PSM;
 	o->forward_le_psm = DEFAULT_FORWARD_LE_PSM;
 	o->le_int_min = 12;	/* 15 ms: macOS connects at 30, and takes 15 when asked */
@@ -486,6 +500,13 @@ static int parse_options(struct options *o, char *err, size_t errlen, int *help)
 				return snprintf(err, errlen, "--pairing-window %s: 10 to 3600 seconds", a), -1;
 			break;
 		case 'E': o->pairing_classic = 1; break;
+		case 'D': o->on_demand = 1; break;
+		case 'U': o->on_demand_boot = 1; break;
+		case 'O':
+			o->on_demand_window = strtoul(a, NULL, 10);
+			if (o->on_demand_window < 10 || o->on_demand_window > 86400)
+				return snprintf(err, errlen, "--on-demand-window %s: 10 to 86400 seconds", a), -1;
+			break;
 		case 'X': o->control = a; break;
 		case 'G': o->control_group = a; break;
 		case 'h': *help = 1; return 0;
@@ -494,6 +515,14 @@ static int parse_options(struct options *o, char *err, size_t errlen, int *help)
 					c == ':' ? "needs a value" : "no such option (btconsole serve --help)"), -1;
 		}
 	}
+	if (o->on_demand_boot && !o->on_demand)
+		return snprintf(err, errlen, "--on-demand-boot does nothing without --on-demand"), -1;
+	if (o->on_demand && !o->ble)
+		return snprintf(err, errlen, "--on-demand is for the console over BLE, and --no-ble turns that off"), -1;
+	if (o->on_demand && o->insecure)
+		return snprintf(err, errlen, "--on-demand and --insecure: one of them"), -1;
+	if (o->on_demand)	/* a classic adapter answers whoever knows its address: only BLE can be off the air */
+		o->rfcomm = o->forward_psm = o->forward_channel = 0;
 	if (optind < n && file_command && n_overridden < 32)
 		overridden[n_overridden++] = "command";
 	if (optind < n)
@@ -561,7 +590,11 @@ pid_t session_start(int sk, const char *peer, const bdaddr_t *local, const char 
 	char why[128], box[18];
 	pid_t pid;
 
-	if (peers_may_start(peer, t, why, sizeof(why)) < 0) {
+	int closed = !on_air();
+
+	if (closed)
+		snprintf(why, sizeof(why), "the console isn't on the air now: ask for it at the box");
+	if (closed || peers_may_start(peer, t, why, sizeof(why)) < 0) {
 		char msg[200];
 
 		logmsg("%s: refused on %s: %s", peer, transport_name(t), why);
@@ -657,6 +690,10 @@ int daemon_reload(say_fn say, void *ud)
 		o.control = old.control;
 		o.control_group = old.control_group;
 	}
+	if (o.on_demand && backend == BACKEND_BLUETOOTHD) {
+		say(ud, "error --on-demand can't be used while bluetoothd runs: nothing changed");
+		return -1;
+	}
 	for (i = 0; i < n_overridden; i++)
 		say(ud, "ignored (set on command line): %s", overridden[i]);
 	opt = o;
@@ -720,6 +757,11 @@ int daemon_reload(say_fn say, void *ud)
 	    !same_str(opt.led, old.led) || opt.pairing_window != old.pairing_window ||
 	    opt.pairing_classic != old.pairing_classic) {
 		pairing_reload(&old, say, ud);
+		changes++;
+	}
+	if (opt.on_demand != old.on_demand || opt.on_demand_window != old.on_demand_window ||
+	    opt.on_demand_boot != old.on_demand_boot) {
+		ondemand_reload(&old, say, ud);
 		changes++;
 	}
 	if (backend == BACKEND_OWN && (opt.rfcomm != old.rfcomm || opt.connectable != old.connectable))
@@ -941,6 +983,11 @@ int serve_main(int argc, char **argv)
 
 	if (choose_backend() < 0)
 		return 1;
+	if (opt.on_demand && backend == BACKEND_BLUETOOTHD) {
+		/* and not the console all the time instead */
+		logmsg("--on-demand can't be used while bluetoothd runs: stop and disable bluetoothd, or take on-demand out");
+		return 1;
+	}
 	/* on a shared adapter a link is ended only when no other program uses the device */
 	peers_init(backend == BACKEND_SHARE ? &share_env : &env);
 	if ((backend == BACKEND_OWN && own_start() < 0) || (backend == BACKEND_SHARE && share_start() < 0))
@@ -950,6 +997,7 @@ int serve_main(int argc, char **argv)
 	if (backend == BACKEND_BLUETOOTHD && bluez_start() < 0)
 		return 1;
 	given_start();
+	ondemand_start();
 	if (!opt.rfcomm && !opt.ble)
 		logmsg("no transport to offer the console on (--no-rfcomm, --no-ble)");
 	if (rfcomm_start() < 0)
@@ -969,6 +1017,7 @@ int serve_main(int argc, char **argv)
 	 * can be a supervisor's (runsv), which a kill(0) would take down too.
 	 */
 	peers_kill_all(SIGTERM);
+	ondemand_end();
 	pairing_end();
 	ble_stop("stopping");
 	forward_stop();

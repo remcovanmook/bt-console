@@ -4,7 +4,7 @@ Work that is designed but not built. [DESIGN.md](DESIGN.md) describes what is.
 
 ## Link keys without pairing
 
-**Status:** built for Linux boxes and clients, over Bluetooth LE ([LINK-KEYS.md](LINK-KEYS.md)). Still to come: service access to devices in the field, with keys made from a master key and a console that is on the air only when asked for; and Classic, which needs two adapters with Secure Connections over Classic to test.
+**Status:** built for Linux boxes and clients, over Bluetooth LE ([LINK-KEYS.md](LINK-KEYS.md)). Still to come: Classic, which needs two adapters with Secure Connections over Classic to test.
 
 ## One client: the rest
 

@@ -36,7 +36,8 @@ int control_read_line(int fd, char *buf, size_t len);
 
 extern char **environ;
 
-static int no_install, replace, restart;	/* the options */
+static int no_install, replace, restart, link_key_only;	/* the options */
+static const char *master_file;
 
 /* Who loads this machine's keys into the kernel. */
 static enum { DAEMON, BLUETOOTHD, NOBODY } stack;
@@ -53,6 +54,10 @@ static void key_usage(FILE *f)
 		"usage: btconsole devices [--adapter hciN] key new NAME [--client ADDRESS]   make a key, on the box\n"
 		"       btconsole devices key new NAME [--box ADDRESS] [--client ADDRESS] [--no-install]\n"
 		"                                                       only print one, for any two machines\n"
+		"       btconsole devices key new NAME --master FILE --box ADDRESS [--client ADDRESS --link-key]\n"
+		"                                                       the key of one of many boxes; or what one client\n"
+		"                                                       needs for it, without the box's secret\n"
+		"       btconsole devices key master                    make a master key, and print it\n"
 		"       btconsole devices key install [- | FILE...]     put keys in place here; without a file: those\n"
 		"                                                       this machine has already\n"
 		"       btconsole devices key use NAME BOX...           a client: use the key NAME with this box\n"
@@ -63,6 +68,9 @@ static void key_usage(FILE *f)
 		"secret: whoever has it can connect. For a key without --client that is anyone, up to the login.\n"
 		"new makes a key, puts it in place here as the box's, and prints it for the client:\n"
 		"  ssh root@BOX btconsole devices key new laptop --client ADDRESS | sudo btconsole devices key install -\n"
+		"\n"
+		"With a master key each box gets a key of its own, and none of them has to be kept: the same command\n"
+		"makes it again. The master opens every box, and stays where the keys are made. FILE may be -.\n"
 		"\n"
 		"An address is written AA:BB:CC:00:22:AB, or with /static after it for a static random one.\n"
 		"  --replace             also where the device has a key, or a pairing, or NAME is taken\n"
@@ -507,6 +515,87 @@ static int parse_addr(const char *opt, const char *s, struct lk_addr *a, int *ha
 	return 0;
 }
 
+/* The master key in FILE, which nobody else may read, or on the standard input. 0, or -1 and it was said. */
+static int read_master(const char *file, uint8_t master[LK_SECRET])
+{
+	int use_stdin = !strcmp(file, "-"), r = -1;
+	FILE *f = use_stdin ? stdin : fopen(file, "re");
+	char line[512], more[2];
+	const char *why;
+	struct stat st;
+
+	if (!f) {
+		complain(NULL, "%s: %s", file, strerror(errno));
+		return -1;
+	}
+	if (!use_stdin && (fstat(fileno(f), &st) < 0 || (S_ISREG(st.st_mode) && (st.st_mode & 077)))) {
+		complain(NULL, "%s: a master key's file is for its owner alone: chmod 600 %s", file, file);
+		fclose(f);
+		return -1;
+	}
+	setvbuf(f, NULL, _IONBF, 0);	/* no copy of it in stdio's buffer */
+	if (!fgets(line, sizeof(line), f))
+		complain(NULL, "%s: no master key in it", file);
+	else if (fgets(more, sizeof(more), f))
+		complain(NULL, "%s: not a master key: there is more in it than one line", file);
+	else if (lk_master_parse(line, strlen(line), master, &why) < 0)
+		complain(NULL, "%s: %s", file, why);
+	else
+		r = 0;
+	explicit_bzero(line, sizeof(line));
+	if (!use_stdin)
+		fclose(f);
+	return r;
+}
+
+static int cmd_master(void)
+{
+	char line[LK_LINE_MAX + 1];
+	struct lk_key k;
+	const char *why;
+	int r = -1;
+
+	if (gk_random(&k) < 0)
+		complain(NULL, "no random bytes: %s", strerror(errno));
+	else if (!lk_master_line(k.secret, line, &why))
+		complain(NULL, "%s", why);
+	else if (puts(line) != EOF && fflush(stdout) != EOF)
+		r = 0;
+	explicit_bzero(&k, sizeof(k));
+	explicit_bzero(line, sizeof(line));
+	return r < 0;
+}
+
+/* A box's key from the master key, or the link key that one client needs for it. Only printed. */
+static int new_from_master(struct lk_key *k)
+{
+	uint8_t master[LK_SECRET];
+	const char *why;
+
+	if (!k->has_box) {
+		complain(NULL, "--master: say which box the key is for, with --box ADDRESS");
+		return 2;
+	}
+	if (k->has_client && !link_key_only) {
+		/* the line would say that it is for one client, and hold the secret that is for all of them */
+		complain(NULL, "--master with --client also needs --link-key: the client gets its link key, and not the box's secret");
+		return 2;
+	}
+	if (link_key_only && !k->has_client) {
+		complain(NULL, "--link-key: say which client it is for, with --client ADDRESS");
+		return 2;
+	}
+	if (read_master(master_file, master) < 0)
+		return 1;
+	lk_box_secret(master, &k->box, k->secret);
+	explicit_bzero(master, sizeof(master));
+	if (link_key_only && lk_to_link_key(k, &why) < 0) {
+		complain(NULL, "%s", why);
+		return 1;
+	}
+	return print_key(k) < 0;
+}
+
 static int cmd_new(const char *name, struct lk_key *k, const char *adapter)
 {
 	char file[100];
@@ -519,6 +608,12 @@ static int cmd_new(const char *name, struct lk_key *k, const char *adapter)
 		return 2;
 	}
 	snprintf(k->name, sizeof(k->name), "%s", name);
+	if (master_file)
+		return new_from_master(k);
+	if (link_key_only) {
+		complain(NULL, "--link-key needs --master FILE, from which the box's secret is made");
+		return 2;
+	}
 	if (gk_random(k) < 0) {
 		complain(NULL, "no random bytes: %s", strerror(errno));
 		return 1;
@@ -872,6 +967,10 @@ int key_main(int argc, char **argv, const char *adapter)
 				return 2;
 		} else if (new && !strcmp(argv[i], "--no-install")) {
 			no_install = 1;
+		} else if (new && !strcmp(argv[i], "--master") && i + 1 < argc) {
+			master_file = argv[++i];
+		} else if (new && !strcmp(argv[i], "--link-key")) {
+			link_key_only = 1;
 		} else if (!strcmp(argv[i], "--replace")) {
 			replace = 1;
 		} else if (!strcmp(argv[i], "--restart-bluetoothd")) {
@@ -884,12 +983,14 @@ int key_main(int argc, char **argv, const char *adapter)
 		}
 	}
 	umask(077);
-	if (geteuid() != 0 && !(!strcmp(cmd, "new") && (k.has_box || no_install)) && cmd[0]) {
+	if (geteuid() != 0 && !(!strcmp(cmd, "new") && (k.has_box || no_install || master_file)) && strcmp(cmd, "master") && cmd[0]) {
 		complain(NULL, "devices key %s: only root can do that (sudo)", cmd);
 		return 1;
 	}
 	if (!strcmp(cmd, "new") && n == 1)
 		rc = cmd_new(arg[0], &k, adapter);
+	else if (!strcmp(cmd, "master") && !n)
+		rc = cmd_master();
 	else if (!strcmp(cmd, "install"))
 		rc = cmd_install(n, arg, adapter);
 	else if (!strcmp(cmd, "use") && n >= 2)
